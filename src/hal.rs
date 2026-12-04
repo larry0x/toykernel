@@ -126,6 +126,17 @@ extern "C" fn kmain() -> ! {
         kernel_tables.table_count()
     );
 
+    // `read_user` must refuse what user code may not read: here, a mapped
+    // byte of the kernel. The core rejects kernel addresses before asking
+    // for a copy, so no syscall exercises this.
+    let mut byte = [0u8];
+    let kernel_byte = (&raw const __kernel_start) as u64;
+    assert_eq!(
+        arch::read_user(&mut byte, kernel_byte),
+        0,
+        "read_user read the kernel"
+    );
+
     if bootargs.split(' ').any(|arg| arg == SELFTEST_WRITE_TEXT) {
         println!("toykernel: writing to the kernel's code");
         // SAFETY: none: the write must fault, as the page tables map the
@@ -140,6 +151,15 @@ extern "C" fn kmain() -> ! {
     let program = arch::init_program();
     fill_frame(code, program);
     fill_frame(stack, &[]);
+    // SAFETY: fill_frame just wrote the frame, which the kernel's tables map
+    // at this address.
+    let copied = unsafe {
+        slice::from_raw_parts(
+            (KERNEL_OFFSET + code * PAGE_SIZE) as *const u8,
+            program.len(),
+        )
+    };
+    arch::sync_instructions(copied);
     let init_tables = process::init_tables(&mut frames, code, stack)
         .unwrap_or_else(|error| panic!("init's page tables: {error:?}"));
     write_tables(&init_tables);

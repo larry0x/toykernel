@@ -42,6 +42,29 @@ pub unsafe fn run_user(entry: u64, sp: u64, ttbr0: u64) -> ! {
     unsafe { enter_user(entry, sp, ttbr0) }
 }
 
+/// Makes instructions just written to memory through `code`, a kernel
+/// address, visible to instruction fetch at any address that maps them:
+/// cleans the data cache over them to the point of unification, then
+/// invalidates the whole instruction cache. The whole of it, because an
+/// instruction cache may tag lines by virtual address, and the user mapping's
+/// address differs from the kernel's.
+pub fn sync_instructions(code: &[u8]) {
+    let ctr: u64;
+    // SAFETY: reading CTR_EL0 has no side effects.
+    unsafe { core::arch::asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack)) };
+    // DminLine, bits 19 to 16: the log2 of the smallest data cache line, in
+    // 4-byte words.
+    let line = 4usize << ((ctr >> 16) & 0xf);
+    let start = code.as_ptr() as usize & !(line - 1);
+    let end = code.as_ptr() as usize + code.len();
+    for address in (start..end).step_by(line) {
+        // SAFETY: cleaning a cache line only writes its data back to memory.
+        unsafe { core::arch::asm!("dc cvau, {}", in(reg) address, options(nostack)) };
+    }
+    // SAFETY: barriers and instruction cache invalidation change no data.
+    unsafe { core::arch::asm!("dsb ish", "ic iallu", "dsb ish", "isb", options(nostack)) };
+}
+
 /// The first user program's machine code, from init.s.
 pub fn init_program() -> &'static [u8] {
     let start = &raw const init_program_start;
