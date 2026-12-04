@@ -130,6 +130,11 @@
             done
           '';
         };
+
+      # BusyBox for aarch64, statically linked against musl: the user space
+      # the kernel embeds. The binary cache serves it for every system, so no
+      # aarch64 Linux builder is needed.
+      busybox = nixpkgs.legacyPackages.aarch64-linux.pkgsStatic.busybox;
     in
     {
       checks = forEachSystem (pkgs: {
@@ -149,8 +154,9 @@
 
       # Two dev shells. The shared CI jobs (format, lint, test) run in the
       # default one, which holds only what they need. The kernel recipes and
-      # the kernel CI job run in `kernel`, which adds Verus and QEMU; its
-      # TOYKERNEL_SHELL variable tells the recipes they already run in it.
+      # the kernel CI job run in `kernel`, which adds Verus, QEMU, and
+      # BusyBox's path; its TOYKERNEL_SHELL variable tells the recipes they
+      # already run in it.
       devShells = forEachSystem (
         pkgs:
         let
@@ -163,7 +169,10 @@
               (verus pkgs)
               pkgs.qemu
             ];
-            env.TOYKERNEL_SHELL = "kernel";
+            env = {
+              TOYKERNEL_SHELL = "kernel";
+              TOYKERNEL_BUSYBOX = "${busybox}/bin/busybox";
+            };
           };
         }
       );

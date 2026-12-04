@@ -175,10 +175,23 @@ Each step is one pull request against `main` and passes `just ci`. Each step add
 
 ### Step 3: ELF loading and process start: BusyBox `echo`
 
-- **Delivers:** an ELF parser; building a user address space; the initial stack (argc, argv, envp, and the auxiliary vector with `AT_PHDR`, `AT_PHENT`, `AT_PHNUM`, `AT_PAGESZ`, `AT_ENTRY`, `AT_RANDOM`, `AT_UID`, `AT_EUID`, `AT_GID`, `AT_EGID`, `AT_SECURE`); `brk`, `mmap`, `munmap`, `mprotect`, `set_tid_address`, `writev`; saving and restoring `TPIDR_EL0`, which musl uses for thread-local storage; enabling user floating-point access and saving the floating-point registers. BusyBox is built into the kernel and runs as `init`, with the arguments given by `init=` on the command line.
-- **Proofs:** the ELF parser never reads out of bounds. Every accepted segment lies inside user address space, and no two overlap. Decoding the initial stack gives back the same argv, envp, and auxiliary vector, and the stack pointer is 16-byte aligned. Every `mmap` result is disjoint from the existing mappings.
-- **Boot test:** with `init=/bin/busybox echo hello from busybox`, the output contains `hello from busybox`, then `toykernel: init exited with status 0`.
-- **Manual check:** run `just kernel-run init=/bin/busybox echo hello from busybox`. It prints `hello from busybox`, then the exit line.
+- **Delivers:**
+  - An ELF parser for static aarch64 executables. A loader that maps their segments and a 256 KiB stack below `0xFFFF_FFFF_F000`. The initial stack: argc, argv, envp, and the auxiliary vector (`AT_PHDR`, `AT_PHENT`, `AT_PHNUM`, `AT_PAGESZ`, `AT_BASE`, `AT_FLAGS`, `AT_ENTRY`, `AT_UID`, `AT_EUID`, `AT_GID`, `AT_EGID`, `AT_HWCAP`, `AT_CLKTCK`, `AT_SECURE`, `AT_RANDOM`, `AT_EXECFN`).
+  - The command line read by Linux's rules: `init=` names the program; a word without `=` becomes an argument; `NAME=VALUE` becomes an environment variable unless `NAME` holds a `.`; everything after `--` becomes an argument.
+  - The syscalls the C library and BusyBox make to start and to write: `brk`, anonymous `mmap`, `munmap`, `set_tid_address`, `getuid`, `geteuid`, `getgid`, `getegid`, `setuid`, `setgid`, `rt_sigprocmask`, `writev`, and `ioctl`'s `TIOCGWINSZ`, which reports no rows and no columns, as Linux's serial console does. New pages are zeroed before user code sees them.
+  - User access to the floating-point registers, and to the cache instructions Linux allows (`DC ZVA`, `CTR_EL0`, cleaning by address).
+  - BusyBox 1.37.0, statically linked against musl, built into the kernel as `/bin/busybox`, until step 4 brings a file system. Without `init=`, the kernel still runs step 2's test program.
+- **Proofs:**
+  - The ELF parser never reads outside the file. Every segment it accepts lies inside the file and inside user space, and no two share a page.
+  - The loader maps each page to its own frame, and no page's copy runs past its frame or past the file.
+  - The initial stack's pointer is 16-byte aligned, and the image fits in the stack. Each pointer points to its argument or variable, followed by a zero byte. The auxiliary vector is in place, ending with `AT_NULL`. (Verus caught a word count two short, which would have put the last words over the strings.)
+  - A successful `map` maps a page that was unmapped. `unmap` leaves its page unmapped, and no other page's translation changes.
+  - `brk`, `mmap`, and `munmap` end with a return. Every page they newly map was unmapped, and its frame is zeroed first. A successful `mmap` returns pages no mapping used.
+  - `writev` follows Linux: `EBADF`, then `EINVAL` for more than 1,024 segments, then `EFAULT` for an array outside user space. A negative length gives `EINVAL`. The first segment outside user space gives `EFAULT`, and a later one ends the list. The total is cut to `MAX_RW_COUNT`, and the call stops at the first short copy. Each segment copied lies in user space.
+  - `setuid` and `setgid` follow Linux for root and for other users; `rt_sigprocmask` applies `SIG_BLOCK`, `SIG_UNBLOCK`, and `SIG_SETMASK`, never blocks SIGKILL or SIGSTOP, and returns the old mask.
+- **Boot tests:** with `init=/bin/busybox echo hello from busybox`, the output contains `hello from busybox`, then `toykernel: init exited with status 0`, and no unimplemented syscall. With `init=/bin/busybox seq 3`, which writes through the C library's buffered output, the output contains `1`, `2`, `3`, then the same exit line.
+- **Manual check:** run `just kernel-run init=/bin/busybox echo hello from busybox`. It prints `hello from busybox`, then `toykernel: init exited with status 0`.
+- **Moved to step 6:** saving and restoring `TPIDR_EL0` and the floating-point registers, which nothing but the one process uses until then; and `mprotect`, which no program has needed yet.
 
 ### Step 4: VFS, tmpfs, and file syscalls: BusyBox `ls` and `cat`
 
@@ -196,7 +209,7 @@ Each step is one pull request against `main` and passes `just ci`. Each step add
 
 ### Step 6: processes: timer, scheduler, `fork`, `execve`, `wait4`
 
-- **Delivers:** timer interrupts; round-robin preemptive scheduling; `clone` in its `fork` and `vfork` forms; `execve` replacing a running process; `wait4`; zombie processes and reaping; reparenting orphans to `init`; `getpid`, `getppid`, `gettid`; `rt_sigaction` and `rt_sigprocmask` recording handlers and masks (delivery comes in step 7); `nanosleep`, `clock_nanosleep`, `clock_gettime`; `uname`; `getuid`, `geteuid`, `getgid`, `getegid`.
+- **Delivers:** timer interrupts; saving and restoring each process's `TPIDR_EL0` and floating-point registers; `mprotect`; round-robin preemptive scheduling; `clone` in its `fork` and `vfork` forms; `execve` replacing a running process; `wait4`; zombie processes and reaping; reparenting orphans to `init`; `getpid`, `getppid`, `gettid`; `rt_sigaction` and `rt_sigprocmask` recording handlers and masks (delivery comes in step 7); `nanosleep`, `clock_nanosleep`, `clock_gettime`; `uname`; `getuid`, `geteuid`, `getgid`, `getegid`.
 - **Proofs:** every process except `init` has a living parent; reparenting on exit keeps this true; after `wait4` reaps a child, the child is gone. `wait4` encodes the exit status as Linux does. With $N$ runnable processes and a time slice of $q$ ticks, every runnable process runs within $N \cdot q$ ticks. Every frame has exactly one owner.
 - **Boot tests:** with `init=/bin/sh -c "echo parent; /bin/echo child; exit 3"`, the output contains `parent`, `child`, then `toykernel: init exited with status 3`. With `init=/bin/sh -c "sleep 1; echo done"`, `done` appears no earlier than 1 second after boot.
 - **Manual check:** run `just kernel-run init=/bin/sh -c "echo parent; /bin/echo child; exit 3"`. It prints those lines, then `toykernel: init exited with status 3`.
@@ -222,7 +235,7 @@ Each step is one pull request against `main` and passes `just ci`. Each step add
 | 0: toolchain, boot, and test harness | done |
 | 1: physical memory, page tables, kernel heap | done |
 | 2: user mode and the event/action loop | done |
-| 3: ELF loading and process start | not started |
+| 3: ELF loading and process start | done |
 | 4: VFS, tmpfs, and file syscalls | not started |
 | 5: terminal input | not started |
 | 6: processes | not started |

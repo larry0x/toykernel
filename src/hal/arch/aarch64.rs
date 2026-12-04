@@ -16,6 +16,8 @@ pub const KERNEL_OFFSET: u64 = 0xffff_0000_0000_0000;
 
 unsafe extern "C" {
     fn copy_from_user(dst: *mut u8, src: u64, len: usize) -> usize;
+    fn copy_to_user(dst: u64, src: *const u8, len: usize) -> usize;
+    fn flush_tlb();
     fn enter_user(entry: u64, sp: u64, ttbr0: u64) -> !;
     static init_program_start: u8;
     static init_program_end: u8;
@@ -28,6 +30,22 @@ pub fn read_user(dst: &mut [u8], src: u64) -> usize {
     // SAFETY: `dst` is valid for its length; the loads check EL0's
     // permissions, and a fault on one ends the copy.
     unsafe { copy_from_user(dst.as_mut_ptr(), src, dst.len()) }
+}
+
+/// Copies `src` into user memory at address `dst`, and returns how many
+/// bytes it copied: all of them, or those before the first byte user code
+/// may not write, such as an unmapped one, a read-only one, or one in the
+/// kernel.
+pub fn write_user(dst: u64, src: &[u8]) -> usize {
+    // SAFETY: `src` is valid for its length; the stores check EL0's
+    // permissions, and a fault on one ends the copy.
+    unsafe { copy_to_user(dst, src.as_ptr(), src.len()) }
+}
+
+/// Drops every cached translation, after the page tables changed.
+pub fn sync_translations() {
+    // SAFETY: flushing the TLB changes no memory.
+    unsafe { flush_tlb() }
 }
 
 /// Starts running user code at `entry`, with the stack pointer at `sp`,

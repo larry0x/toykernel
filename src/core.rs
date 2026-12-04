@@ -13,6 +13,7 @@ pub mod dtb;
 pub mod elf;
 pub mod frames;
 pub mod kernel;
+pub mod memory;
 pub mod paging;
 pub mod process;
 pub mod stack;
