@@ -1,0 +1,76 @@
+# The shared recipes: format, lint, test, and bump, for every language. They
+# come from the monorepo repository, https://github.com/larry0x/monorepo, and
+# `just sync-tools` copies them into base.just. This file holds the recipes of
+# this repository alone, and replaces a shared recipe by defining one of the
+# same name.
+import 'base.just'
+
+# ----------------------------------- Kernel -----------------------------------
+
+# The bare-metal target, and the kernel image built for it.
+kernel_target := "aarch64-unknown-none-softfloat"
+kernel_image := "target/" + kernel_target + "/release/toykernel"
+
+# Like `enter` in base.just, but for the `kernel` dev shell, which adds Verus
+# and QEMU. The base recipes' check of IN_NIX_SHELL cannot tell the two shells
+# apart, so this checks the variable only the `kernel` shell sets.
+enter_kernel := '[ -n "${TOYKERNEL_SHELL:-}" ] || exec nix develop .#kernel --command bash -euo pipefail "$0" "$@"'
+
+# Every check CI runs: the shared ones, then the kernel's.
+#
+# Run every check: formatting, linters, tests, proofs, and boot tests
+[group('all')]
+ci: install-js-deps fmt-check lint test kernel-lint verify kernel-boot-test
+
+# Build the kernel image
+[group('kernel')]
+[script]
+kernel-build:
+  {{ enter_kernel }}
+  cargo build --release --target {{ kernel_target }}
+
+# `lint-rust` checks the crate as built for the host, which leaves out the HAL;
+# this checks it as built for the bare-metal target.
+#
+# Lint the kernel as built for the bare-metal target
+[group('kernel')]
+[script]
+kernel-lint:
+  {{ enter_kernel }}
+  cargo clippy --release --target {{ kernel_target }} -- -D warnings
+
+# The arguments become the kernel's command line. On an Apple Silicon Mac,
+# Apple's hypervisor runs the guest natively; elsewhere, QEMU emulates a
+# Cortex-A72. The boot tests in tests/boot.rs start QEMU the same way.
+#
+# Boot the kernel in QEMU, with the arguments as its command line; quit with Ctrl-A, then X
+[group('kernel')]
+[script]
+[positional-arguments]
+kernel-run *args: kernel-build
+  {{ enter_kernel }}
+  if [ "$(uname -s)-$(uname -m)" = Darwin-arm64 ]; then
+    cpu=(-accel hvf -cpu host)
+  else
+    cpu=(-cpu cortex-a72)
+  fi
+  cmdline=()
+  if [ $# -gt 0 ]; then
+    cmdline=(-append "$*")
+  fi
+  qemu-system-aarch64 -machine virt,gic-version=3 -m 256M -smp 1 -nographic -no-reboot \
+    "${cpu[@]}" -kernel {{ kernel_image }} "${cmdline[@]}"
+
+# Run the boot tests: boot the kernel in QEMU, and check its output
+[group('kernel')]
+[script]
+kernel-boot-test: kernel-build
+  {{ enter_kernel }}
+  TOYKERNEL_KERNEL={{ kernel_image }} RUST_BACKTRACE=1 cargo test --test boot -- --ignored
+
+# Prove the core with Verus
+[group('kernel')]
+[script]
+verify:
+  {{ enter_kernel }}
+  cargo verus verify

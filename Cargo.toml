@@ -1,0 +1,14 @@
+[package]
+name    = "toykernel"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata.verus]
+verify = true
+
+# Verus's standard library, which brings its macros. A normal build erases the
+# specifications and proofs; `just verify` runs Verus over them. The version
+# is the crates.io release of the same date as the Verus release in flake.nix.
+[dependencies]
+vstd = { version = "=0.0.0-2026-11-29-0413", default-features = false }
