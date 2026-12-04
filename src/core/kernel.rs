@@ -1498,4 +1498,57 @@ mod tests {
             [Action::Return(-EBADF)]
         );
     }
+
+    #[test]
+    fn mapping_and_unmapping_in_a_loop_does_not_grow_the_tables() {
+        // Room for 2 MiB of pages and their tables.
+        let mut frames = FrameAllocator::new(0x80000, 600);
+        let tables = PageTables::new(frames.alloc().unwrap());
+        let mut state = KernelState::new(Memory::new(tables, frames, 0x56_2000).unwrap());
+        let rw = PROT_READ | PROT_WRITE;
+        let anon = MAP_PRIVATE | MAP_ANONYMOUS;
+        let mut counts = Vec::new();
+        for _ in 0..1000 {
+            let actions = syscall(&mut state, SYS_MMAP, [0, 0x20_0000, rw, anon, u64::MAX, 0]);
+            let Some(&Action::Return(address)) = actions.last() else {
+                panic!("{actions:?}")
+            };
+            assert_eq!(
+                address as u64,
+                crate::core::memory::MMAP_BASE,
+                "the same addresses, reused"
+            );
+            syscall(
+                &mut state,
+                SYS_MUNMAP,
+                [address as u64, 0x20_0000, 0, 0, 0, 0],
+            );
+            counts.push(state.tables().table_count());
+        }
+        assert!(
+            counts.iter().all(|&c| c == counts[0]),
+            "the tables grew: {counts:?}"
+        );
+    }
+
+    #[test]
+    fn a_reservation_is_not_handed_out_until_unmapped() {
+        let mut state = state();
+        let anon = MAP_PRIVATE | MAP_ANONYMOUS;
+        let mmap = |state: &mut KernelState, prot| match syscall(
+            state,
+            SYS_MMAP,
+            [0, PAGE, prot, anon, u64::MAX, 0],
+        )
+        .last()
+        {
+            Some(&Action::Return(address)) => address as u64,
+            other => panic!("{other:?}"),
+        };
+        let reserved = mmap(&mut state, 0);
+        let mapped = mmap(&mut state, PROT_READ);
+        assert_eq!(mapped, reserved + PAGE);
+        syscall(&mut state, SYS_MUNMAP, [reserved, PAGE, 0, 0, 0, 0]);
+        assert_eq!(mmap(&mut state, PROT_READ), reserved);
+    }
 }

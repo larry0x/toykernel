@@ -26,8 +26,9 @@ pub struct Memory {
     /// on a page boundary; and the program break, which `brk` sets.
     brk_start: u64,
     brk: u64,
-    /// Where the next mapping goes.
-    mmap_next: u64,
+    /// The pages an `mmap` without access reserved: they map nothing, and
+    /// no other `mmap` may take them until `munmap` frees them.
+    reserved: Vec<u64>,
 }
 
 /// Whether the `count` pages from `first` lie inside the address space.
@@ -42,8 +43,6 @@ impl Memory {
         &&& forall|f: u64| self.frames.frames().contains(f) ==> f < super::paging::FRAME_LIMIT
         &&& self.brk_start % PAGE == 0
         &&& self.brk_start <= self.brk <= MMAP_BASE
-        &&& self.mmap_next % PAGE == 0
-        &&& MMAP_BASE <= self.mmap_next <= MMAP_LIMIT
     }
 
     /// What virtual page `vpn` translates to.
@@ -75,7 +74,7 @@ impl Memory {
         if brk_start % PAGE != 0 || brk_start > MMAP_BASE {
             return None;
         }
-        Some(Memory { tables, frames, brk_start, brk: brk_start, mmap_next: MMAP_BASE })
+        Some(Memory { tables, frames, brk_start, brk: brk_start, reserved: Vec::new() })
     }
 
     /// Maps the `count` pages from `first`, which must be unmapped, to new
@@ -89,7 +88,7 @@ impl Memory {
             final(self).wf(),
             final(self).brk == old(self).brk,
             final(self).brk_start == old(self).brk_start,
-            final(self).mmap_next == old(self).mmap_next,
+            final(self).reserved@ == old(self).reserved@,
             match r {
                 Some(frames) => {
                     &&& frames@.len() == count
@@ -114,7 +113,7 @@ impl Memory {
                 a == *old(self),
                 self.brk == a.brk,
                 self.brk_start == a.brk_start,
-                self.mmap_next == a.mmap_next,
+                self.reserved@ == a.reserved@,
                 forall|v: u64|
                     first <= v < first + i ==> a.tables.translate(v) is None && #[trigger] self.tables.translate(v)
                         == Some(Mapping { frame: taken@[v - first], flags }),
@@ -167,7 +166,7 @@ impl Memory {
             final(self).wf(),
             final(self).brk == old(self).brk,
             final(self).brk_start == old(self).brk_start,
-            final(self).mmap_next == old(self).mmap_next,
+            final(self).reserved@ == old(self).reserved@,
             forall|v: u64|
                 first <= v < first + taken@.len() ==> #[trigger] final(self).tables.translate(v) is None,
             forall|v: u64|
@@ -183,7 +182,7 @@ impl Memory {
                 a == *old(self),
                 self.brk == a.brk,
                 self.brk_start == a.brk_start,
-                self.mmap_next == a.mmap_next,
+                self.reserved@ == a.reserved@,
                 forall|v: u64| first <= v < first + i ==> #[trigger] self.tables.translate(v) is None,
                 forall|v: u64|
                     v < super::paging::VPN_LIMIT && !(first <= v < first + i) ==> #[trigger] self.tables.translate(v)
@@ -209,7 +208,7 @@ impl Memory {
             final(self).wf(),
             final(self).brk == old(self).brk,
             final(self).brk_start == old(self).brk_start,
-            final(self).mmap_next == old(self).mmap_next,
+            final(self).reserved@ == old(self).reserved@,
             forall|v: u64| first <= v < first + count ==> #[trigger] final(self).tables.translate(v) is None,
             forall|v: u64|
                 v < super::paging::VPN_LIMIT && !(first <= v < first + count) ==> #[trigger] final(self).tables.translate(v) == old(self).tables.translate(v),
@@ -224,7 +223,7 @@ impl Memory {
                 a == *old(self),
                 self.brk == a.brk,
                 self.brk_start == a.brk_start,
-                self.mmap_next == a.mmap_next,
+                self.reserved@ == a.reserved@,
                 forall|v: u64| first <= v < first + i ==> #[trigger] self.tables.translate(v) is None,
                 forall|v: u64|
                     v < super::paging::VPN_LIMIT && !(first <= v < first + i) ==> #[trigger] self.tables.translate(v)
@@ -254,6 +253,26 @@ impl Memory {
                     == old(self).translate(v),
     {
         self.unmap_range(first, count);
+        let mut kept: Vec<u64> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.reserved.len()
+            invariant
+                self.wf(),
+                i <= self.reserved@.len(),
+                self.brk_value() == old(self).brk_value(),
+                forall|v: u64| first <= v < first + count ==> #[trigger] self.translate(v) is None,
+                forall|v: u64|
+                    v < super::paging::VPN_LIMIT && !(first <= v < first + count) ==> #[trigger] self.translate(v)
+                        == old(self).translate(v),
+            decreases self.reserved@.len() - i,
+        {
+            let vpn = self.reserved[i];
+            if vpn < first || vpn - first >= count {
+                kept.push(vpn);
+            }
+            i += 1;
+        }
+        self.reserved = kept;
     }
 
     /// `brk`: moves the program break to `addr`, mapping or unmapping the
@@ -309,10 +328,12 @@ impl Memory {
         }
     }
 
-    /// Anonymous `mmap` of `pages` pages: maps them, at an address no
-    /// mapping uses, to new frames with `flags`, or, for `None` (no access),
-    /// only reserves their addresses. Returns the address and the frames to
-    /// zero; or `None` if no room or frame is left, changing nothing.
+    /// Anonymous `mmap` of `pages` pages: maps them, at the lowest address
+    /// from [`MMAP_BASE`] where no page is mapped or reserved, to new frames
+    /// with `flags`, or, for `None` (no access), only reserves them. Reusing
+    /// freed addresses keeps a loop of `mmap` and `munmap` from growing the
+    /// page tables. Returns the address and the frames to zero; or `None` if
+    /// no room or frame is left, changing nothing.
     #[allow(clippy::question_mark, reason = "Verus has no specification for ? on Option")]
     pub fn mmap(&mut self, pages: u64, flags: Option<Flags>) -> (r: Option<(u64, Vec<u64>)>)
         requires
@@ -335,24 +356,18 @@ impl Memory {
                     == old(self).translate(v),
             },
     {
-        if pages == 0 || pages > (MMAP_LIMIT - self.mmap_next) / PAGE {
-            return None;
-        }
-        let address = self.mmap_next;
-        let first = address / PAGE;
-        // Pages at or above mmap_next were never mapped: mappings go only
-        // below it, and it only grows.
-        let unused = self.unused_from(first, pages);
-        if !unused {
-            return None;
-        }
+        let first = match self.find_free(pages) {
+            Some(first) => first,
+            None => return None,
+        };
+        let address = first * PAGE;
         let zero = match flags {
             Some(flags) => match self.map_range(first, pages, flags) {
                 Some(frames) => {
                     proof {
                         assert forall|v: u64|
-                            v < super::paging::VPN_LIMIT && old(self).tables.translate(v) != #[trigger] self.tables.translate(v)
-                                implies (self.tables.translate(v) matches Some(m) && frames@.contains(m.frame)) by {
+                            v < super::paging::VPN_LIMIT && old(self).translate(v) != #[trigger] self.translate(v)
+                                implies (self.translate(v) matches Some(m) && frames@.contains(m.frame)) by {
                             assert(frames@[v - first] == frames@[(v - first) as int]);
                         }
                     }
@@ -360,36 +375,85 @@ impl Memory {
                 },
                 None => return None,
             },
-            None => Vec::new(),
+            None => {
+                let mut i: u64 = 0;
+                while i < pages
+                    invariant
+                        self.wf(),
+                        self.brk_value() == old(self).brk_value(),
+                        forall|v: u64| #[trigger] self.translate(v) == old(self).translate(v),
+                        first + pages <= MMAP_LIMIT / PAGE,
+                        i <= pages,
+                    decreases pages - i,
+                {
+                    self.reserved.push(first + i);
+                    i += 1;
+                }
+                Vec::new()
+            },
         };
-        self.mmap_next = address + pages * PAGE;
         Some((address, zero))
     }
 
-    /// Whether the `count` pages from `first` all translate to nothing.
-    fn unused_from(&self, first: u64, count: u64) -> (r: bool)
+    /// The lowest page from [`MMAP_BASE`] that starts `count` pages, below
+    /// [`MMAP_LIMIT`], none of them mapped or reserved.
+    ///
+    /// shortcut: a linear scan, page by page; keep a list of free ranges
+    /// when processes map many regions.
+    fn find_free(&self, count: u64) -> (r: Option<u64>)
         requires
             self.wf(),
-            pages_ok(first, count),
         ensures
-            r ==> forall|v: u64| first <= v < first + count ==> #[trigger] self.tables.translate(v) is None,
+            r matches Some(first) ==> {
+                &&& first >= MMAP_BASE / PAGE
+                &&& first + count <= MMAP_LIMIT / PAGE
+                &&& count > 0
+                &&& forall|v: u64| first <= v < first + count ==> #[trigger] self.translate(v) is None
+            },
     {
-        let mut i: u64 = 0;
-        while i < count
+        if count == 0 || count > (MMAP_LIMIT - MMAP_BASE) / PAGE {
+            return None;
+        }
+        let limit = MMAP_LIMIT / PAGE;
+        let mut start = MMAP_BASE / PAGE;
+        let mut v = start;
+        while v < limit && v - start < count
             invariant
                 self.wf(),
-                pages_ok(first, count),
-                i <= count,
-                forall|v: u64| first <= v < first + i ==> #[trigger] self.tables.translate(v) is None,
-            decreases count - i,
+                MMAP_BASE / PAGE <= start <= v <= limit,
+                limit == MMAP_LIMIT / PAGE,
+                v - start <= count,
+                forall|u: u64| start <= u < v ==> #[trigger] self.translate(u) is None,
+            decreases limit - v,
         {
-            if self.tables.lookup(first + i).is_some() {
-                return false;
+            if self.tables.lookup(v).is_some() || self.is_reserved(v) {
+                start = v + 1;
+            }
+            v += 1;
+        }
+        if v - start == count {
+            Some(start)
+        } else {
+            None
+        }
+    }
+
+    /// Whether page `vpn` is reserved.
+    fn is_reserved(&self, vpn: u64) -> bool {
+        let mut i: usize = 0;
+        while i < self.reserved.len()
+            invariant
+                i <= self.reserved@.len(),
+            decreases self.reserved@.len() - i,
+        {
+            if self.reserved[i] == vpn {
+                return true;
             }
             i += 1;
         }
-        true
+        false
     }
+
 }
 
 } // verus!

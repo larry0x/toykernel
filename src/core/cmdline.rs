@@ -20,9 +20,9 @@ const MAX_INIT_ENVS: usize = 32;
 
 /// The first process, as the command line describes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InitCommand<'a> {
-    /// The program, from `init=`.
-    pub path: Option<&'a [u8]>,
+pub struct InitCommand {
+    /// The program, from the last `init=` before any `--`.
+    pub path: Option<Vec<u8>>,
     /// The arguments after the program's name, which is the first argument
     /// the program sees.
     pub args: Vec<Vec<u8>>,
@@ -63,20 +63,11 @@ fn words(cmdline: &[u8]) -> Vec<Vec<u8>> {
 
 /// Reads the first process's program, arguments, and environment from the
 /// kernel command line.
-pub fn parse(cmdline: &[u8]) -> InitCommand<'_> {
+pub fn parse(cmdline: &[u8]) -> InitCommand {
     let mut path = None;
     let mut args: Vec<Vec<u8>> = Vec::new();
     let mut env: Vec<Vec<u8>> = vec![b"HOME=/".to_vec(), b"TERM=linux".to_vec()];
     let mut after_dashes = false;
-    // `init=` is found in the raw command line, so that `path` can borrow
-    // from it; the words carry no quotes for it.
-    for raw in cmdline.split(|&b| b == b' ') {
-        if let Some(value) = raw.strip_prefix(b"init=")
-            && !value.is_empty()
-        {
-            path = Some(value);
-        }
-    }
     for word in words(cmdline) {
         if after_dashes {
             if args.len() < MAX_INIT_ARGS {
@@ -88,7 +79,10 @@ pub fn parse(cmdline: &[u8]) -> InitCommand<'_> {
             after_dashes = true;
             continue;
         }
-        if word.starts_with(b"init=") {
+        if let Some(value) = word.strip_prefix(b"init=") {
+            if !value.is_empty() {
+                path = Some(value.to_vec());
+            }
             continue;
         }
         match word.iter().position(|&b| b == b'=') {
@@ -125,7 +119,7 @@ mod tests {
     #[test]
     fn splits_the_program_its_arguments_and_its_environment() {
         let init = parse(b"init=/bin/busybox echo hello LANG=C toykernel.selftest=write-text");
-        assert_eq!(init.path, Some(&b"/bin/busybox"[..]));
+        assert_eq!(init.path.as_deref(), Some(&b"/bin/busybox"[..]));
         assert_eq!(init.args, strings(&["echo", "hello"]));
         assert_eq!(init.env, strings(&["HOME=/", "TERM=linux", "LANG=C"]));
     }
@@ -134,6 +128,26 @@ mod tests {
     fn passes_everything_after_dashes_as_arguments() {
         let init = parse(b"init=/bin/sh -- -c echo A=B x.y");
         assert_eq!(init.args, strings(&["-c", "echo", "A=B", "x.y"]));
+    }
+
+    #[test]
+    fn init_after_dashes_is_an_argument() {
+        let init = parse(b"init=/bin/busybox echo -- init=/missing");
+        assert_eq!(init.path.as_deref(), Some(&b"/bin/busybox"[..]));
+        assert_eq!(init.args, strings(&["echo", "init=/missing"]));
+    }
+
+    #[test]
+    fn a_quoted_init_loses_its_quotes() {
+        assert_eq!(
+            parse(b"init=\"/bin/busybox\" echo").path.as_deref(),
+            Some(&b"/bin/busybox"[..])
+        );
+    }
+
+    #[test]
+    fn the_last_init_wins() {
+        assert_eq!(parse(b"init=/a init=/b").path.as_deref(), Some(&b"/b"[..]));
     }
 
     #[test]

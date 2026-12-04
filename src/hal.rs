@@ -164,7 +164,7 @@ extern "C" fn kmain() -> ! {
     // The first process: the program `init=` names, or, without one, the
     // built-in test program.
     let init = cmdline::parse(bootargs.as_bytes());
-    let start = match init.path {
+    let start = match init.path.as_deref() {
         Some(b"/bin/busybox") => start_executable(&mut frames, BUSYBOX, &init),
         Some(path) => panic!(
             "no program at {}",
@@ -234,7 +234,7 @@ fn start_executable(
 
     // The program's name is its first argument.
     let mut args = Vec::new();
-    args.push(init.path.expect("init has a path").to_vec());
+    args.push(init.path.clone().expect("init has a path"));
     args.extend(init.args.iter().cloned());
     let aux = [
         (AT_PHDR, exe.phdr),
