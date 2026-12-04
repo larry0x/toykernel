@@ -20,8 +20,7 @@
       "inputs": {
         "nixpkgs": "nixpkgs",
         "rust-overlay": "rust-overlay",
-        "tools": "tools",
-        "verus": "verus"
+        "tools": "tools"
       }
     },
     "rust-overlay": {
@@ -61,22 +60,6 @@
       "original": {
         "owner": "larry0x",
         "repo": "monorepo",
-        "type": "github"
-      }
-    },
-    "verus": {
-      "flake": false,
-      "locked": {
-        "lastModified": 1796413211,
-        "narHash": "sha256-xaFbvvrvx4thwgoBnIk/lWQzcKgdy1kl/1A5WQVgOoU=",
-        "owner": "verus-lang",
-        "repo": "verus",
-        "rev": "45065dee9d14b921e22cb56b3b43cdc84f49bfd3",
-        "type": "github"
-      },
-      "original": {
-        "owner": "verus-lang",
-        "repo": "verus",
         "type": "github"
       }
     }

@@ -49,8 +49,12 @@ One Cargo package with one binary target:
 ```plain
 src/
   main.rs       // the bare-metal entry point; declares the two modules; an empty `main` on the host
-  core/         // pure logic and Verus proofs; compiled for the host and for the target
-  hal/          // compiled only when target_os = "none"
+  core.rs       // pure logic and Verus proofs; compiled for the host and for the target
+  core/
+  hal.rs        // compiled only when target_os = "none"
+  hal/
+    arch/
+      aarch64/  // boot code, linker script, and every other piece of code specific to aarch64
 tests/
   boot.rs       // boot tests: start QEMU, drive the serial terminal, check the output
 ```
@@ -98,6 +102,7 @@ The syscalls to implement are the ones these programs make on Linux, found by ru
 ### How each step is checked
 
 - **Proofs:** `just verify` runs Verus over `core`.
+- **Lint of the bare-metal build:** `just kernel-lint` runs clippy for the bare-metal target, the only build that includes the HAL.
 - **Unit tests:** `cargo test` runs `core`'s tests on the host.
 - **Boot tests:** `just kernel-boot-test` boots the kernel in QEMU, types into the serial terminal, and checks the output. Each test ends with the kernel powering off, so QEMU exits with no timeout needed. A test fails if QEMU has not exited after 30 seconds.
 - **Differential tests (from step 8):** the same initramfs and the same typed commands run on a real Linux kernel (nixpkgs' aarch64 kernel), and the two outputs must match, after replacing timestamps.
@@ -136,11 +141,11 @@ Each step is one pull request against `main` and passes `just ci`. Each step add
 
 ### Step 0: toolchain, boot, and test harness
 
-- **Delivers:** a `kernel` dev shell with Verus, Z3, and QEMU; the justfile recipes `kernel-build`, `kernel-run`, `kernel-boot-test`, and `verify`, with `ci` redefined to include the last two; a CI job that runs them; the package skeleton; boot assembly (set the stack pointer, zero the BSS (block starting symbol) section, jump to Rust); PL011 output; a panic handler that prints the panic message and powers off; PSCI power-off.
-- **Proofs:** one lemma, to show the Verus pipeline works: for every 64-bit address `a`, `align_down(a, 4096)` is a multiple of 4,096, is at most `a`, and `a - align_down(a, 4096)` is less than 4,096.
+- **Delivers:** a `kernel` dev shell with Verus, Z3, and QEMU; the justfile recipes `kernel-build`, `kernel-lint`, `kernel-run`, `kernel-boot-test`, and `verify`, with `ci` redefined to include `kernel-lint`, `verify`, and `kernel-boot-test`; a CI job that runs them; the package skeleton; boot assembly (set the stack pointer, zero the BSS (block starting symbol) section, jump to Rust); PL011 output; a panic handler that prints the panic message and powers off; PSCI power-off.
+- **Proofs:** one lemma, to show the Verus pipeline works: for every 64-bit address `a`, `align_down(a)` is a multiple of 4,096, is at most `a`, and `a - align_down(a)` is less than 4,096.
 - **Boot test:** the output contains `toykernel: booted`, and QEMU exits with status 0.
 - **Manual check:** on a Mac with nix installed, in the repository's root folder, run `just kernel-run`. It prints `toykernel: booted`, then `toykernel: powering off`, and returns to the terminal prompt.
-- **Settles:** how Verus is built in Nix (from source, or from its release binaries), which Z3 version it needs, and how the package depends on `vstd` (Verus's standard library) for the normal build.
+- **Settled:** Verus comes from its release zip, pinned in `flake.nix`, which carries the Z3 version it needs (4.16.0). The Rust toolchain is the release that zip was built with, because `rust_verify` links against that release's compiler library. The normal build takes `vstd` (Verus's standard library) from crates.io, at the version of the same date.
 
 ### Step 1: physical memory, page tables, kernel heap
 
@@ -203,7 +208,7 @@ Each step is one pull request against `main` and passes `just ci`. Each step add
 
 | Step | Status |
 |---|---|
-| 0: toolchain, boot, and test harness | not started |
+| 0: toolchain, boot, and test harness | done |
 | 1: physical memory, page tables, kernel heap | not started |
 | 2: user mode and the event/action loop | not started |
 | 3: ELF loading and process start | not started |

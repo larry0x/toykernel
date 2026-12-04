@@ -35,3 +35,32 @@ jobs:
 
   markdown:
     uses: larry0x/monorepo/.github/workflows/markdown.yml@ad9b665316b10c109f40f7b0e8949a5d83f1624a
+
+  # The kernel's own checks, which no shared workflow knows: the lint of the
+  # bare-metal build, the Verus proofs, and the boot tests in QEMU. They run
+  # in the `kernel` dev shell, which adds Verus and QEMU.
+  kernel:
+    name: Kernel
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The same step as in the shared workflows: the official installer at
+      # a pinned version and checksum, in multi-user mode.
+      - name: Install nix
+        env:
+          NIX_VERSION: "2.34.9"
+          NIX_INSTALLER_SHA256: a03ce2e9eaf4ea1560260b9a93e311dbaf589d28fb5c9318f8d9e768ee6339d8
+        run: |
+          installer="$RUNNER_TEMP/install-nix"
+          curl -fsSL -o "$installer" "https://releases.nixos.org/nix/nix-$NIX_VERSION/install"
+          echo "$NIX_INSTALLER_SHA256  $installer" | sha256sum -c -
+          printf 'experimental-features = nix-command flakes\n' > "$RUNNER_TEMP/nix.conf"
+          sh "$installer" --daemon --yes --no-channel-add --nix-extra-conf-file "$RUNNER_TEMP/nix.conf"
+          echo /nix/var/nix/profiles/default/bin >> "$GITHUB_PATH"
+
+      - name: just kernel-lint verify kernel-boot-test
+        run: nix develop .#kernel --command just kernel-lint verify kernel-boot-test
