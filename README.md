@@ -70,12 +70,13 @@ On the host, `cargo clippy`, `cargo test`, and the shared CI jobs build `core` a
 | Machine | QEMU `virt`, one CPU (central processing unit), 256 MiB of RAM |
 | CPU in CI (continuous integration) | `cortex-a72` under TCG (Tiny Code Generator, QEMU's software emulation) |
 | CPU on an Apple Silicon Mac | `host` with `-accel hvf` (Apple's Hypervisor.framework) |
-| Boot | QEMU loads the kernel as an ELF (Executable and Linkable Format) file with `-kernel`; the kernel starts at EL1 (exception level 1) with the MMU (memory management unit) off |
+| Boot | QEMU loads the kernel as an ELF (Executable and Linkable Format) file with `-kernel`, 2 MiB into RAM; the kernel starts at EL1 (exception level 1) with the MMU (memory management unit) off |
 | Serial terminal | PL011 UART at physical address `0x0900_0000`, interrupt ID 33 |
 | Interrupt controller | GICv3 (Generic Interrupt Controller, version 3): distributor at `0x0800_0000`, redistributor at `0x080A_0000` |
 | Timer | the Arm generic timer's virtual timer, interrupt ID 27 |
 | Power-off | PSCI (Power State Coordination Interface) `SYSTEM_OFF`, which makes QEMU exit |
 | Paging | 4 KiB pages, 48-bit virtual addresses; user space in `TTBR0_EL1`, the kernel in the upper half in `TTBR1_EL1` |
+| Device tree | QEMU puts it, 1 MiB in size, at the start of RAM, `0x4000_0000`; it loads none when the blob does not fit in front of the kernel |
 | Kernel command line | the device tree's `/chosen/bootargs`, set by QEMU's `-append` |
 
 The device addresses above are fixed for QEMU `virt`. A comment marks them as a shortcut, to be replaced by device-tree discovery when the kernel supports a second machine.
@@ -149,11 +150,16 @@ Each step is one pull request against `main` and passes `just ci`. Each step add
 
 ### Step 1: physical memory, page tables, kernel heap
 
-- **Delivers:** a device-tree reader for `/memory` and `/chosen/bootargs`; the frame allocator; page-table construction (`core` computes the entries, `hal` writes them and turns on the MMU); the kernel running in the upper half; a kernel heap, so that `alloc`'s `Vec` and `BTreeMap` work.
-- **Proofs:** the allocator never hands out a frame twice: the allocated and unallocated sets stay disjoint, and their union stays equal to all frames. After `map(va, pa, flags)`, translating `va` gives `pa`, and every other mapping is unchanged. Encoding then decoding a page-table entry gives back the original. The device-tree reader never reads past the end of the blob.
-- **Boot test:** the output contains `toykernel: memory: 256 MiB`, `toykernel: mmu on`, and `toykernel: heap ok` (printed after allocating, filling, checking, and freeing 1 MiB).
-- **Manual check:** run `just kernel-run`. It prints the three lines above, then `toykernel: powering off`.
-- **Settles:** whether QEMU passes `-append` to an ELF kernel through the device tree. If it does not, the command line becomes a build-time setting.
+- **Delivers:** a device-tree reader for `/memory` and `/chosen/bootargs`; the frame allocator, a bitmap; the kernel running in the upper half, where every physical address `pa` is mapped at `0xFFFF_0000_0000_0000 + pa`; and a kernel heap, so that `alloc`'s `Vec` and `BTreeMap` work. The boot code turns the MMU on with boot page tables that map the first 2 GiB of physical addresses with 1 GiB blocks. Then `core` computes the kernel's page tables, with 4 KiB pages: code read-only and executable, read-only data read-only, all other RAM writable and never executable, and the UART as device memory. `hal` writes them to their frames, and switches TTBR1 to them from identity-mapped code.
+- **Proofs:**
+  - The device-tree reader never reads outside the blob, terminates, and returns a command line that lies inside the blob.
+  - The allocator's `alloc` returns a frame that was unallocated, and marks exactly that frame allocated, so it never hands out a frame twice. `free` frees only an allocated frame. The allocated and unallocated frames partition the RAM.
+  - After `map(vpn, m)` succeeds, `vpn` translates to `m`, and no other page's translation changes. When `map` fails, no translation changes. Translation is defined as the MMU's four-level walk.
+  - Encoding a page descriptor, then decoding it, gives back the original mapping; likewise for table descriptors.
+  - The kernel's tables translate every frame of the RAM to itself, with the flags its section calls for, and the UART's frame to itself as device memory.
+- **Boot tests:** with no command line, the output is exactly `toykernel: booted`, `toykernel: memory: 256 MiB`, `toykernel: heap ok` (printed after allocating, filling, checking, and freeing 1 MiB and a map of 1,000 entries), `toykernel: kernel page tables on: 133 tables`, and `toykernel: powering off`. With `init=/bin/sh hello world`, the output contains `toykernel: command line: init=/bin/sh hello world`.
+- **Manual check:** run `just kernel-run`. It prints the five lines above.
+- **Settled:** QEMU passes `-append` to an ELF kernel through the device tree's `/chosen/bootargs`. Its device tree is 1 MiB, and it loads none when the blob does not fit in front of the kernel, so the kernel is loaded 2 MiB into RAM.
 
 ### Step 2: user mode and the event/action loop
 
@@ -209,7 +215,7 @@ Each step is one pull request against `main` and passes `just ci`. Each step add
 | Step | Status |
 |---|---|
 | 0: toolchain, boot, and test harness | done |
-| 1: physical memory, page tables, kernel heap | not started |
+| 1: physical memory, page tables, kernel heap | done |
 | 2: user mode and the event/action loop | not started |
 | 3: ELF loading and process start | not started |
 | 4: VFS, tmpfs, and file syscalls | not started |

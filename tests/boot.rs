@@ -79,7 +79,11 @@ fn boots_and_powers_off() {
     let output = boot("");
     assert_eq!(
         output,
-        "toykernel: booted\ntoykernel: memory: 256 MiB\ntoykernel: powering off\n"
+        "toykernel: booted\n\
+         toykernel: memory: 256 MiB\n\
+         toykernel: heap ok\n\
+         toykernel: kernel page tables on: 133 tables\n\
+         toykernel: powering off\n"
     );
 }
 

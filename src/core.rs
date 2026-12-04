@@ -2,10 +2,12 @@
 //! global state, and no access to hardware, proven correct with Verus.
 
 #![forbid(unsafe_code)]
-// FIXME: nothing calls the core yet, on the host or on the target; step 1's
-// frame allocator calls `align_down`. From then on, only the host needs this
-// allowance, where tests are the only callers.
+// The compiler erases specifications and proofs, so an item only they use,
+// such as a constant in a postcondition, looks unused to it; and the core
+// grows API, proven and tested, before the HAL calls it.
 #![allow(dead_code)]
 
 pub mod addr;
 pub mod dtb;
+pub mod frames;
+pub mod paging;
