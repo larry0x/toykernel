@@ -10,4 +10,6 @@
 pub mod addr;
 pub mod dtb;
 pub mod frames;
+pub mod kernel;
 pub mod paging;
+pub mod process;

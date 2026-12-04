@@ -1,12 +1,52 @@
-//! aarch64: the boot code, the switch to new kernel page tables, and power-off
-//! through PSCI.
+//! aarch64: the boot code, exception handling, the moves between the kernel
+//! and user space, and power-off through PSCI.
 
 mod psci;
+mod trap;
 
 pub use psci::system_off;
 
 core::arch::global_asm!(include_str!("aarch64/boot.s"));
+core::arch::global_asm!(include_str!("aarch64/vectors.s"));
+core::arch::global_asm!(include_str!("aarch64/init.s"));
 
 /// Every physical address `pa` is mapped at `KERNEL_OFFSET + pa`, in the
 /// upper half of the virtual address space, which TTBR1 translates.
 pub const KERNEL_OFFSET: u64 = 0xffff_0000_0000_0000;
+
+unsafe extern "C" {
+    fn copy_from_user(dst: *mut u8, src: u64, len: usize) -> usize;
+    fn enter_user(entry: u64, sp: u64, ttbr0: u64) -> !;
+    static init_program_start: u8;
+    static init_program_end: u8;
+}
+
+/// Copies user memory from address `src` into `dst`, and returns how many
+/// bytes it copied: all of them, or those before the first byte user code
+/// may not read, such as an unmapped one or one in the kernel.
+pub fn read_user(dst: &mut [u8], src: u64) -> usize {
+    // SAFETY: `dst` is valid for its length; the loads check EL0's
+    // permissions, and a fault on one ends the copy.
+    unsafe { copy_from_user(dst.as_mut_ptr(), src, dst.len()) }
+}
+
+/// Starts running user code at `entry`, with the stack pointer at `sp`,
+/// under the page tables whose level-0 table is at physical address `ttbr0`.
+///
+/// # Safety
+///
+/// The tables must be written to their frames, and map `entry` executable
+/// by user code; the kernel's state must be set up for the traps to come.
+pub unsafe fn run_user(entry: u64, sp: u64, ttbr0: u64) -> ! {
+    // SAFETY: as the caller promises.
+    unsafe { enter_user(entry, sp, ttbr0) }
+}
+
+/// The first user program's machine code, from init.s.
+pub fn init_program() -> &'static [u8] {
+    let start = &raw const init_program_start;
+    let end = &raw const init_program_end;
+    // SAFETY: init.s places the program's bytes between the two symbols, in
+    // read-only data.
+    unsafe { core::slice::from_raw_parts(start, end as usize - start as usize) }
+}

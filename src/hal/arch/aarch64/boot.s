@@ -71,6 +71,9 @@ _start:
 upper_half:
     ldr x0, =__stack_top
     mov sp, x0
+    ldr x0, =exception_vectors
+    msr vbar_el1, x0
+    isb
     bl kmain
 
     // kmain does not return; should it, wait forever.

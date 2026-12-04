@@ -22,16 +22,20 @@ pub struct Uart;
 
 impl fmt::Write for Uart {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        for byte in s.bytes() {
-            // A terminal moves to the start of the line only on a carriage
-            // return, so each newline goes out as both, as Linux's terminals
-            // do by default.
-            if byte == b'\n' {
-                write_byte(b'\r');
-            }
-            write_byte(byte);
-        }
+        write_bytes(s.as_bytes());
         Ok(())
+    }
+}
+
+/// Writes `bytes` to the serial terminal. A terminal moves to the start of
+/// the line only on a carriage return, so each newline goes out as both, as
+/// Linux's terminals do by default.
+pub fn write_bytes(bytes: &[u8]) {
+    for &byte in bytes {
+        if byte == b'\n' {
+            write_byte(b'\r');
+        }
+        write_byte(byte);
     }
 }
 
