@@ -3,9 +3,14 @@
 
 use core::{fmt, ptr};
 
+use super::arch::KERNEL_OFFSET;
+
 // shortcut: the fixed address on QEMU's `virt` machine; read it from the
 // device tree when the kernel supports a second machine.
-const BASE: usize = 0x0900_0000;
+/// The PL011's physical address, and the virtual address the kernel reaches
+/// it at.
+pub const PHYS_BASE: u64 = 0x0900_0000;
+const BASE: usize = (KERNEL_OFFSET + PHYS_BASE) as usize;
 
 /// The data register, and the flag register with its "transmit FIFO full" bit.
 const DR: usize = 0x00;
@@ -31,8 +36,9 @@ impl fmt::Write for Uart {
 }
 
 fn write_byte(byte: u8) {
-    // SAFETY: BASE is the PL011's register block on QEMU's `virt` machine, the
-    // MMU is off so the address is physical, and the registers are 32 bits wide.
+    // SAFETY: BASE is where the page tables map the PL011's register block on
+    // QEMU's `virt` machine, as device memory, and its registers are 32 bits
+    // wide.
     unsafe {
         while ptr::read_volatile((BASE + FR) as *const u32) & FR_TXFF != 0 {}
         ptr::write_volatile((BASE + DR) as *mut u32, u32::from(byte));

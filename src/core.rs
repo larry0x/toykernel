@@ -8,3 +8,4 @@
 #![allow(dead_code)]
 
 pub mod addr;
+pub mod dtb;

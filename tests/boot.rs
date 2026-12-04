@@ -77,5 +77,18 @@ fn boot(cmdline: &str) -> String {
 #[ignore = "needs the kernel image; run `just kernel-boot-test`"]
 fn boots_and_powers_off() {
     let output = boot("");
-    assert_eq!(output, "toykernel: booted\ntoykernel: powering off\n");
+    assert_eq!(
+        output,
+        "toykernel: booted\ntoykernel: memory: 256 MiB\ntoykernel: powering off\n"
+    );
+}
+
+#[test]
+#[ignore = "needs the kernel image; run `just kernel-boot-test`"]
+fn reads_the_command_line() {
+    let output = boot("init=/bin/sh hello world");
+    assert!(
+        output.contains("toykernel: command line: init=/bin/sh hello world\n"),
+        "the kernel printed:\n{output}"
+    );
 }
