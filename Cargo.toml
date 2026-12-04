@@ -11,4 +11,9 @@ verify = true
 # specifications and proofs; `just verify` runs Verus over them. The version
 # is the crates.io release of the same date as the Verus release in flake.nix.
 [dependencies]
-vstd = { version = "=0.0.0-2026-11-29-0413", default-features = false }
+vstd = { version = "=0.0.0-2026-11-29-0413", default-features = false, features = ["alloc"] }
+
+# The kernel heap's allocator, on the bare-metal target only. `use_spin`
+# provides LockedHeap, which the global allocator needs.
+[target.'cfg(target_os = "none")'.dependencies]
+linked_list_allocator = { version = "0.10", default-features = false, features = ["use_spin"] }

@@ -16,7 +16,7 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Boots the kernel with `cmdline` as its command line, and returns what it
 /// printed, with each "\r\n" turned into "\n". Panics if QEMU does not exit
-/// within [`TIMEOUT`], or exits with a failure status.
+/// within [`TIMEOUT`], exits with a failure status, or the kernel panicked.
 fn boot(cmdline: &str) -> String {
     let kernel = env::var("TOYKERNEL_KERNEL").expect(
         "TOYKERNEL_KERNEL names the kernel image; run the tests with `just kernel-boot-test`",
@@ -70,6 +70,12 @@ fn boot(cmdline: &str) -> String {
         status.success(),
         "QEMU exited with {status}; the kernel printed:\n{output}"
     );
+    // A panic powers off as cleanly as a normal end does, so only the
+    // output tells them apart.
+    assert!(
+        !output.contains("toykernel: panic"),
+        "the kernel panicked:\n{output}"
+    );
     output
 }
 
@@ -77,5 +83,26 @@ fn boot(cmdline: &str) -> String {
 #[ignore = "needs the kernel image; run `just kernel-boot-test`"]
 fn boots_and_powers_off() {
     let output = boot("");
-    assert_eq!(output, "toykernel: booted\ntoykernel: powering off\n");
+    assert_eq!(
+        output,
+        "toykernel: booted\n\
+         toykernel: memory: 256 MiB\n\
+         toykernel: heap ok\n\
+         toykernel: kernel page tables on: 133 tables\n\
+         toykernel: powering off\n"
+    );
+}
+
+#[test]
+#[ignore = "needs the kernel image; run `just kernel-boot-test`"]
+fn reads_the_command_line() {
+    let output = boot("init=/bin/sh hello world");
+    assert!(
+        output.contains("toykernel: command line: init=/bin/sh hello world\n"),
+        "the kernel printed:\n{output}"
+    );
+    assert!(
+        output.ends_with("toykernel: powering off\n"),
+        "the kernel printed:\n{output}"
+    );
 }
