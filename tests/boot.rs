@@ -14,10 +14,31 @@ use std::{
 /// How long a boot may take, from starting QEMU to the kernel powering off.
 const TIMEOUT: Duration = Duration::from_secs(30);
 
+/// What the kernel prints when something went wrong that it cannot carry on
+/// from. Each ends in a power-off as clean as a normal end, so only the
+/// output tells them apart.
+const FAILURES: [&str; 4] = [
+    "toykernel: panic",
+    "toykernel: kernel fault",
+    "toykernel: unexpected exception",
+    "toykernel: init faulted",
+];
+
+/// Boots the kernel with `cmdline` as its command line, and returns what it
+/// printed. Panics if QEMU does not exit within [`TIMEOUT`], exits with a
+/// failure status, or the kernel printed one of [`FAILURES`].
+fn boot(cmdline: &str) -> String {
+    let output = boot_raw(cmdline);
+    for failure in FAILURES {
+        assert!(!output.contains(failure), "the kernel failed:\n{output}");
+    }
+    output
+}
+
 /// Boots the kernel with `cmdline` as its command line, and returns what it
 /// printed, with each "\r\n" turned into "\n". Panics if QEMU does not exit
-/// within [`TIMEOUT`], exits with a failure status, or the kernel panicked.
-fn boot(cmdline: &str) -> String {
+/// within [`TIMEOUT`], or exits with a failure status.
+fn boot_raw(cmdline: &str) -> String {
     let kernel = env::var("TOYKERNEL_KERNEL").expect(
         "TOYKERNEL_KERNEL names the kernel image; run the tests with `just kernel-boot-test`",
     );
@@ -70,18 +91,15 @@ fn boot(cmdline: &str) -> String {
         status.success(),
         "QEMU exited with {status}; the kernel printed:\n{output}"
     );
-    // A panic powers off as cleanly as a normal end does, so only the
-    // output tells them apart.
-    assert!(
-        !output.contains("toykernel: panic"),
-        "the kernel panicked:\n{output}"
-    );
     output
 }
 
 #[test]
 #[ignore = "needs the kernel image; run `just kernel-boot-test`"]
-fn boots_and_powers_off() {
+fn runs_init_in_user_mode() {
+    // init.s checks each outcome of `write`, and exits with status 0 only if
+    // every one was as expected; its output comes from its two writes that
+    // succeed, the second cut short by a fault.
     let output = boot("");
     assert_eq!(
         output,
@@ -89,7 +107,25 @@ fn boots_and_powers_off() {
          toykernel: memory: 256 MiB\n\
          toykernel: heap ok\n\
          toykernel: kernel page tables on: 133 tables\n\
+         hello from EL0\n\
+         ok\n\
+         toykernel: unimplemented syscall 999\n\
+         toykernel: init exited with status 0\n\
          toykernel: powering off\n"
+    );
+}
+
+#[test]
+#[ignore = "needs the kernel image; run `just kernel-boot-test`"]
+fn the_kernels_code_is_read_only() {
+    let output = boot_raw("toykernel.selftest=write-text");
+    assert!(
+        output.contains("toykernel: writing to the kernel's code\ntoykernel: kernel fault: permission fault at level 3"),
+        "the kernel printed:\n{output}"
+    );
+    assert!(
+        !output.contains("toykernel: the kernel's code is writable"),
+        "the kernel printed:\n{output}"
     );
 }
 

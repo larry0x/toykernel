@@ -163,10 +163,15 @@ Each step is one pull request against `main` and passes `just ci`. Each step add
 
 ### Step 2: user mode and the event/action loop
 
-- **Delivers:** the exception vector table; saving and restoring the trap frame; entering EL0 (exception level 0, user mode); the `step` loop with its first events and actions; `write`, `exit`, and `exit_group`; copying from user memory with fault reporting; logging of unimplemented syscalls. The first user program is a few instructions of built-in assembly that call `write(1, "hello from EL0\n", 15)`, then `exit_group(0)`.
-- **Proofs:** dispatch is total and panic-free for every syscall number and argument. An unknown number returns `-ENOSYS`. `write` returns the number of bytes copied before a fault and emits exactly those bytes, or returns `-EFAULT` when it copied none.
-- **Boot test:** the output contains `hello from EL0`, then `toykernel: init exited with status 0`.
-- **Manual check:** run `just kernel-run`. It prints the two lines above, then `toykernel: powering off`.
+- **Delivers:** the exception vector table; saving and restoring the trap frame; entering EL0 (exception level 0, user mode), with TTBR0 switched to the process's page tables; the `step` loop, with the events `Syscall` and `Copied` and the actions `CopyFromUser`, `Return`, `Exit`, and `Unimplemented`; `write`, `exit`, and `exit_group`; reading user memory with `ldtrb`, which checks EL0's permissions, so that a byte user code may not read, such as one in the kernel, ends the copy instead of crashing it; logging of unimplemented syscalls; and a handler for kernel faults, which names the fault and powers off. The first user program is built-in assembly, copied into a code page at `0x40_0000`, with a stack page below `0x8000_0000`. It checks six outcomes of `write`, and exits with status 0 only if every one was as expected. The kernel parameter `toykernel.selftest=write-text` makes the kernel write to its own code, to check that the page tables forbid it.
+- **Proofs:**
+  - `step` is total and never panics, for every event.
+  - A syscall the kernel lacks is logged, and returns `-ENOSYS`.
+  - `write` checks, in Linux's order, that the file descriptor's low 32 bits name 0, 1, or 2 (`-EBADF` otherwise), and that the whole range lies in user space (`-EFAULT` otherwise, with nothing copied). It then returns 0 for a length of 0, and otherwise asks for a copy of the range, cut to `MAX_RW_COUNT` bytes. After the copy, it returns the bytes copied, never more than it asked for, or `-EFAULT` if it copied none.
+  - `exit` and `exit_group` end the process with the low byte of their argument.
+  - The first process's page tables map its code page, executable by user code, and its stack page, writable by user code, and nothing else.
+- **Boot tests:** with no command line, the output is exactly the four lines of step 1's boot, then `hello from EL0`, `ok` (from a `write` cut short by a fault), `toykernel: unimplemented syscall 999`, `toykernel: init exited with status 0`, and `toykernel: powering off`. With `toykernel.selftest=write-text`, the output contains `toykernel: kernel fault: permission fault at level 3`.
+- **Manual check:** run `just kernel-run`. It prints the lines above. Then run `just kernel-run toykernel.selftest=write-text`. It prints `toykernel: writing to the kernel's code`, then the permission fault, then `toykernel: powering off`.
 
 ### Step 3: ELF loading and process start: BusyBox `echo`
 
@@ -216,7 +221,7 @@ Each step is one pull request against `main` and passes `just ci`. Each step add
 |---|---|
 | 0: toolchain, boot, and test harness | done |
 | 1: physical memory, page tables, kernel heap | done |
-| 2: user mode and the event/action loop | not started |
+| 2: user mode and the event/action loop | done |
 | 3: ELF loading and process start | not started |
 | 4: VFS, tmpfs, and file syscalls | not started |
 | 5: terminal input | not started |
