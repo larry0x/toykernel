@@ -1,0 +1,37 @@
+# This repository's CI. Each job calls a reusable workflow of the monorepo
+# repository, https://github.com/larry0x/monorepo, at the commit flake.lock
+# pins; `just sync-tools` writes that commit into every call.
+
+name: CI
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - "main"
+  pull_request:
+    branches:
+      - "*"
+
+permissions:
+  contents: read
+
+jobs:
+  nix:
+    uses: larry0x/monorepo/.github/workflows/nix.yml@ad9b665316b10c109f40f7b0e8949a5d83f1624a
+
+  rust:
+    uses: larry0x/monorepo/.github/workflows/rust.yml@ad9b665316b10c109f40f7b0e8949a5d83f1624a
+
+  toml:
+    uses: larry0x/monorepo/.github/workflows/toml.yml@ad9b665316b10c109f40f7b0e8949a5d83f1624a
+
+  yaml:
+    uses: larry0x/monorepo/.github/workflows/yaml.yml@ad9b665316b10c109f40f7b0e8949a5d83f1624a
+
+  markdown:
+    uses: larry0x/monorepo/.github/workflows/markdown.yml@ad9b665316b10c109f40f7b0e8949a5d83f1624a
