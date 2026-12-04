@@ -78,10 +78,14 @@ upper_half:
     b 3b
 
 // Switches TTBR1 to the page tables whose level-0 table is at physical
-// address x0. The switch runs from the identity map, through TTBR0: while
-// TTBR1 changes and its stale TLB entries go, nothing is fetched or accessed
-// through it, so the old and new translations never meet in the TLB. The
-// stack is not touched.
+// address x0, then turns off TTBR0, whose boot tables map the RAM writable and
+// executable at its physical addresses: left on, they would bypass the new
+// tables' permissions.
+//
+// The switch runs from the identity map, through TTBR0: while TTBR1 changes
+// and its stale TLB entries go, nothing is fetched or accessed through it, so
+// the old and new translations never meet in the TLB. The stack is not
+// touched.
 .global switch_kernel_tables
 switch_kernel_tables:
     dsb ishst                       // the new tables are written
@@ -94,7 +98,16 @@ switch_kernel_tables:
     tlbi vmalle1
     dsb nsh
     isb
-    ret                             // the return address is in the upper half
+    ldr x2, =5f                     // back to the upper half
+    br x2
+5:  mrs x2, tcr_el1
+    orr x2, x2, #(1 << 7)           // EPD0: no walks through TTBR0
+    msr tcr_el1, x2
+    isb
+    tlbi vmalle1                    // and none of its cached translations
+    dsb nsh
+    isb
+    ret
 
 .section .bss.boot_tables, "aw", @nobits
 .balign 4096

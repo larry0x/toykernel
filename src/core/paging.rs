@@ -699,6 +699,28 @@ impl PageTables {
         self.frames[t]
     }
 
+    /// Frees every table's frame, giving `frames` back what the tables took.
+    pub fn release(&self, frames: &mut FrameAllocator)
+        requires
+            self.wf(),
+            old(frames).wf(),
+        ensures
+            final(frames).wf(),
+            final(frames).frames() == old(frames).frames(),
+    {
+        let mut t: usize = 0;
+        while t < self.frames.len()
+            invariant
+                frames.wf(),
+                frames.frames() == old(frames).frames(),
+            decreases self.frames@.len() - t,
+        {
+            // A frame the allocator does not count allocated stays as it is.
+            let _ = frames.free(self.frames[t]);
+            t += 1;
+        }
+    }
+
     /// What virtual page `vpn` translates to: [`PageTables::translate`], computed.
     pub fn lookup(&self, vpn: u64) -> (r: Option<Mapping>)
         requires
@@ -1053,7 +1075,8 @@ fn kernel_flags_of(layout: &KernelLayout, f: u64) -> (r: Flags)
 
 /// The kernel's page tables, with frames from `frames`: every frame of the
 /// RAM mapped to itself with [`kernel_flags`], and the UART's frame mapped
-/// to itself as device memory.
+/// to itself as device memory. On failure, the frames the tables took are
+/// freed.
 pub fn kernel_tables(frames: &mut FrameAllocator, layout: KernelLayout) -> (r: Result<PageTables, MapError>)
     requires
         old(frames).wf(),
@@ -1093,16 +1116,19 @@ pub fn kernel_tables(frames: &mut FrameAllocator, layout: KernelLayout) -> (r: R
         decreases layout.ram_end - f,
     {
         let mapping = Mapping { frame: f, flags: kernel_flags_of(&layout, f) };
-        match tables.map(frames, f, mapping) {
-            Ok(()) => {},
-            Err(error) => return Err(error),
+        if let Err(error) = tables.map(frames, f, mapping) {
+            tables.release(frames);
+            return Err(error);
         }
         f += 1;
     }
     let uart = Mapping { frame: layout.uart, flags: KERNEL_DEVICE };
     match tables.map(frames, layout.uart, uart) {
         Ok(()) => Ok(tables),
-        Err(error) => Err(error),
+        Err(error) => {
+            tables.release(frames);
+            Err(error)
+        },
     }
 }
 
@@ -1226,6 +1252,29 @@ mod tests {
             assert_eq!(tables.descriptor(t, 1), 0);
         }
         assert_eq!(tables.descriptor(3, 0), encode_page(mapping(7, DEVICE)));
+    }
+
+    #[test]
+    fn a_failed_kernel_map_frees_the_frames_it_took() {
+        // 600 frames of RAM need 4 tables for themselves and 3 for the UART;
+        // give it 6, and it fails. Those 6 frames must be free again.
+        let layout = KernelLayout {
+            ram_start: 0x40000,
+            ram_end: 0x40000 + 600,
+            text_start: 0x40000,
+            text_end: 0x40000,
+            rodata_end: 0x40000,
+            uart: 0x9000,
+        };
+        let mut frames = FrameAllocator::new(0x80000, 6);
+        assert_eq!(
+            kernel_tables(&mut frames, layout).err(),
+            Some(MapError::OutOfFrames)
+        );
+        for _ in 0..6 {
+            assert!(frames.alloc().is_some());
+        }
+        assert_eq!(frames.alloc(), None);
     }
 
     #[test]

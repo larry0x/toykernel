@@ -116,7 +116,8 @@ fn reserve(frames: &mut FrameAllocator, start: u64, end: u64) {
     }
 }
 
-/// Writes `tables` to their frames, and switches TTBR1 to them.
+/// Writes `tables` to their frames, switches TTBR1 to them, and turns off
+/// TTBR0, until user space needs it.
 fn install(tables: &PageTables) {
     for t in 0..tables.table_count() {
         let base = (KERNEL_OFFSET + tables.table_frame(t) * PAGE_SIZE) as *mut u64;

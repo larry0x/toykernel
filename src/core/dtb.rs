@@ -29,8 +29,8 @@ pub enum Error {
     Truncated,
     /// A token the format does not define, or an end of node with no node.
     Malformed,
-    /// The `reg` property of the `memory` node is missing, or has a cell
-    /// count other than 1 or 2 for the address or the size.
+    /// The `reg` property of the `memory` node is missing, is shorter than
+    /// an address and a size, or the cell count of either is not 1 or 2.
     NoMemory,
 }
 
@@ -226,17 +226,26 @@ pub fn parse(blob: &[u8]) -> (r: Result<DeviceTree, Error>)
                 return Err(Error::Truncated);
             }
             let name = off_strings + name_off;
+            // A property's value is read only within its declared length.
             if depth == 1 && name_is(blob, name, b"#address-cells", false) {
+                if len < 4 {
+                    return Err(Error::Malformed);
+                }
                 address_cells = match read_u32(blob, value) {
                     Some(cells) => cells,
                     None => return Err(Error::Truncated),
                 };
             } else if depth == 1 && name_is(blob, name, b"#size-cells", false) {
+                if len < 4 {
+                    return Err(Error::Malformed);
+                }
                 size_cells = match read_u32(blob, value) {
                     Some(cells) => cells,
                     None => return Err(Error::Truncated),
                 };
-            } else if depth == 2 && in_memory && name_is(blob, name, b"reg", false) {
+            } else if depth == 2 && in_memory && name_is(blob, name, b"reg", false)
+                && (address_cells == 1 || address_cells == 2) && (size_cells == 1 || size_cells == 2)
+                && len >= 4 * (address_cells as usize + size_cells as usize) {
                 let base = read_cells(blob, value, address_cells);
                 // The size follows the address; an address cell count other
                 // than 1 or 2 has already made `base` None.
@@ -406,6 +415,16 @@ mod tests {
     fn rejects_unsupported_cell_counts() {
         assert_eq!(
             parse(&blob(3, 2, &[0, 0, 0x4000_0000, 0, 0x1000_0000], None)),
+            Err(Error::NoMemory)
+        );
+    }
+
+    #[test]
+    fn rejects_a_reg_shorter_than_an_address_and_a_size() {
+        // Two address cells and two size cells, but only the address: the
+        // size must not be read from the tokens that follow.
+        assert_eq!(
+            parse(&blob(2, 2, &[0, 0x4000_0000], None)),
             Err(Error::NoMemory)
         );
     }
