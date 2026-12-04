@@ -706,7 +706,11 @@ fn memory_syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> (acti
             actions.push(Action::Return(-EINVAL));
             return actions;
         }
-        state.memory.munmap(address / PAGE, (len + PAGE - 1) / PAGE);
+        if !state.memory.munmap(address / PAGE, (len + PAGE - 1) / PAGE) {
+            // Splitting a reservation would pass the most ranges allowed.
+            actions.push(Action::Return(-ENOMEM));
+            return actions;
+        }
         actions.push(Action::SyncTables);
         actions.push(Action::Return(0));
         return actions;
@@ -1614,6 +1618,41 @@ mod tests {
         assert_eq!(
             syscall(&mut state, SYS_MMAP, [0, PAGE, 0, anon, u64::MAX, 0]),
             [Action::Return(-ENOMEM)]
+        );
+    }
+
+    #[test]
+    fn splitting_reservations_past_the_cap_fails_with_enomem() {
+        let mut state = state();
+        let anon = MAP_PRIVATE | MAP_ANONYMOUS;
+        let pages = 2 * crate::core::memory::MAX_RESERVATIONS as u64 + 2;
+        let reserved = match syscall(
+            &mut state,
+            SYS_MMAP,
+            [0, pages * PAGE, 0, anon, u64::MAX, 0],
+        )
+        .last()
+        {
+            Some(&Action::Return(address)) => address as u64,
+            other => panic!("{other:?}"),
+        };
+        // Unmapping every other page splits the reservation once each time,
+        // until one more range would pass the cap.
+        let mut failed = None;
+        for k in 0..pages / 2 {
+            let page = reserved + (2 * k + 1) * PAGE;
+            match syscall(&mut state, SYS_MUNMAP, [page, PAGE, 0, 0, 0, 0]).last() {
+                Some(Action::Return(0)) => {},
+                Some(Action::Return(e)) if *e == -ENOMEM => {
+                    failed = Some(k);
+                    break;
+                },
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(
+            failed,
+            Some(crate::core::memory::MAX_RESERVATIONS as u64 - 1)
         );
     }
 }

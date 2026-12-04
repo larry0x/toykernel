@@ -244,21 +244,24 @@ impl Memory {
     }
 
     /// `munmap`: unmaps the `count` pages from `first`, freeing the frames of
-    /// those that were mapped. Afterwards none of them translates to
-    /// anything, and no other page's translation changes.
-    pub fn munmap(&mut self, first: u64, count: u64)
+    /// those that were mapped, and releases any reservation of them.
+    /// Afterwards none of them translates to anything, and no other page's
+    /// translation changes. Splitting a reservation in two adds a range: if
+    /// that would pass [`MAX_RESERVATIONS`], it changes nothing and returns
+    /// false, as Linux's `munmap` fails with ENOMEM past its map count.
+    pub fn munmap(&mut self, first: u64, count: u64) -> (r: bool)
         requires
             old(self).wf(),
             pages_ok(first, count),
         ensures
             final(self).wf(),
             final(self).brk_value() == old(self).brk_value(),
-            forall|v: u64| first <= v < first + count ==> #[trigger] final(self).translate(v) is None,
-            forall|v: u64|
+            r ==> forall|v: u64| first <= v < first + count ==> #[trigger] final(self).translate(v) is None,
+            r ==> forall|v: u64|
                 v < super::paging::VPN_LIMIT && !(first <= v < first + count) ==> #[trigger] final(self).translate(v)
                     == old(self).translate(v),
+            !r ==> forall|v: u64| #[trigger] final(self).translate(v) == old(self).translate(v),
     {
-        self.unmap_range(first, count);
         // Each reserved range loses the pages in the unmapped one: what is
         // left is a part before it, a part after it, or both.
         let mut kept: Vec<(u64, u64)> = Vec::new();
@@ -266,14 +269,8 @@ impl Memory {
         let mut i: usize = 0;
         while i < self.reserved.len()
             invariant
-                self.wf(),
                 i <= self.reserved@.len(),
                 end == first + count,
-                self.brk_value() == old(self).brk_value(),
-                forall|v: u64| first <= v < first + count ==> #[trigger] self.translate(v) is None,
-                forall|v: u64|
-                    v < super::paging::VPN_LIMIT && !(first <= v < first + count) ==> #[trigger] self.translate(v)
-                        == old(self).translate(v),
             decreases self.reserved@.len() - i,
         {
             let (start, len) = self.reserved[i];
@@ -290,7 +287,12 @@ impl Memory {
             }
             i += 1;
         }
+        if kept.len() > MAX_RESERVATIONS {
+            return false;
+        }
+        self.unmap_range(first, count);
         self.reserved = kept;
+        true
     }
 
     /// `brk`: moves the program break to `addr`, mapping or unmapping the
