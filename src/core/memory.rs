@@ -18,6 +18,11 @@ verus! {
 pub const MMAP_BASE: u64 = 0x10_0000_0000;
 pub const MMAP_LIMIT: u64 = STACK_BOTTOM - PAGE;
 
+/// The most reserved ranges a process may hold: an `mmap` past it fails
+/// with ENOMEM, rather than fill the kernel's heap. It also bounds the cost
+/// of `mmap`'s search, which checks each page it passes against the list.
+pub const MAX_RESERVATIONS: usize = 256;
+
 /// The memory of the running process.
 pub struct Memory {
     pub tables: PageTables,
@@ -26,9 +31,10 @@ pub struct Memory {
     /// on a page boundary; and the program break, which `brk` sets.
     brk_start: u64,
     brk: u64,
-    /// The pages an `mmap` without access reserved: they map nothing, and
-    /// no other `mmap` may take them until `munmap` frees them.
-    reserved: Vec<u64>,
+    /// The ranges of pages an `mmap` without access reserved, each a first
+    /// page and a count: they map nothing, and no other `mmap` may take them
+    /// until `munmap` frees them.
+    reserved: Vec<(u64, u64)>,
 }
 
 /// Whether the `count` pages from `first` lie inside the address space.
@@ -253,12 +259,16 @@ impl Memory {
                     == old(self).translate(v),
     {
         self.unmap_range(first, count);
-        let mut kept: Vec<u64> = Vec::new();
+        // Each reserved range loses the pages in the unmapped one: what is
+        // left is a part before it, a part after it, or both.
+        let mut kept: Vec<(u64, u64)> = Vec::new();
+        let end = first + count;
         let mut i: usize = 0;
         while i < self.reserved.len()
             invariant
                 self.wf(),
                 i <= self.reserved@.len(),
+                end == first + count,
                 self.brk_value() == old(self).brk_value(),
                 forall|v: u64| first <= v < first + count ==> #[trigger] self.translate(v) is None,
                 forall|v: u64|
@@ -266,9 +276,17 @@ impl Memory {
                         == old(self).translate(v),
             decreases self.reserved@.len() - i,
         {
-            let vpn = self.reserved[i];
-            if vpn < first || vpn - first >= count {
-                kept.push(vpn);
+            let (start, len) = self.reserved[i];
+            if len <= u64::MAX - start {
+                let stop = start + len;
+                if start < first {
+                    let before = if stop < first { stop } else { first };
+                    kept.push((start, before - start));
+                }
+                if stop > end {
+                    let after = if start > end { start } else { end };
+                    kept.push((after, stop - after));
+                }
             }
             i += 1;
         }
@@ -376,19 +394,10 @@ impl Memory {
                 None => return None,
             },
             None => {
-                let mut i: u64 = 0;
-                while i < pages
-                    invariant
-                        self.wf(),
-                        self.brk_value() == old(self).brk_value(),
-                        forall|v: u64| #[trigger] self.translate(v) == old(self).translate(v),
-                        first + pages <= MMAP_LIMIT / PAGE,
-                        i <= pages,
-                    decreases pages - i,
-                {
-                    self.reserved.push(first + i);
-                    i += 1;
+                if self.reserved.len() >= MAX_RESERVATIONS {
+                    return None;
                 }
+                self.reserved.push((first, pages));
                 Vec::new()
             },
         };
@@ -426,10 +435,20 @@ impl Memory {
                 forall|u: u64| start <= u < v ==> #[trigger] self.translate(u) is None,
             decreases limit - v,
         {
-            if self.tables.lookup(v).is_some() || self.is_reserved(v) {
-                start = v + 1;
+            match self.reserved_until(v) {
+                // A reserved range: jump past it.
+                Some(end) => {
+                    let next = if end < limit { end } else { limit };
+                    start = next;
+                    v = next;
+                },
+                None => {
+                    if self.tables.lookup(v).is_some() {
+                        start = v + 1;
+                    }
+                    v += 1;
+                },
             }
-            v += 1;
         }
         if v - start == count {
             Some(start)
@@ -438,20 +457,29 @@ impl Memory {
         }
     }
 
-    /// Whether page `vpn` is reserved.
-    fn is_reserved(&self, vpn: u64) -> bool {
+    /// The page after the end of the reserved range that holds page `vpn`,
+    /// if one does.
+    fn reserved_until(&self, vpn: u64) -> (r: Option<u64>)
+        requires
+            vpn < MMAP_LIMIT / PAGE,
+        ensures
+            r matches Some(end) ==> end > vpn,
+    {
         let mut i: usize = 0;
         while i < self.reserved.len()
             invariant
                 i <= self.reserved@.len(),
+                vpn < MMAP_LIMIT / PAGE,
             decreases self.reserved@.len() - i,
         {
-            if self.reserved[i] == vpn {
-                return true;
+            let (start, len) = self.reserved[i];
+            if start <= vpn && vpn - start < len {
+                assert(MMAP_LIMIT / PAGE < u64::MAX) by (compute);
+                return Some(if len <= u64::MAX - start { start + len } else { u64::MAX });
             }
             i += 1;
         }
-        false
+        None
     }
 
 }

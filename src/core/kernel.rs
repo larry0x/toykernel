@@ -1551,4 +1551,69 @@ mod tests {
         syscall(&mut state, SYS_MUNMAP, [reserved, PAGE, 0, 0, 0, 0]);
         assert_eq!(mmap(&mut state, PROT_READ), reserved);
     }
+
+    #[test]
+    fn a_huge_reservation_is_one_entry_and_quick_to_skip() {
+        let mut state = state();
+        let anon = MAP_PRIVATE | MAP_ANONYMOUS;
+        let gib4 = 4 << 30;
+        let reserved = match syscall(&mut state, SYS_MMAP, [0, gib4, 0, anon, u64::MAX, 0]).last() {
+            Some(&Action::Return(address)) => address as u64,
+            other => panic!("{other:?}"),
+        };
+        let started = std::time::Instant::now();
+        let next = syscall(
+            &mut state,
+            SYS_MMAP,
+            [0, PAGE, PROT_READ, anon, u64::MAX, 0],
+        );
+        assert_eq!(next.last(), Some(&Action::Return((reserved + gib4) as i64)));
+        assert!(
+            started.elapsed().as_secs() < 1,
+            "skipping the reservation took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn unmapping_the_middle_of_a_reservation_frees_only_the_middle() {
+        let mut state = state();
+        let anon = MAP_PRIVATE | MAP_ANONYMOUS;
+        let reserved =
+            match syscall(&mut state, SYS_MMAP, [0, 3 * PAGE, 0, anon, u64::MAX, 0]).last() {
+                Some(&Action::Return(address)) => address as u64,
+                other => panic!("{other:?}"),
+            };
+        syscall(&mut state, SYS_MUNMAP, [reserved + PAGE, PAGE, 0, 0, 0, 0]);
+        // The freed middle page fits a one-page mapping; a two-page one goes
+        // past the reservation's last page.
+        assert_eq!(
+            syscall(
+                &mut state,
+                SYS_MMAP,
+                [0, PAGE, PROT_READ, anon, u64::MAX, 0]
+            )
+            .last(),
+            Some(&Action::Return((reserved + PAGE) as i64))
+        );
+        assert_eq!(
+            syscall(&mut state, SYS_MMAP, [0, 2 * PAGE, 0, anon, u64::MAX, 0]).last(),
+            Some(&Action::Return((reserved + 3 * PAGE) as i64))
+        );
+    }
+
+    #[test]
+    fn too_many_reservations_fail_with_enomem() {
+        let mut state = state();
+        let anon = MAP_PRIVATE | MAP_ANONYMOUS;
+        for _ in 0..crate::core::memory::MAX_RESERVATIONS {
+            assert!(
+                matches!(syscall(&mut state, SYS_MMAP, [0, PAGE, 0, anon, u64::MAX, 0]).last(), Some(Action::Return(a)) if *a > 0)
+            );
+        }
+        assert_eq!(
+            syscall(&mut state, SYS_MMAP, [0, PAGE, 0, anon, u64::MAX, 0]),
+            [Action::Return(-ENOMEM)]
+        );
+    }
 }
