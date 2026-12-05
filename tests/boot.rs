@@ -4,7 +4,7 @@
 
 use std::{
     env,
-    io::{Read, Write},
+    io::{BufRead, BufReader, Read, Write},
     process::{Command, Stdio},
     sync::mpsc,
     thread,
@@ -65,34 +65,7 @@ fn boot_typed(cmdline: &str, input: &[u8]) -> String {
 /// returns exactly what it printed. Panics if QEMU does not exit within
 /// [`TIMEOUT`], or exits with a failure status.
 fn boot_typing(cmdline: &str, input: &[u8]) -> String {
-    let kernel = env::var("TOYKERNEL_KERNEL").expect(
-        "TOYKERNEL_KERNEL names the kernel image; run the tests with `just kernel-boot-test`",
-    );
-
-    let mut qemu = Command::new("qemu-system-aarch64");
-    qemu.args(["-machine", "virt,gic-version=3", "-m", "256M", "-smp", "1"]);
-    qemu.args([
-        "-display",
-        "none",
-        "-serial",
-        "stdio",
-        "-monitor",
-        "none",
-        "-no-reboot",
-    ]);
-    qemu.args(["-kernel", &kernel]);
-    // On an Apple Silicon Mac, Apple's hypervisor runs the guest natively;
-    // elsewhere, QEMU emulates a Cortex-A72.
-    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        qemu.args(["-accel", "hvf", "-cpu", "host"]);
-    } else {
-        qemu.args(["-cpu", "cortex-a72"]);
-    }
-    if !cmdline.is_empty() {
-        qemu.args(["-append", cmdline]);
-    }
-
-    let mut child = qemu
+    let mut child = qemu(cmdline)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -119,6 +92,71 @@ fn boot_typing(cmdline: &str, input: &[u8]) -> String {
         "QEMU exited with {status}; the kernel printed:\n{output}"
     );
     output
+}
+
+/// Boots the kernel with `cmdline` as its command line, and returns each
+/// line it printed, without its line ending, with when it arrived. Panics
+/// if QEMU does not exit within [`TIMEOUT`].
+fn boot_lines(cmdline: &str) -> Vec<(Instant, String)> {
+    let mut child = qemu(cmdline)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("QEMU starts");
+    let stdout = child.stdout.take().expect("QEMU's stdout is piped");
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            let Ok(line) = line else {
+                break;
+            };
+            sender
+                .send((Instant::now(), line.trim_end_matches('\r').to_string()))
+                .ok();
+        }
+    });
+    let deadline = Instant::now() + TIMEOUT;
+    let mut lines = Vec::new();
+    while let Ok(line) = receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        lines.push(line);
+    }
+    if Instant::now() >= deadline {
+        child.kill().ok();
+        panic!("QEMU did not exit within {TIMEOUT:?}");
+    }
+    child.wait().expect("QEMU exits");
+    lines
+}
+
+/// The QEMU command that boots the kernel image with `cmdline`.
+fn qemu(cmdline: &str) -> Command {
+    let kernel = env::var("TOYKERNEL_KERNEL").expect(
+        "TOYKERNEL_KERNEL names the kernel image; run the tests with `just kernel-boot-test`",
+    );
+
+    let mut qemu = Command::new("qemu-system-aarch64");
+    qemu.args(["-machine", "virt,gic-version=3", "-m", "256M", "-smp", "1"]);
+    qemu.args([
+        "-display",
+        "none",
+        "-serial",
+        "stdio",
+        "-monitor",
+        "none",
+        "-no-reboot",
+    ]);
+    qemu.args(["-kernel", &kernel]);
+    // On an Apple Silicon Mac, Apple's hypervisor runs the guest natively;
+    // elsewhere, QEMU emulates a Cortex-A72.
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        qemu.args(["-accel", "hvf", "-cpu", "host"]);
+    } else {
+        qemu.args(["-cpu", "cortex-a72"]);
+    }
+    if !cmdline.is_empty() {
+        qemu.args(["-append", cmdline]);
+    }
+    qemu
 }
 
 #[test]
@@ -390,16 +428,20 @@ fn without_sendfile(output: &str) -> String {
 #[test]
 #[ignore = "needs the kernel image; run `just kernel-boot-test`"]
 fn sleep_takes_its_time() {
-    // `nanosleep` waits on the timer: the boot takes at least the second.
-    let start = Instant::now();
-    let output = boot("init=/bin/busybox sleep 1");
+    // `nanosleep` waits on the timer: from the line the kernel prints just
+    // before starting init to the line it prints when init exits, at least
+    // the second, and not much more. The boot before does not count.
+    let lines = boot_lines("init=/bin/busybox sleep 1");
+    let when = |start: &str| {
+        lines
+            .iter()
+            .find(|(_, line)| line.starts_with(start))
+            .unwrap_or_else(|| panic!("no line starts with {start:?} in {lines:?}"))
+            .0
+    };
+    let slept = when("toykernel: init exited with status 0") - when("toykernel: initramfs:");
     assert!(
-        start.elapsed() >= Duration::from_secs(1),
-        "the boot took {:?}",
-        start.elapsed()
-    );
-    assert!(
-        output.contains("toykernel: init exited with status 0\n"),
-        "the kernel printed:\n{output}"
+        Duration::from_secs(1) <= slept && slept < Duration::from_secs(3),
+        "init took {slept:?}"
     );
 }
