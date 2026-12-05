@@ -39,7 +39,7 @@ pub open spec fn zeros(n: nat) -> Seq<u8> {
 }
 
 /// Appends the `n` low bytes of `v` to `out`, least significant first.
-fn push_le(out: &mut Vec<u8>, v: u64, n: usize)
+pub fn push_le(out: &mut Vec<u8>, v: u64, n: usize)
     requires
         n <= 8,
     ensures
@@ -60,7 +60,7 @@ fn push_le(out: &mut Vec<u8>, v: u64, n: usize)
 }
 
 /// Appends `n` zero bytes to `out`.
-fn push_zeros(out: &mut Vec<u8>, n: usize)
+pub fn push_zeros(out: &mut Vec<u8>, n: usize)
     ensures
         final(out)@ == old(out)@ + zeros(n as nat),
 {

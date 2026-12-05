@@ -1,0 +1,854 @@
+//! The terminal's line discipline, as Linux's `n_tty` works in canonical
+//! mode: typed bytes are edited into lines, echoed, and handed to `read` a
+//! line at a time.
+//!
+//! [`cook`] specifies exactly what each typed byte does. A ghost record of
+//! every byte that enters a completed line equals the bytes `read` has
+//! taken followed by the bytes still held, so no byte is lost or
+//! duplicated.
+
+use alloc::vec::Vec;
+use vstd::prelude::*;
+
+verus! {
+
+/// The bytes the line discipline holds, in the line being edited and the
+/// completed lines together: Linux's `N_TTY_BUF_SIZE`.
+pub const N_TTY_BUF_SIZE: usize = 4096;
+
+/// The most completed lines it holds. An empty one marks an end of file,
+/// which takes no byte, so the bytes alone do not bound them.
+pub const MAX_LINES: usize = 4096;
+
+/// Bytes the line discipline treats specially.
+pub const TAB: u8 = 0x09;
+pub const NL: u8 = 0x0a;
+pub const CR: u8 = 0x0d;
+pub const BS: u8 = 0x08;
+pub const SPACE: u8 = 0x20;
+pub const CARET: u8 = 0x5e;
+pub const DEL: u8 = 0x7f;
+
+/// `c_iflag` bits.
+pub const INLCR: u32 = 0o100;
+pub const IGNCR: u32 = 0o200;
+pub const ICRNL: u32 = 0o400;
+pub const IXON: u32 = 0o2000;
+
+/// `c_oflag` bits.
+pub const OPOST: u32 = 0o1;
+pub const ONLCR: u32 = 0o4;
+
+/// `c_cflag` bits.
+pub const B115200: u32 = 0o10002;
+pub const CS8: u32 = 0o60;
+pub const CREAD: u32 = 0o200;
+pub const HUPCL: u32 = 0o2000;
+pub const CLOCAL: u32 = 0o4000;
+
+/// `c_lflag` bits.
+pub const ISIG: u32 = 0o1;
+pub const ICANON: u32 = 0o2;
+pub const ECHO: u32 = 0o10;
+pub const ECHOE: u32 = 0o20;
+pub const ECHOK: u32 = 0o40;
+pub const ECHONL: u32 = 0o100;
+pub const ECHOCTL: u32 = 0o1000;
+pub const ECHOKE: u32 = 0o4000;
+pub const IEXTEN: u32 = 0o100000;
+
+/// The control characters, and the positions of those the line discipline
+/// uses.
+pub const NCCS: usize = 19;
+pub const VERASE: usize = 2;
+pub const VKILL: usize = 3;
+pub const VEOF: usize = 4;
+pub const VEOL: usize = 11;
+pub const VEOL2: usize = 16;
+
+/// A terminal's settings, as aarch64 Linux's `struct termios` holds them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Termios {
+    pub iflag: u32,
+    pub oflag: u32,
+    pub cflag: u32,
+    pub lflag: u32,
+    pub line: u8,
+    pub cc: [u8; NCCS],
+}
+
+impl Termios {
+    /// A serial console's settings, as Linux sets them at 115200 baud:
+    /// carriage return read as newline, newline written as carriage return
+    /// and newline, canonical mode with echo, and Linux's default control
+    /// characters (`^C`, `^\`, DEL to erase, `^U` to kill, `^D` for end of
+    /// file, and the rest).
+    pub fn console() -> (r: Termios)
+        ensures
+            r == console_termios(),
+    {
+        Termios {
+            iflag: ICRNL | IXON,
+            oflag: OPOST | ONLCR,
+            cflag: B115200 | CS8 | CREAD | HUPCL | CLOCAL,
+            lflag: ISIG | ICANON | ECHO | ECHOE | ECHOK | ECHOCTL | ECHOKE | IEXTEN,
+            line: 0,
+            cc: [3, 0x1c, DEL, 0x15, 4, 0, 1, 0, 0x11, 0x13, 0x1a, 0, 0x12, 0x0f, 0x17, 0x16, 0, 0, 0],
+        }
+    }
+}
+
+/// [`Termios::console`]'s settings.
+pub open spec fn console_termios() -> Termios {
+    Termios {
+        iflag: ICRNL | IXON,
+        oflag: OPOST | ONLCR,
+        cflag: B115200 | CS8 | CREAD | HUPCL | CLOCAL,
+        lflag: ISIG | ICANON | ECHO | ECHOE | ECHOK | ECHOCTL | ECHOKE | IEXTEN,
+        line: 0,
+        cc: [3, 0x1c, DEL, 0x15, 4, 0, 1, 0, 0x11, 0x13, 0x1a, 0, 0x12, 0x0f, 0x17, 0x16, 0, 0, 0],
+    }
+}
+
+/// Whether `c` is `t`'s control character `i`, which a zero disables.
+pub open spec fn is_cc(t: Termios, i: int, c: u8) -> bool {
+    t.cc@[i] != 0 && t.cc@[i] == c
+}
+
+/// How byte `c` is echoed: with `ECHOCTL`, a control character other than
+/// tab and newline as `^` and the character 64 above it, and DEL as `^?`;
+/// otherwise as itself.
+pub open spec fn echo_char(t: Termios, c: u8) -> Seq<u8> {
+    if t.lflag & ECHOCTL != 0 && c < SPACE && c != TAB && c != NL {
+        seq![CARET, (c + 0x40) as u8]
+    } else if t.lflag & ECHOCTL != 0 && c == DEL {
+        seq![CARET, 0x3f]
+    } else {
+        seq![c]
+    }
+}
+
+/// What erasing `c` from the screen writes: a backspace, a space, and a
+/// backspace, for each column its echo took.
+pub open spec fn rubout(t: Termios, c: u8) -> Seq<u8> {
+    if echo_char(t, c).len() == 2 {
+        seq![BS, SPACE, BS, BS, SPACE, BS]
+    } else {
+        seq![BS, SPACE, BS]
+    }
+}
+
+/// What erasing all of `line` from the screen writes, last byte first.
+pub open spec fn rubout_all(t: Termios, line: Seq<u8>) -> Seq<u8>
+    decreases line.len(),
+{
+    if line.len() == 0 {
+        Seq::empty()
+    } else {
+        rubout(t, line.last()) + rubout_all(t, line.drop_last())
+    }
+}
+
+/// Output processing: with `OPOST` and `ONLCR`, each newline is written as
+/// a carriage return and a newline.
+pub open spec fn post(t: Termios, s: Seq<u8>) -> Seq<u8>
+    decreases s.len(),
+{
+    if s.len() == 0 {
+        Seq::empty()
+    } else {
+        post(t, s.drop_last()) + if t.oflag & OPOST != 0 && t.oflag & ONLCR != 0 && s.last() == NL {
+            seq![CR, NL]
+        } else {
+            seq![s.last()]
+        }
+    }
+}
+
+/// The bytes of `lines`, one after another.
+pub open spec fn flat(lines: Seq<Seq<u8>>) -> Seq<u8>
+    decreases lines.len(),
+{
+    if lines.len() == 0 {
+        Seq::empty()
+    } else {
+        lines[0] + flat(lines.drop_first())
+    }
+}
+
+/// A line added after `lines` adds its bytes after theirs.
+proof fn lemma_flat_push(lines: Seq<Seq<u8>>, line: Seq<u8>)
+    ensures
+        flat(lines.push(line)) == flat(lines) + line,
+    decreases lines.len(),
+{
+    if lines.len() == 0 {
+        assert(lines.push(line).drop_first() =~= Seq::<Seq<u8>>::empty());
+        assert(flat(Seq::<Seq<u8>>::empty()) == Seq::<u8>::empty());
+        assert(lines.push(line)[0] == line);
+        assert(flat(lines.push(line)) =~= line);
+    } else {
+        lemma_flat_push(lines.drop_first(), line);
+        assert(lines.push(line).drop_first() =~= lines.drop_first().push(line));
+        assert(flat(lines.push(line)) =~= flat(lines) + line);
+    }
+}
+
+/// What typed byte `c0` does, in canonical mode, to the line being edited,
+/// `line`, and the completed lines, `lines`: the new line, the new lines,
+/// and the echo, before output processing. With the input mapping applied
+/// first (`IGNCR`, `ICRNL`, `INLCR`):
+/// - The erase character takes the line's last byte back, if it has one.
+/// - The kill character empties the line.
+/// - The end-of-file character completes the line as it is, without
+///   itself, and echoes nothing.
+/// - Newline, and the end-of-line characters, complete the line with
+///   themselves.
+/// - Any other byte joins the line.
+///
+/// A byte with no room left is dropped: a line ends only within
+/// `N_TTY_BUF_SIZE` bytes and `MAX_LINES` lines, and an ordinary byte
+/// leaves room for the line's end.
+/// shortcut: canonical mode only, and `ISIG`'s characters are ordinary;
+/// step 7 brings non-canonical mode and signals.
+pub open spec fn cook(t: Termios, line: Seq<u8>, lines: Seq<Seq<u8>>, c0: u8) -> (Seq<u8>, Seq<Seq<u8>>, Seq<u8>) {
+    let c = if c0 == CR && t.iflag & ICRNL != 0 {
+        NL
+    } else if c0 == NL && t.iflag & INLCR != 0 {
+        CR
+    } else {
+        c0
+    };
+    let echo = t.lflag & ECHO != 0;
+    let used = flat(lines).len() + line.len();
+    let full = used + 1 > N_TTY_BUF_SIZE || lines.len() >= MAX_LINES;
+    if c0 == CR && t.iflag & IGNCR != 0 {
+        (line, lines, Seq::empty())
+    } else if is_cc(t, VERASE as int, c) {
+        if line.len() == 0 {
+            (line, lines, Seq::empty())
+        } else {
+            let e = if echo && t.lflag & ECHOE != 0 {
+                rubout(t, line.last())
+            } else if echo {
+                echo_char(t, c)
+            } else {
+                Seq::empty()
+            };
+            (line.drop_last(), lines, e)
+        }
+    } else if is_cc(t, VKILL as int, c) {
+        let e = if echo && t.lflag & ECHOKE != 0 {
+            rubout_all(t, line)
+        } else if echo && t.lflag & ECHOK != 0 {
+            echo_char(t, c) + seq![NL]
+        } else if echo {
+            echo_char(t, c)
+        } else {
+            Seq::empty()
+        };
+        (Seq::empty(), lines, e)
+    } else if is_cc(t, VEOF as int, c) {
+        if full {
+            (line, lines, Seq::empty())
+        } else {
+            (Seq::empty(), lines.push(line), Seq::empty())
+        }
+    } else if c == NL || is_cc(t, VEOL as int, c) || (is_cc(t, VEOL2 as int, c) && t.lflag & IEXTEN != 0) {
+        if full {
+            (line, lines, Seq::empty())
+        } else {
+            let e = if c == NL {
+                if echo || t.lflag & ECHONL != 0 {
+                    seq![NL]
+                } else {
+                    Seq::empty()
+                }
+            } else if echo {
+                echo_char(t, c)
+            } else {
+                Seq::empty()
+            };
+            (Seq::empty(), lines.push(line.push(c)), e)
+        }
+    } else if used + 2 > N_TTY_BUF_SIZE {
+        (line, lines, Seq::empty())
+    } else {
+        (line.push(c), lines, if echo { echo_char(t, c) } else { Seq::empty() })
+    }
+}
+
+/// The reference for editing: `bytes` with each erase character applied,
+/// taking back the byte before it, if there is one.
+pub open spec fn edited(t: Termios, bytes: Seq<u8>) -> Seq<u8>
+    decreases bytes.len(),
+{
+    if bytes.len() == 0 {
+        Seq::empty()
+    } else {
+        let line = edited(t, bytes.drop_last());
+        if is_cc(t, VERASE as int, bytes.last()) {
+            if line.len() == 0 {
+                line
+            } else {
+                line.drop_last()
+            }
+        } else {
+            line.push(bytes.last())
+        }
+    }
+}
+
+/// Whether byte `c` only edits the line: it is no carriage return or
+/// newline, and none of the kill, end-of-file, and end-of-line characters.
+pub open spec fn edits(t: Termios, c: u8) -> bool {
+    c != CR && c != NL && !is_cc(t, VKILL as int, c) && !is_cc(t, VEOF as int, c) && !is_cc(t, VEOL as int, c)
+        && !is_cc(t, VEOL2 as int, c)
+}
+
+/// The line being edited and the completed lines after `bytes` are typed,
+/// one after another, from `line` and `lines`.
+pub open spec fn typed(t: Termios, line: Seq<u8>, lines: Seq<Seq<u8>>, bytes: Seq<u8>) -> (Seq<u8>, Seq<Seq<u8>>)
+    decreases bytes.len(),
+{
+    if bytes.len() == 0 {
+        (line, lines)
+    } else {
+        let (l, ls) = typed(t, line, lines, bytes.drop_last());
+        let (l2, ls2, _) = cook(t, l, ls, bytes.last());
+        (l2, ls2)
+    }
+}
+
+/// Typing bytes that only edit, from an empty line and with room for them
+/// all, gives the line [`edited`] says, and completes no line.
+pub proof fn lemma_typed_is_edited(t: Termios, lines: Seq<Seq<u8>>, bytes: Seq<u8>)
+    requires
+        forall|i: int| 0 <= i < bytes.len() ==> edits(t, #[trigger] bytes[i]),
+        flat(lines).len() + bytes.len() + 1 <= N_TTY_BUF_SIZE,
+    ensures
+        typed(t, Seq::empty(), lines, bytes) == (edited(t, bytes), lines),
+        edited(t, bytes).len() <= bytes.len(),
+    decreases bytes.len(),
+{
+    if bytes.len() > 0 {
+        let init = bytes.drop_last();
+        assert forall|i: int| 0 <= i < init.len() implies edits(t, #[trigger] init[i]) by {
+            assert(init[i] == bytes[i]);
+        }
+        lemma_typed_is_edited(t, lines, init);
+        assert(edits(t, bytes[bytes.len() - 1]));
+    }
+}
+
+/// Then a newline delivers that line, with the newline; unless `INLCR`
+/// turns it into a carriage return, or the newline is also the erase,
+/// kill, or end-of-file character, which the console's settings never
+/// make it.
+pub proof fn lemma_newline_delivers(t: Termios, lines: Seq<Seq<u8>>, bytes: Seq<u8>)
+    requires
+        forall|i: int| 0 <= i < bytes.len() ==> edits(t, #[trigger] bytes[i]),
+        flat(lines).len() + bytes.len() + 1 <= N_TTY_BUF_SIZE,
+        lines.len() < MAX_LINES,
+        t.iflag & INLCR == 0,
+        !is_cc(t, VERASE as int, NL) && !is_cc(t, VKILL as int, NL) && !is_cc(t, VEOF as int, NL),
+    ensures
+        typed(t, Seq::empty(), lines, bytes.push(NL)) == (Seq::<u8>::empty(), lines.push(edited(t, bytes).push(NL))),
+{
+    lemma_typed_is_edited(t, lines, bytes);
+    assert(bytes.push(NL).drop_last() =~= bytes);
+}
+
+/// A terminal: its settings and window size, the line being edited, and
+/// the completed lines, oldest first.
+pub struct Tty {
+    termios: Termios,
+    /// Rows, columns, and the width and height in pixels.
+    winsize: (u16, u16, u16, u16),
+    line: Vec<u8>,
+    lines: Vec<Vec<u8>>,
+    /// The bytes of `lines`.
+    held: usize,
+    /// Every byte that entered a completed line, in order.
+    cooked: Ghost<Seq<u8>>,
+    /// Every byte `read` took, or a flush discarded, in order.
+    taken: Ghost<Seq<u8>>,
+}
+
+impl Tty {
+    /// The settings.
+    pub closed spec fn settings(&self) -> Termios {
+        self.termios
+    }
+
+    /// The window size: rows, columns, and the width and height in pixels.
+    pub closed spec fn window(&self) -> (u16, u16, u16, u16) {
+        self.winsize
+    }
+
+    /// The line being edited.
+    pub closed spec fn line(&self) -> Seq<u8> {
+        self.line@
+    }
+
+    /// The completed lines, oldest first.
+    pub closed spec fn lines(&self) -> Seq<Seq<u8>> {
+        self.lines@.map_values(|l: Vec<u8>| l@)
+    }
+
+    /// Every byte that entered a completed line, in order.
+    pub closed spec fn cooked(&self) -> Seq<u8> {
+        self.cooked@
+    }
+
+    /// Every byte `read` took, or a flush discarded, in order.
+    pub closed spec fn taken(&self) -> Seq<u8> {
+        self.taken@
+    }
+
+    /// The bytes are bounded, and those that entered completed lines are
+    /// those taken, then those still held: none lost, none duplicated.
+    pub closed spec fn wf(&self) -> bool {
+        &&& self.held == flat(self.lines()).len()
+        &&& self.held + self.line@.len() <= N_TTY_BUF_SIZE
+        &&& self.lines@.len() <= MAX_LINES
+        &&& self.cooked@ == self.taken@ + flat(self.lines())
+    }
+
+    /// A console with its default settings, an empty window size, and no
+    /// input.
+    pub fn new() -> (r: Tty)
+        ensures
+            r.wf(),
+            r.settings() == console_termios(),
+            r.window() == (0u16, 0u16, 0u16, 0u16),
+            r.line().len() == 0,
+            r.lines().len() == 0,
+            r.cooked().len() == 0,
+            r.taken().len() == 0,
+    {
+        let r = Tty {
+            termios: Termios::console(),
+            winsize: (0, 0, 0, 0),
+            line: Vec::new(),
+            lines: Vec::new(),
+            held: 0,
+            cooked: Ghost(Seq::empty()),
+            taken: Ghost(Seq::empty()),
+        };
+        assert(r.lines() =~= Seq::<Seq<u8>>::empty());
+        assert(r.cooked@ =~= r.taken@ + flat(r.lines()));
+        r
+    }
+
+    /// Takes typed byte `c`, as [`cook`] says, and returns the bytes to
+    /// echo, after output processing. A line it completes joins the record
+    /// of cooked bytes.
+    pub fn input(&mut self, c: u8) -> (echo: Vec<u8>)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            ({
+                let (line, lines, e) = cook(old(self).settings(), old(self).line(), old(self).lines(), c);
+                &&& final(self).line() == line
+                &&& final(self).lines() == lines
+                &&& echo@ == post(old(self).settings(), e)
+            }),
+            final(self).settings() == old(self).settings(),
+            final(self).window() == old(self).window(),
+            final(self).taken() == old(self).taken(),
+    {
+        let ghost (line2, lines2, e) = cook(self.termios, self.line(), self.lines(), c);
+        let t = self.termios;
+        let typed = c;
+        let c = if c == CR && t.iflag & ICRNL != 0 {
+            NL
+        } else if c == NL && t.iflag & INLCR != 0 {
+            CR
+        } else {
+            c
+        };
+        let echo = t.lflag & ECHO != 0;
+        let used = self.held + self.line.len();
+        let full = used + 1 > N_TTY_BUF_SIZE || self.lines.len() >= MAX_LINES;
+        let mut out: Vec<u8> = Vec::new();
+        proof {
+            assert(self.lines().len() == self.lines@.len());
+        }
+        if typed == CR && t.iflag & IGNCR != 0 {
+            // Ignored, before any mapping.
+        } else if t.cc[VERASE] != 0 && t.cc[VERASE] == c {
+            if self.line.len() > 0 {
+                let last = self.line.pop().unwrap();
+                if echo && t.lflag & ECHOE != 0 {
+                    push_rubout(&mut out, t, last);
+                } else if echo {
+                    push_echo(&mut out, t, c);
+                }
+            }
+        } else if t.cc[VKILL] != 0 && t.cc[VKILL] == c {
+            if echo && t.lflag & ECHOKE != 0 {
+                let mut k = self.line.len();
+                proof {
+                    assert(self.line@.skip(self.line@.len() as int) =~= Seq::<u8>::empty());
+                }
+                while k > 0
+                    invariant
+                        k <= self.line@.len(),
+                        out@ == rubout_all(t, self.line@.skip(k as int)),
+                    decreases k,
+                {
+                    k -= 1;
+                    let b = self.line[k];
+                    proof {
+                        lemma_rubout_all_front(t, self.line@.skip(k as int));
+                        assert(self.line@.skip(k as int).drop_first() =~= self.line@.skip(k + 1));
+                    }
+                    push_rubout(&mut out, t, b);
+                }
+                proof {
+                    assert(self.line@.skip(0) =~= self.line@);
+                }
+            } else if echo && t.lflag & ECHOK != 0 {
+                push_echo(&mut out, t, c);
+                out.push(NL);
+            } else if echo {
+                push_echo(&mut out, t, c);
+            }
+            self.line = Vec::new();
+        } else if t.cc[VEOF] != 0 && t.cc[VEOF] == c {
+            if !full {
+                self.complete();
+            }
+        } else if c == NL || (t.cc[VEOL] != 0 && t.cc[VEOL] == c) || (t.cc[VEOL2] != 0 && t.cc[VEOL2] == c && t.lflag
+            & IEXTEN != 0) {
+            if !full {
+                if c == NL {
+                    if echo || t.lflag & ECHONL != 0 {
+                        out.push(NL);
+                    }
+                } else if echo {
+                    push_echo(&mut out, t, c);
+                }
+                self.line.push(c);
+                self.complete();
+            }
+        } else if used + 2 <= N_TTY_BUF_SIZE {
+            self.line.push(c);
+            if echo {
+                push_echo(&mut out, t, c);
+            }
+        }
+        proof {
+            assert(self.line() =~= line2);
+            assert(self.lines() =~= lines2);
+            assert(out@ =~= e);
+        }
+        post_process(t, out.as_slice())
+    }
+
+    /// Completes the line being edited: it joins the completed lines, and
+    /// the record of cooked bytes.
+    fn complete(&mut self)
+        requires
+            old(self).held == flat(old(self).lines()).len(),
+            old(self).held + old(self).line@.len() <= N_TTY_BUF_SIZE,
+            old(self).lines@.len() < MAX_LINES,
+            old(self).cooked@ == old(self).taken@ + flat(old(self).lines()),
+        ensures
+            final(self).wf(),
+            final(self).line().len() == 0,
+            final(self).lines() == old(self).lines().push(old(self).line()),
+            final(self).settings() == old(self).settings(),
+            final(self).window() == old(self).window(),
+            final(self).taken() == old(self).taken(),
+    {
+        let mut line = Vec::new();
+        core::mem::swap(&mut line, &mut self.line);
+        let ghost done = line@;
+        self.held += line.len();
+        self.lines.push(line);
+        proof {
+            assert(self.lines() =~= old(self).lines().push(done));
+            lemma_flat_push(old(self).lines(), done);
+            self.cooked = Ghost(self.cooked@ + done);
+            assert(self.cooked@ =~= self.taken@ + flat(self.lines()));
+        }
+    }
+
+    /// Takes the start of the oldest completed line, up to `count` bytes,
+    /// for a `read` in canonical mode: at most one line. `None` when there
+    /// is no completed line, which changes nothing. An empty line, an end
+    /// of file, gives no byte and is taken.
+    pub fn read(&mut self, count: usize) -> (r: Option<Vec<u8>>)
+        requires
+            old(self).wf(),
+            count > 0,
+        ensures
+            final(self).wf(),
+            final(self).settings() == old(self).settings(),
+            final(self).window() == old(self).window(),
+            final(self).line() == old(self).line(),
+            final(self).cooked() == old(self).cooked(),
+            match r {
+                None => old(self).lines().len() == 0 && final(self).lines() == old(self).lines() && final(self).taken()
+                    == old(self).taken(),
+                Some(bytes) => {
+                    let first = old(self).lines()[0];
+                    &&& old(self).lines().len() > 0
+                    &&& bytes@ == if count >= first.len() { first } else { first.take(count as int) }
+                    &&& final(self).lines() == if count >= first.len() {
+                        old(self).lines().drop_first()
+                    } else {
+                        old(self).lines().update(0, first.skip(count as int))
+                    }
+                    &&& final(self).taken() == old(self).taken() + bytes@
+                },
+            },
+    {
+        if self.lines.len() == 0 {
+            return None;
+        }
+        let ghost before = self.lines();
+        let first = self.lines.remove(0);
+        let ghost first_view = first@;
+        proof {
+            assert(first_view == before[0]);
+            assert(flat(before) == before[0] + flat(before.drop_first()));
+            assert(self.lines() =~= before.drop_first());
+        }
+        if count >= first.len() {
+            self.held -= first.len();
+            proof {
+                self.taken = Ghost(self.taken@ + first_view);
+                assert(self.cooked@ =~= self.taken@ + flat(self.lines()));
+            }
+            return Some(first);
+        }
+        let mut taken = Vec::new();
+        let mut rest = Vec::new();
+        let mut i: usize = 0;
+        while i < first.len()
+            invariant
+                i <= first@.len(),
+                count < first@.len(),
+                taken@ == first@.take(if i <= count { i as int } else { count as int }),
+                rest@ == if i <= count { Seq::empty() } else { first@.subrange(count as int, i as int) },
+            decreases first@.len() - i,
+        {
+            if i < count {
+                taken.push(first[i]);
+            } else {
+                rest.push(first[i]);
+            }
+            i += 1;
+            proof {
+                if i <= count {
+                    assert(taken@ =~= first@.take(i as int));
+                } else {
+                    assert(rest@ =~= first@.subrange(count as int, i as int));
+                }
+            }
+        }
+        let ghost rest_view = rest@;
+        self.held -= count;
+        self.lines.insert(0, rest);
+        proof {
+            assert(rest_view =~= first_view.skip(count as int));
+            assert(self.lines() =~= before.update(0, rest_view));
+            assert(flat(self.lines()) == rest_view + flat(before.drop_first())) by {
+                assert(self.lines().drop_first() =~= before.drop_first());
+            }
+            self.taken = Ghost(self.taken@ + taken@);
+            assert(first_view =~= taken@ + rest_view);
+            assert(self.cooked@ =~= self.taken@ + flat(self.lines()));
+        }
+        Some(taken)
+    }
+
+    /// Discards the line being edited and every completed line, which
+    /// count as taken.
+    pub fn flush(&mut self)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self).line().len() == 0,
+            final(self).lines().len() == 0,
+            final(self).settings() == old(self).settings(),
+            final(self).window() == old(self).window(),
+            final(self).cooked() == old(self).cooked(),
+            final(self).taken() == old(self).taken() + flat(old(self).lines()),
+    {
+        let ghost discarded = flat(self.lines());
+        self.line = Vec::new();
+        self.lines = Vec::new();
+        self.held = 0;
+        proof {
+            self.taken = Ghost(self.taken@ + discarded);
+            assert(self.lines() =~= Seq::<Seq<u8>>::empty());
+            assert(self.cooked@ =~= self.taken@ + flat(self.lines()));
+        }
+    }
+}
+
+/// Erasing `s` writes the erasure of all but its first byte, then that of
+/// its first byte.
+proof fn lemma_rubout_all_front(t: Termios, s: Seq<u8>)
+    requires
+        s.len() > 0,
+    ensures
+        rubout_all(t, s) == rubout_all(t, s.drop_first()) + rubout(t, s[0]),
+    decreases s.len(),
+{
+    if s.len() == 1 {
+        assert(s.drop_first() =~= Seq::<u8>::empty());
+        assert(s.drop_last() =~= Seq::<u8>::empty());
+        assert(rubout_all(t, s) =~= rubout(t, s[0]));
+    } else {
+        lemma_rubout_all_front(t, s.drop_last());
+        assert(s.drop_last().drop_first() =~= s.drop_first().drop_last());
+        assert(s.drop_first().last() == s.last());
+        assert(rubout_all(t, s) =~= rubout_all(t, s.drop_first()) + rubout(t, s[0]));
+    }
+}
+
+/// Appends [`echo_char`] of `c` to `out`.
+fn push_echo(out: &mut Vec<u8>, t: Termios, c: u8)
+    ensures
+        final(out)@ == old(out)@ + echo_char(t, c),
+{
+    if t.lflag & ECHOCTL != 0 && c < SPACE && c != TAB && c != NL {
+        out.push(CARET);
+        out.push(c + 0x40);
+    } else if t.lflag & ECHOCTL != 0 && c == DEL {
+        out.push(CARET);
+        out.push(0x3f);
+    } else {
+        out.push(c);
+    }
+    proof {
+        assert(final(out)@ =~= old(out)@ + echo_char(t, c));
+    }
+}
+
+/// Appends [`rubout`] of `c` to `out`.
+fn push_rubout(out: &mut Vec<u8>, t: Termios, c: u8)
+    ensures
+        final(out)@ == old(out)@ + rubout(t, c),
+{
+    let wide = (t.lflag & ECHOCTL != 0 && c < SPACE && c != TAB && c != NL) || (t.lflag & ECHOCTL != 0 && c == DEL);
+    out.push(BS);
+    out.push(SPACE);
+    out.push(BS);
+    if wide {
+        out.push(BS);
+        out.push(SPACE);
+        out.push(BS);
+    }
+    proof {
+        assert(final(out)@ =~= old(out)@ + rubout(t, c));
+    }
+}
+
+/// [`post`] of `s`, computed.
+fn post_process(t: Termios, s: &[u8]) -> (r: Vec<u8>)
+    ensures
+        r@ == post(t, s@),
+{
+    let onlcr = t.oflag & OPOST != 0 && t.oflag & ONLCR != 0;
+    let mut r = Vec::new();
+    let mut i: usize = 0;
+    while i < s.len()
+        invariant
+            i <= s@.len(),
+            onlcr == (t.oflag & OPOST != 0 && t.oflag & ONLCR != 0),
+            r@ == post(t, s@.take(i as int)),
+        decreases s@.len() - i,
+    {
+        if onlcr && s[i] == NL {
+            r.push(CR);
+        }
+        r.push(s[i]);
+        proof {
+            assert(s@.take(i + 1).drop_last() =~= s@.take(i as int));
+        }
+        i += 1;
+        proof {
+            assert(r@ =~= post(t, s@.take(i as int)));
+        }
+    }
+    assert(s@.take(i as int) =~= s@);
+    r
+}
+
+} // verus!
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Types `bytes`, and returns everything echoed.
+    fn type_in(tty: &mut Tty, bytes: &[u8]) -> Vec<u8> {
+        bytes.iter().flat_map(|&c| tty.input(c)).collect()
+    }
+
+    #[test]
+    fn enter_completes_a_line_echoed_with_a_carriage_return() {
+        let mut tty = Tty::new();
+        assert_eq!(type_in(&mut tty, b"abc"), b"abc");
+        assert_eq!(tty.read(100), None);
+        // Enter sends a carriage return, read as a newline.
+        assert_eq!(type_in(&mut tty, b"\r"), b"\r\n");
+        assert_eq!(tty.read(100), Some(b"abc\n".to_vec()));
+        assert_eq!(tty.read(100), None);
+    }
+
+    #[test]
+    fn erase_and_kill_edit_the_line() {
+        let mut tty = Tty::new();
+        assert_eq!(type_in(&mut tty, b"ab\x7fc"), b"ab\x08 \x08c");
+        // A control character takes two columns, `^A`, and two to erase.
+        assert_eq!(type_in(&mut tty, b"\x01\x7f"), b"^A\x08 \x08\x08 \x08");
+        // Erasing an empty line does nothing; 0x08 is no erase character.
+        assert_eq!(type_in(&mut tty, b"\x08"), b"^H");
+        assert_eq!(
+            type_in(&mut tty, b"\x15"),
+            b"\x08 \x08\x08 \x08\x08 \x08\x08 \x08"
+        );
+        assert_eq!(type_in(&mut tty, b"\x7fd\r"), b"d\r\n");
+        assert_eq!(tty.read(100), Some(b"d\n".to_vec()));
+    }
+
+    #[test]
+    fn end_of_file_completes_a_line_without_itself() {
+        let mut tty = Tty::new();
+        assert_eq!(type_in(&mut tty, b"abc\x04\x04"), b"abc");
+        assert_eq!(tty.read(100), Some(b"abc".to_vec()));
+        // An empty line: the end of file, read as no byte.
+        assert_eq!(tty.read(100), Some(vec![]));
+        assert_eq!(tty.read(100), None);
+    }
+
+    #[test]
+    fn a_read_takes_at_most_one_line_and_the_rest_waits() {
+        let mut tty = Tty::new();
+        type_in(&mut tty, b"hello\rworld\r");
+        assert_eq!(tty.read(3), Some(b"hel".to_vec()));
+        assert_eq!(tty.read(100), Some(b"lo\n".to_vec()));
+        assert_eq!(tty.read(100), Some(b"world\n".to_vec()));
+        type_in(&mut tty, b"x\r");
+        tty.flush();
+        assert_eq!(tty.read(100), None);
+    }
+
+    #[test]
+    fn a_full_buffer_drops_bytes_but_keeps_room_for_the_line_s_end() {
+        let mut tty = Tty::new();
+        let echoed = type_in(&mut tty, &[b'a'; N_TTY_BUF_SIZE]);
+        assert_eq!(echoed.len(), N_TTY_BUF_SIZE - 1);
+        assert_eq!(type_in(&mut tty, b"\r"), b"\r\n");
+        assert_eq!(tty.read(N_TTY_BUF_SIZE).unwrap().len(), N_TTY_BUF_SIZE);
+    }
+}
