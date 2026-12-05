@@ -4,7 +4,7 @@
 
 use std::{
     env,
-    io::Read,
+    io::{Read, Write},
     process::{Command, Stdio},
     sync::mpsc,
     thread,
@@ -46,6 +46,25 @@ fn boot_raw(cmdline: &str) -> String {
 /// what it printed. Panics if QEMU does not exit within [`TIMEOUT`], or
 /// exits with a failure status.
 fn boot_bytes(cmdline: &str) -> String {
+    boot_typing(cmdline, b"")
+}
+
+/// Boots the kernel with `cmdline` as its command line, types `input` on
+/// its serial terminal, and returns what it printed, with each "\r\n"
+/// turned into "\n", after checking it for [`FAILURES`]. QEMU takes the
+/// input only as fast as the UART does, so it can all be written at once.
+fn boot_typed(cmdline: &str, input: &[u8]) -> String {
+    let output = boot_typing(cmdline, input).replace("\r\n", "\n");
+    for failure in FAILURES {
+        assert!(!output.contains(failure), "the kernel failed:\n{output}");
+    }
+    output
+}
+
+/// Boots the kernel with `cmdline` as its command line, types `input`, and
+/// returns exactly what it printed. Panics if QEMU does not exit within
+/// [`TIMEOUT`], or exits with a failure status.
+fn boot_typing(cmdline: &str, input: &[u8]) -> String {
     let kernel = env::var("TOYKERNEL_KERNEL").expect(
         "TOYKERNEL_KERNEL names the kernel image; run the tests with `just kernel-boot-test`",
     );
@@ -74,10 +93,12 @@ fn boot_bytes(cmdline: &str) -> String {
     }
 
     let mut child = qemu
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
         .expect("QEMU starts");
+    let mut stdin = child.stdin.take().expect("QEMU's stdin is piped");
+    stdin.write_all(input).expect("QEMU takes the input");
     let mut stdout = child.stdout.take().expect("QEMU's stdout is piped");
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
@@ -90,6 +111,7 @@ fn boot_bytes(cmdline: &str) -> String {
         child.kill().ok();
         panic!("QEMU did not exit within {TIMEOUT:?}");
     };
+    drop(stdin);
     let output = output.expect("QEMU's output is UTF-8");
     let status = child.wait().expect("QEMU exits");
     assert!(
@@ -330,4 +352,37 @@ fn the_terminal_sends_each_newline_as_a_carriage_return_and_a_newline() {
         "the kernel printed:\n{output:?}"
     );
     assert!(!output.contains("\r\r"), "the kernel printed:\n{output:?}");
+}
+
+#[test]
+#[ignore = "needs the kernel image; run `just kernel-boot-test`"]
+fn cat_echoes_typed_lines_and_ends_at_end_of_file() {
+    // The terminal echoes `abc` and Enter; cat's read blocks until the line
+    // is complete, then cat writes it back; `^D` gives cat end of file.
+    let output = without_sendfile(&boot_typed("init=/bin/cat", b"abc\r\x04"));
+    assert!(
+        output.contains("abc\nabc\ntoykernel: init exited with status 0\n"),
+        "the kernel printed:\n{output}"
+    );
+}
+
+#[test]
+#[ignore = "needs the kernel image; run `just kernel-boot-test`"]
+fn typed_erase_takes_back_a_byte() {
+    // DEL erases `x`, on the screen as backspace, space, backspace.
+    let output = without_sendfile(&boot_typed("init=/bin/cat", b"abx\x7fc\r\x04"));
+    assert!(
+        output.contains("abx\x08 \x08c\n"),
+        "the kernel printed:\n{output:?}"
+    );
+    assert!(
+        output.contains("\nabc\ntoykernel: init exited with status 0\n"),
+        "the kernel printed:\n{output:?}"
+    );
+}
+
+/// `output` without the kernel's line about `sendfile`, which BusyBox's cat
+/// tries first: it can fall between the echo of two typed bytes.
+fn without_sendfile(output: &str) -> String {
+    output.replace("toykernel: unimplemented syscall 71\n", "")
 }
