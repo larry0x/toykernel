@@ -255,7 +255,7 @@ Prove that the MMU's four-level walk over the descriptors the HAL writes to the 
 
 ### Step 4d: metadata and directories: BusyBox `ls`
 
-- **Delivers:** `fstat`, `newfstatat`, and `getdents64`; `file::lookup`, which the `*at` syscalls share: `dirfd` for a relative path, `AT_EMPTY_PATH` for `dirfd` itself, and `AT_SYMLINK_NOFOLLOW`. `stat` reports tmpfs's link counts (2 plus the subdirectories, for a directory) and directory sizes (20 bytes per entry, with `.` and `..`), inode numbers from 1 at the root, and times 0, as the archive has them.
+- **Delivers:** `fstat`, `newfstatat`, and `getdents64`; `file::lookup`, which the `*at` syscalls share: `dirfd` for a relative path, `AT_EMPTY_PATH` for `dirfd` itself, and `AT_SYMLINK_NOFOLLOW`. `stat` reports tmpfs's link counts (2 plus the subdirectories, for a directory) and directory sizes (20 bytes per entry, with `.` and `..`), blocks (whole pages for a regular file, a page for a symlink whose target and zero byte exceed 128 bytes, none otherwise), inode numbers from 1 at the root, and times 0, as the archive has them.
 - **Proofs:**
   - `stat` produces exactly `stat_bytes`: the 128 bytes of aarch64's `struct stat`, field by field.
   - `getdents64` produces exactly `dents`: from the open file's position, the records of `.`, `..`, then the directory's entries in the order they were added, each whole, each with its inode number, the position after it, its length (a multiple of 8), its type, and its name with a zero byte, until the next would not fit. It returns `EINVAL` when the first does not fit, 0 at the end, and `ENOTDIR` for a file. The offset moves past the records only once their copy completes; a short copy is `EFAULT` and leaves it.

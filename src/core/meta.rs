@@ -115,9 +115,28 @@ pub open spec fn size(fs: Fs, ino: int) -> nat {
     }
 }
 
-/// The blocks of 512 bytes a file of `size` bytes takes, in whole pages.
-pub open spec fn blocks(size: nat) -> nat {
-    ((size as int / BLKSIZE as int + if size as int % BLKSIZE as int != 0 { 1int } else { 0int }) * 8) as nat
+/// The longest symlink target, with its zero byte, that tmpfs keeps in the
+/// inode, taking no page.
+pub const SHORT_SYMLINK_LEN: usize = 128;
+
+/// The blocks of 512 bytes inode `ino` takes, as tmpfs counts them: whole
+/// pages for a regular file's data, one page for a symlink target too long
+/// to keep in the inode, and none for anything else.
+pub open spec fn blocks(fs: Fs, ino: int) -> nat {
+    let n = fs.inode(ino);
+    match n.kind {
+        Kind::Regular => ((n.data_len as int / BLKSIZE as int + if n.data_len as int % BLKSIZE as int != 0 {
+            1int
+        } else {
+            0int
+        }) * 8) as nat,
+        Kind::Symlink => if n.target@.len() >= SHORT_SYMLINK_LEN {
+            8
+        } else {
+            0
+        },
+        _ => 0,
+    }
 }
 
 /// A device number, as Linux's `new_encode_dev` packs it.
@@ -142,7 +161,7 @@ pub open spec fn stat_bytes(fs: Fs, ino: int) -> Seq<u8> {
         n.gid as u64,
         4,
     ) + le(encode_dev(n.rdev_major, n.rdev_minor), 8) + zeros(8) + le(size(fs, ino) as u64, 8) + le(BLKSIZE, 4)
-        + zeros(4) + le(blocks(size(fs, ino)) as u64, 8) + zeros(56)
+        + zeros(4) + le(blocks(fs, ino) as u64, 8) + zeros(56)
 }
 
 /// [`nlink`] and [`size`]'s directory part, computed.
@@ -198,16 +217,18 @@ pub fn stat(fs: &Fs, ino: usize) -> (r: Vec<u8>)
     }
     let n = fs.get(ino);
     // Only a directory's link count and size need its entries.
-    let (nlink, size): (u64, u64) = match n.kind {
+    let (nlink, size, blocks): (u64, u64, u64) = match n.kind {
         Kind::Directory => {
             let (dirs, entries) = count(fs, ino);
-            (2 + dirs, BOGO_DIRENT_SIZE * (2 + entries))
+            (2 + dirs, BOGO_DIRENT_SIZE * (2 + entries), 0)
         },
-        Kind::Regular => (1, n.data_len as u64),
-        Kind::Symlink => (1, n.target.len() as u64),
-        Kind::CharDevice => (1, 0),
+        Kind::Regular => {
+            let len = n.data_len as u64;
+            (1, len, (len / BLKSIZE + if len % BLKSIZE != 0 { 1 } else { 0 }) * 8)
+        },
+        Kind::Symlink => (1, n.target.len() as u64, if n.target.len() >= SHORT_SYMLINK_LEN { 8 } else { 0 }),
+        Kind::CharDevice => (1, 0, 0),
     };
-    let blocks = (size / BLKSIZE + if size % BLKSIZE != 0 { 1 } else { 0 }) * 8;
     let rdev = (n.rdev_minor as u64 & 0xff) | ((n.rdev_major as u64) << 8u64) | ((n.rdev_minor as u64 & !0xffu64)
         << 12u64);
     let mut r = Vec::new();
@@ -425,6 +446,8 @@ mod tests {
             ("dev/console", 0o020600, b""),
             ("etc", 0o040755, b""),
             ("etc/passwd", 0o100644, &[b'x'; 5000]),
+            ("etc/near", 0o120777, &[b'a'; 127]),
+            ("etc/far", 0o120777, &[b'a'; 128]),
         ]))
         .unwrap()
     }
@@ -464,6 +487,14 @@ mod tests {
         let sh = stat(&fs, at(&fs, "/bin/sh"));
         assert_eq!(u32_at(&sh, 16), 0o120777);
         assert_eq!(u64_at(&sh, 48), 7);
+        // No blocks for a directory, a device, or a symlink tmpfs keeps in
+        // the inode, whose target and zero byte take at most 128 bytes; one
+        // page for a longer one.
+        assert_eq!(u64_at(&root, 64), 0);
+        assert_eq!(u64_at(&console, 64), 0);
+        assert_eq!(u64_at(&sh, 64), 0);
+        assert_eq!(u64_at(&stat(&fs, at(&fs, "/etc/near")), 64), 0);
+        assert_eq!(u64_at(&stat(&fs, at(&fs, "/etc/far")), 64), 8);
     }
 
     /// The entries the records in `buf` hold: inode number, next position,
