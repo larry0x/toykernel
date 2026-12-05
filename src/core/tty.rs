@@ -129,24 +129,92 @@ pub open spec fn echo_char(t: Termios, c: u8) -> Seq<u8> {
     }
 }
 
-/// What erasing `c` from the screen writes: a backspace, a space, and a
-/// backspace, for each column its echo took.
-pub open spec fn rubout(t: Termios, c: u8) -> Seq<u8> {
-    if echo_char(t, c).len() == 2 {
-        seq![BS, SPACE, BS, BS, SPACE, BS]
+/// Whether `c` is a control character, as C's `iscntrl` says.
+pub open spec fn cntrl(c: u8) -> bool {
+    c < SPACE || c == DEL
+}
+
+/// The columns byte `c`'s echo takes, other than a tab's: two for a
+/// control character with `ECHOCTL`, none without, one for any other.
+pub open spec fn width(t: Termios, c: u8) -> nat {
+    if cntrl(c) {
+        if t.lflag & ECHOCTL != 0 {
+            2
+        } else {
+            0
+        }
     } else {
-        seq![BS, SPACE, BS]
+        1
     }
 }
 
-/// What erasing all of `line` from the screen writes, last byte first.
-pub open spec fn rubout_all(t: Termios, line: Seq<u8>) -> Seq<u8>
+/// The columns the echo of `s` takes after its last tab, or from its start.
+pub open spec fn cols_since_tab(t: Termios, s: Seq<u8>) -> nat
+    decreases s.len(),
+{
+    if s.len() == 0 {
+        0
+    } else if s.last() == TAB {
+        0
+    } else {
+        cols_since_tab(t, s.drop_last()) + width(t, s.last())
+    }
+}
+
+/// What erasing the last byte of `line` from the screen writes, as Linux's
+/// `eraser` does: for a tab, a backspace for each column back to where it
+/// began, which is 8 minus the columns since the previous tab or the line's
+/// start, modulo 8; for any other byte, a backspace, a space, and a
+/// backspace for each column its echo took.
+/// shortcut: the line is taken to begin at column 0. Linux adds the column
+/// the line began at, after a prompt, which it learns by following all
+/// output to the console; follow it once the core sees that output.
+pub open spec fn rubout(t: Termios, line: Seq<u8>) -> Seq<u8> {
+    let c = line.last();
+    if c == TAB {
+        Seq::new((8 - cols_since_tab(t, line.drop_last()) % 8) as nat, |i: int| BS)
+    } else if width(t, c) == 2 {
+        seq![BS, SPACE, BS, BS, SPACE, BS]
+    } else if width(t, c) == 1 {
+        seq![BS, SPACE, BS]
+    } else {
+        Seq::empty()
+    }
+}
+
+/// What erasing the bytes of `line` from its end down to position `k`
+/// writes, last byte first.
+pub open spec fn rubout_down(t: Termios, line: Seq<u8>, k: int) -> Seq<u8>
     decreases line.len(),
 {
-    if line.len() == 0 {
+    if line.len() == 0 || line.len() <= k {
         Seq::empty()
     } else {
-        rubout(t, line.last()) + rubout_all(t, line.drop_last())
+        rubout(t, line) + rubout_down(t, line.drop_last(), k)
+    }
+}
+
+/// What erasing all of `line` writes, last byte first.
+pub open spec fn rubout_all(t: Termios, line: Seq<u8>) -> Seq<u8> {
+    rubout_down(t, line, 0)
+}
+
+/// Erasing down to `k - 1` is erasing down to `k`, then byte `k - 1`.
+proof fn lemma_rubout_down(t: Termios, line: Seq<u8>, k: int)
+    requires
+        1 <= k <= line.len(),
+    ensures
+        rubout_down(t, line, k - 1) == rubout_down(t, line, k) + rubout(t, line.take(k)),
+    decreases line.len() - k,
+{
+    if line.len() == k {
+        assert(line.take(k) =~= line);
+        assert(rubout_down(t, line.drop_last(), k - 1) =~= Seq::<u8>::empty());
+        assert(rubout_down(t, line, k - 1) =~= rubout(t, line));
+    } else {
+        lemma_rubout_down(t, line.drop_last(), k);
+        assert(line.drop_last().take(k) =~= line.take(k));
+        assert(rubout_down(t, line, k - 1) =~= rubout_down(t, line, k) + rubout(t, line.take(k)));
     }
 }
 
@@ -229,24 +297,27 @@ pub open spec fn cook(t: Termios, line: Seq<u8>, lines: Seq<Seq<u8>>, c0: u8) ->
         if line.len() == 0 {
             (line, lines, Seq::empty())
         } else {
-            let e = if echo && t.lflag & ECHOE != 0 {
-                rubout(t, line.last())
-            } else if echo {
-                echo_char(t, c)
-            } else {
+            let e = if !echo {
                 Seq::empty()
+            } else if t.lflag & ECHOE != 0 {
+                rubout(t, line)
+            } else {
+                echo_char(t, c)
             };
             (line.drop_last(), lines, e)
         }
     } else if is_cc(t, VKILL as int, c) {
-        let e = if echo && t.lflag & ECHOKE != 0 {
-            rubout_all(t, line)
-        } else if echo && t.lflag & ECHOK != 0 {
-            echo_char(t, c) + seq![NL]
-        } else if echo {
-            echo_char(t, c)
-        } else {
+        // Linux erases the line on the screen only with all of ECHOK,
+        // ECHOKE, and ECHOE; otherwise it echoes the kill character, and a
+        // newline with ECHOK. An empty line echoes nothing.
+        let e = if line.len() == 0 || !echo {
             Seq::empty()
+        } else if t.lflag & ECHOK != 0 && t.lflag & ECHOKE != 0 && t.lflag & ECHOE != 0 {
+            rubout_all(t, line)
+        } else if t.lflag & ECHOK != 0 {
+            echo_char(t, c) + seq![NL]
+        } else {
+            echo_char(t, c)
         };
         (Seq::empty(), lines, e)
     } else if is_cc(t, VEOF as int, c) {
@@ -675,40 +746,36 @@ impl Tty {
             // Ignored, before any mapping.
         } else if t.cc[VERASE] != 0 && t.cc[VERASE] == c {
             if self.line.len() > 0 {
-                let last = self.line.pop().unwrap();
                 if echo && t.lflag & ECHOE != 0 {
-                    push_rubout(&mut out, t, last);
+                    push_rubout(&mut out, t, self.line.as_slice(), self.line.len());
+                    proof {
+                        assert(self.line@.take(self.line@.len() as int) =~= self.line@);
+                    }
                 } else if echo {
                     push_echo(&mut out, t, c);
                 }
+                self.line.pop();
             }
         } else if t.cc[VKILL] != 0 && t.cc[VKILL] == c {
-            if echo && t.lflag & ECHOKE != 0 {
+            if self.line.len() == 0 || !echo {
+            } else if t.lflag & ECHOK != 0 && t.lflag & ECHOKE != 0 && t.lflag & ECHOE != 0 {
                 let mut k = self.line.len();
-                proof {
-                    assert(self.line@.skip(self.line@.len() as int) =~= Seq::<u8>::empty());
-                }
                 while k > 0
                     invariant
-                        k <= self.line@.len(),
-                        out@ == rubout_all(t, self.line@.skip(k as int)),
+                        k <= self.line@.len() <= N_TTY_BUF_SIZE,
+                        out@ == rubout_down(t, self.line@, k as int),
                     decreases k,
                 {
-                    k -= 1;
-                    let b = self.line[k];
+                    push_rubout(&mut out, t, self.line.as_slice(), k);
                     proof {
-                        lemma_rubout_all_front(t, self.line@.skip(k as int));
-                        assert(self.line@.skip(k as int).drop_first() =~= self.line@.skip(k + 1));
+                        lemma_rubout_down(t, self.line@, k as int);
                     }
-                    push_rubout(&mut out, t, b);
+                    k -= 1;
                 }
-                proof {
-                    assert(self.line@.skip(0) =~= self.line@);
-                }
-            } else if echo && t.lflag & ECHOK != 0 {
+            } else if t.lflag & ECHOK != 0 {
                 push_echo(&mut out, t, c);
                 out.push(NL);
-            } else if echo {
+            } else {
                 push_echo(&mut out, t, c);
             }
             self.line = Vec::new();
@@ -888,27 +955,6 @@ impl Tty {
     }
 }
 
-/// Erasing `s` writes the erasure of all but its first byte, then that of
-/// its first byte.
-proof fn lemma_rubout_all_front(t: Termios, s: Seq<u8>)
-    requires
-        s.len() > 0,
-    ensures
-        rubout_all(t, s) == rubout_all(t, s.drop_first()) + rubout(t, s[0]),
-    decreases s.len(),
-{
-    if s.len() == 1 {
-        assert(s.drop_first() =~= Seq::<u8>::empty());
-        assert(s.drop_last() =~= Seq::<u8>::empty());
-        assert(rubout_all(t, s) =~= rubout(t, s[0]));
-    } else {
-        lemma_rubout_all_front(t, s.drop_last());
-        assert(s.drop_last().drop_first() =~= s.drop_first().drop_last());
-        assert(s.drop_first().last() == s.last());
-        assert(rubout_all(t, s) =~= rubout_all(t, s.drop_first()) + rubout(t, s[0]));
-    }
-}
-
 /// Appends [`echo_char`] of `c` to `out`.
 fn push_echo(out: &mut Vec<u8>, t: Termios, c: u8)
     ensures
@@ -928,22 +974,89 @@ fn push_echo(out: &mut Vec<u8>, t: Termios, c: u8)
     }
 }
 
-/// Appends [`rubout`] of `c` to `out`.
-fn push_rubout(out: &mut Vec<u8>, t: Termios, c: u8)
+/// Appends [`rubout`] of the first `n` bytes of `line` to `out`: what
+/// erasing byte `n - 1` writes.
+fn push_rubout(out: &mut Vec<u8>, t: Termios, line: &[u8], n: usize)
+    requires
+        1 <= n <= line@.len(),
+        n <= N_TTY_BUF_SIZE,
     ensures
-        final(out)@ == old(out)@ + rubout(t, c),
+        final(out)@ == old(out)@ + rubout(t, line@.take(n as int)),
 {
-    let wide = (t.lflag & ECHOCTL != 0 && c < SPACE && c != TAB && c != NL) || (t.lflag & ECHOCTL != 0 && c == DEL);
-    out.push(BS);
-    out.push(SPACE);
-    out.push(BS);
-    if wide {
+    let ghost start = out@;
+    let c = line[n - 1];
+    proof {
+        assert(line@.take(n as int).last() == c);
+        assert(line@.take(n as int).drop_last() =~= line@.take(n - 1));
+    }
+    let ctl = c < SPACE || c == DEL;
+    if c == TAB {
+        // The columns since the previous tab, or the line's start.
+        let mut cols: usize = 0;
+        let mut i = n - 1;
+        loop
+            invariant
+                i <= n - 1,
+                n <= line@.len(),
+                n <= N_TTY_BUF_SIZE,
+                cols <= 2 * (n - 1 - i),
+                cols + cols_since_tab(t, line@.take(i as int)) == cols_since_tab(t, line@.take(n - 1)),
+            ensures
+                cols == cols_since_tab(t, line@.take(n - 1)),
+                cols <= 2 * N_TTY_BUF_SIZE,
+            decreases i,
+        {
+            if i == 0 {
+                proof {
+                    assert(line@.take(0) =~= Seq::<u8>::empty());
+                }
+                break;
+            }
+            let b = line[i - 1];
+            proof {
+                assert(line@.take(i as int).drop_last() =~= line@.take(i - 1));
+                assert(line@.take(i as int).last() == b);
+            }
+            if b == TAB {
+                proof {
+                    assert(cols_since_tab(t, line@.take(i as int)) == 0);
+                }
+                break;
+            }
+            if b < SPACE || b == DEL {
+                if t.lflag & ECHOCTL != 0 {
+                    cols += 2;
+                }
+            } else {
+                cols += 1;
+            }
+            i -= 1;
+        }
+        let back = 8 - cols % 8;
+        let mut k: usize = 0;
+        while k < back
+            invariant
+                k <= back,
+                out@ == start + Seq::new(k as nat, |j: int| BS),
+            decreases back - k,
+        {
+            out.push(BS);
+            k += 1;
+            assert(out@ =~= start + Seq::new(k as nat, |j: int| BS));
+        }
+    } else if ctl && t.lflag & ECHOCTL == 0 {
+    } else {
         out.push(BS);
         out.push(SPACE);
         out.push(BS);
+        if ctl {
+            out.push(BS);
+            out.push(SPACE);
+            out.push(BS);
+        }
     }
     proof {
-        assert(final(out)@ =~= old(out)@ + rubout(t, c));
+        assert(out@ =~= start + rubout(t, line@.take(n as int)));
     }
 }
 
@@ -1014,6 +1127,49 @@ mod tests {
         );
         assert_eq!(type_in(&mut tty, b"\x7fd\r"), b"d\r\n");
         assert_eq!(tty.read(100), Some(b"d\n".to_vec()));
+    }
+
+    #[test]
+    fn erasing_a_tab_backs_up_to_where_it_began() {
+        let mut tty = Tty::new();
+        // `a` takes column 0, so the tab takes columns 1 to 7: seven
+        // backspaces.
+        assert_eq!(
+            type_in(&mut tty, b"a\t\x7f"),
+            b"a\t\x08\x08\x08\x08\x08\x08\x08"
+        );
+        assert_eq!(type_in(&mut tty, b"b\r"), b"b\r\n");
+        assert_eq!(tty.read(100), Some(b"ab\n".to_vec()));
+        // A tab right after a tab takes all 8 columns; `^A` counts as two.
+        assert_eq!(
+            type_in(&mut tty, b"\t\t\x7f"),
+            b"\t\t\x08\x08\x08\x08\x08\x08\x08\x08"
+        );
+        assert_eq!(
+            type_in(&mut tty, b"\x15\x01\t\x7f"),
+            b"\x08\x08\x08\x08\x08\x08\x08\x08^A\t\x08\x08\x08\x08\x08\x08"
+        );
+    }
+
+    #[test]
+    fn kill_echoes_as_its_flags_say() {
+        let mut tty = Tty::new();
+        let mut t = tty.get_termios();
+        // An empty line: nothing to kill, nothing echoed.
+        assert_eq!(type_in(&mut tty, b"\x15"), b"");
+        // Without ECHOK: the kill character, and no newline.
+        t.lflag &= !ECHOK;
+        tty.set_termios(t);
+        assert_eq!(type_in(&mut tty, b"ab\x15"), b"ab^U");
+        // With ECHOK, without ECHOKE: then a newline.
+        t.lflag |= ECHOK;
+        t.lflag &= !ECHOKE;
+        tty.set_termios(t);
+        assert_eq!(type_in(&mut tty, b"ab\x15"), b"ab^U\r\n");
+        // Without ECHOCTL, a control character takes no column to erase.
+        t.lflag &= !ECHOCTL;
+        tty.set_termios(t);
+        assert_eq!(type_in(&mut tty, b"\x01\x7f"), b"\x01");
     }
 
     #[test]
