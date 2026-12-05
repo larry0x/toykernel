@@ -2,23 +2,45 @@
 //!
 //! The HAL turns what happens on the machine into an [`Event`], hands it to
 //! [`step`], and carries out the [`Action`]s it returns. A syscall that needs
-//! bytes from user memory takes two steps: the core asks for the copy, the
-//! HAL attempts it and reports how far it got, and the core decides the
-//! result.
+//! user memory takes more than one step: the core asks for a copy, the HAL
+//! attempts it and reports how far it got, and the core decides the result.
 
+use super::{
+    elf::PAGE,
+    memory::Memory,
+    paging::{Flags, PageTables},
+};
 use alloc::vec::Vec;
 use vstd::prelude::*;
 
 verus! {
 
 /// Syscall numbers, from Linux's generic table, which aarch64 uses.
+pub const SYS_IOCTL: u64 = 29;
 pub const SYS_WRITE: u64 = 64;
+pub const SYS_WRITEV: u64 = 66;
 pub const SYS_EXIT: u64 = 93;
 pub const SYS_EXIT_GROUP: u64 = 94;
+pub const SYS_SET_TID_ADDRESS: u64 = 96;
+pub const SYS_RT_SIGPROCMASK: u64 = 135;
+pub const SYS_SETGID: u64 = 144;
+pub const SYS_SETUID: u64 = 146;
+pub const SYS_GETUID: u64 = 174;
+pub const SYS_GETEUID: u64 = 175;
+pub const SYS_GETGID: u64 = 176;
+pub const SYS_GETEGID: u64 = 177;
+pub const SYS_BRK: u64 = 214;
+pub const SYS_MUNMAP: u64 = 215;
+pub const SYS_MMAP: u64 = 222;
 
 /// Error numbers, from Linux. A failing syscall returns one, negated.
+pub const EPERM: i64 = 1;
 pub const EBADF: i64 = 9;
+pub const ENOMEM: i64 = 12;
 pub const EFAULT: i64 = 14;
+pub const ENODEV: i64 = 19;
+pub const EINVAL: i64 = 22;
+pub const ENOTTY: i64 = 25;
 pub const ENOSYS: i64 = 38;
 
 /// One more than the highest user address: TTBR0 translates the addresses
@@ -29,31 +51,66 @@ pub const USER_LIMIT: u64 = 0x1_0000_0000_0000;
 /// largest `int` rounded down to a page.
 pub const MAX_RW_COUNT: u64 = 0x7fff_f000;
 
+/// The most segments one `writev` takes: Linux's `UIO_MAXIOV`.
+pub const UIO_MAXIOV: u64 = 1024;
+
+/// The terminal `ioctl` that reads the window size.
+pub const TIOCGWINSZ: u64 = 0x5413;
+
+/// `rt_sigprocmask`'s ways to change the mask.
+pub const SIG_BLOCK: u64 = 0;
+pub const SIG_UNBLOCK: u64 = 1;
+pub const SIG_SETMASK: u64 = 2;
+/// SIGKILL (9) and SIGSTOP (19): no mask blocks them. Signal `n` is bit
+/// `n - 1`.
+pub const UNBLOCKABLE: u64 = (1 << 8) | (1 << 18);
+
+/// `mmap`'s protections and flags.
+pub const PROT_READ: u64 = 1;
+pub const PROT_WRITE: u64 = 2;
+pub const PROT_EXEC: u64 = 4;
+pub const MAP_SHARED: u64 = 1;
+pub const MAP_PRIVATE: u64 = 2;
+pub const MAP_FIXED: u64 = 0x10;
+pub const MAP_ANONYMOUS: u64 = 0x20;
+
 /// Something that happened, for the core to act on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
     /// The running process made a syscall: its number, from register x8,
     /// and its arguments, from registers x0 to x5.
     Syscall { number: u64, args: [u64; 6] },
-    /// The HAL carried out the last [`Action::CopyFromUser`], and copied
-    /// `len` bytes before it finished or hit a fault.
+    /// The HAL carried out the last [`Action::CopyFromUser`] to the console,
+    /// or [`Action::CopyToUser`], and copied `len` bytes before it finished
+    /// or hit a fault.
     Copied { len: u64 },
+    /// The HAL carried out the last [`Action::CopyFromUser`] to the kernel:
+    /// these are the bytes it copied before it finished or hit a fault.
+    CopiedIn { bytes: Vec<u8> },
 }
 
 /// Where the bytes of an [`Action::CopyFromUser`] go.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sink {
-    /// The serial terminal.
+    /// The serial terminal; the HAL reports with [`Event::Copied`].
     Console,
+    /// Back to the core; the HAL reports with [`Event::CopiedIn`].
+    Kernel,
 }
 
 /// Something for the HAL to do.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     /// Copy the `len` bytes of user memory from `address` to `to`, stopping
-    /// at the first byte user code could not read, then report how many
-    /// were copied with [`Event::Copied`].
+    /// at the first byte user code could not read.
     CopyFromUser { address: u64, len: u64, to: Sink },
+    /// Copy `bytes` into user memory at `address`, stopping at the first
+    /// byte user code could not write, then report with [`Event::Copied`].
+    CopyToUser { address: u64, bytes: Vec<u8> },
+    /// Zero this frame: it is about to be mapped into user space.
+    ZeroFrame(u64),
+    /// Write the process's page tables to their frames, and flush the TLB.
+    SyncTables,
     /// Return from the syscall with this value in register x0.
     Return(i64),
     /// The process ended with this exit status.
@@ -63,11 +120,41 @@ pub enum Action {
     Unimplemented(u64),
 }
 
-/// What the core remembers between events.
+/// A syscall waiting for the HAL to report on a copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pending {
+    Nothing,
+    /// A `write` that asked for this many bytes.
+    Write { asked: u64 },
+    /// A `writev` that asked for its `count` segments' addresses and
+    /// lengths.
+    WritevSegments { count: u64 },
+    /// A `writev` writing its segments, which the state keeps: segment
+    /// `next` is being copied, and `done` bytes are written.
+    WritevData { next: usize, done: u64 },
+    /// An `ioctl` writing the window size.
+    Winsize,
+    /// An `rt_sigprocmask` that asked for the new mask, which changes the
+    /// mask as `how` says, then writes the old one to `oset`, unless null.
+    SigmaskNew { how: u64, oset: u64 },
+    /// An `rt_sigprocmask` writing the old mask.
+    SigmaskOld,
+}
+
+/// What the core remembers between events: the running process.
 pub struct KernelState {
-    /// The `write` waiting for its copy's result, and the number of bytes it
-    /// asked for.
-    pending_write: Option<u64>,
+    pending: Pending,
+    /// The real and effective user and group IDs.
+    uid: u32,
+    euid: u32,
+    gid: u32,
+    egid: u32,
+    /// The blocked signals: bit `n - 1` for signal `n`.
+    blocked: u64,
+    memory: Memory,
+    /// The segments of the `writev` in progress, each an address and a
+    /// length.
+    segments: Vec<(u64, u64)>,
 }
 
 /// Whether the `len` bytes from `address` all lie in user space: Linux's
@@ -88,123 +175,858 @@ pub open spec fn write_result(asked: u64, copied: u64) -> i64 {
     }
 }
 
+/// What a `writev` in progress keeps true: every segment lies in user space,
+/// is not empty, and they total at most `MAX_RW_COUNT` bytes; segment `next`
+/// is one of them; and `done` counts the bytes of the segments before it.
+pub open spec fn writev_ok(segments: Seq<(u64, u64)>, next: int, done: u64) -> bool {
+    &&& 0 <= next < segments.len() <= UIO_MAXIOV
+    &&& forall|i: int| 0 <= i < segments.len() ==> user_range(#[trigger] segments[i].0, segments[i].1) && segments[i].1 > 0
+    &&& done as int + total(segments, next, segments.len() as int) <= MAX_RW_COUNT
+}
+
+/// The total length of segments `from` to `to - 1`.
+pub open spec fn total(segments: Seq<(u64, u64)>, from: int, to: int) -> int
+    decreases to - from,
+{
+    if from >= to {
+        0
+    } else {
+        segments[from].1 + total(segments, from + 1, to)
+    }
+}
+
+/// The little-endian bytes of `v`.
+pub open spec fn le_bytes(v: u64) -> Seq<u8> {
+    seq![
+        (v & 0xff) as u8,
+        ((v >> 8u64) & 0xff) as u8,
+        ((v >> 16u64) & 0xff) as u8,
+        ((v >> 24u64) & 0xff) as u8,
+        ((v >> 32u64) & 0xff) as u8,
+        ((v >> 40u64) & 0xff) as u8,
+        ((v >> 48u64) & 0xff) as u8,
+        ((v >> 56u64) & 0xff) as u8,
+    ]
+}
+
+/// The number the first 8 bytes of `b` hold, little-endian.
+pub open spec fn le_value(b: Seq<u8>) -> u64 {
+    (b[0] as u64) | ((b[1] as u64) << 8u64) | ((b[2] as u64) << 16u64) | ((b[3] as u64) << 24u64) | ((
+    b[4] as u64) << 32u64) | ((b[5] as u64) << 40u64) | ((b[6] as u64) << 48u64) | ((b[7] as u64)
+        << 56u64)
+}
+
+/// The mask `rt_sigprocmask` sets, from the mask `old`, the way `how`, and
+/// the requested set `set`, from which SIGKILL and SIGSTOP are dropped; or
+/// `None` for an unknown `how`.
+pub open spec fn new_mask(old: u64, how: u64, set: u64) -> Option<u64> {
+    let set = set & !UNBLOCKABLE;
+    if how == SIG_BLOCK {
+        Some(old | set)
+    } else if how == SIG_UNBLOCK {
+        Some(old & !set)
+    } else if how == SIG_SETMASK {
+        Some(set)
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::vec_init_then_push, reason = "Verus has no specification for vec!")]
+fn le_bytes_of(v: u64) -> (r: Vec<u8>)
+    ensures
+        r@ == le_bytes(v),
+{
+    let mut r = Vec::new();
+    r.push((v & 0xff) as u8);
+    r.push(((v >> 8u64) & 0xff) as u8);
+    r.push(((v >> 16u64) & 0xff) as u8);
+    r.push(((v >> 24u64) & 0xff) as u8);
+    r.push(((v >> 32u64) & 0xff) as u8);
+    r.push(((v >> 40u64) & 0xff) as u8);
+    r.push(((v >> 48u64) & 0xff) as u8);
+    r.push(((v >> 56u64) & 0xff) as u8);
+    assert(r@ =~= le_bytes(v));
+    r
+}
+
 impl KernelState {
-    /// The `write` waiting for its copy's result, if any.
-    pub closed spec fn pending_write(&self) -> Option<u64> {
-        self.pending_write
+    pub closed spec fn wf(&self) -> bool {
+        &&& self.memory.wf()
+        &&& self.pending matches Pending::Write { asked } ==> asked <= MAX_RW_COUNT
+        &&& self.pending matches Pending::WritevSegments { count } ==> 1 <= count <= UIO_MAXIOV
+        &&& self.pending matches Pending::WritevData { next, done } ==> writev_ok(self.segments@, next as int, done)
     }
 
-    /// A state with nothing in progress.
-    pub fn new() -> (r: Self)
+    /// The syscall waiting on a copy.
+    pub closed spec fn pending(&self) -> Pending {
+        self.pending
+    }
+
+    /// The blocked signals.
+    pub closed spec fn blocked(&self) -> u64 {
+        self.blocked
+    }
+
+    /// The segments of the `writev` in progress.
+    pub closed spec fn segments(&self) -> Seq<(u64, u64)> {
+        self.segments@
+    }
+
+    /// The process's memory.
+    pub closed spec fn memory(&self) -> Memory {
+        self.memory
+    }
+
+    /// The real and effective user and group IDs.
+    pub closed spec fn ids(&self) -> (u32, u32, u32, u32) {
+        (self.uid, self.euid, self.gid, self.egid)
+    }
+
+    /// The state of a process running as root, with no signal blocked, and
+    /// with `memory`.
+    pub fn new(memory: Memory) -> (r: Self)
+        requires
+            memory.wf(),
         ensures
-            r.pending_write() is None,
+            r.wf(),
+            r.pending() == Pending::Nothing,
+            r.ids() == (0u32, 0u32, 0u32, 0u32),
     {
-        KernelState { pending_write: None }
+        KernelState { pending: Pending::Nothing, uid: 0, euid: 0, gid: 0, egid: 0, blocked: 0, memory, segments: Vec::new() }
+    }
+
+    /// The process's page tables, for the HAL to write.
+    pub fn tables(&self) -> &PageTables {
+        self.memory.tables()
+    }
+}
+
+/// What a syscall does when no copy is pending, as Linux defines it.
+pub open spec fn syscall_spec(a: KernelState, b: KernelState, number: u64, args: [u64; 6], actions: Seq<Action>) -> bool {
+    let unchanged = b.pending() == a.pending() && b.ids() == a.ids() && b.blocked() == a.blocked() && b.memory() == a.memory();
+    if number == SYS_WRITE {
+        let fd = args[0] & 0xffff_ffff;
+        let (address, len) = (args[1], args[2]);
+        if fd > 2 {
+            // Only file descriptors 0, 1, and 2, the terminal, are open.
+            actions == seq![Action::Return((-EBADF) as i64)] && unchanged
+        } else if !user_range(address, len) {
+            actions == seq![Action::Return((-EFAULT) as i64)] && unchanged
+        } else if len == 0 {
+            actions == seq![Action::Return(0)] && unchanged
+        } else {
+            let asked = if len <= MAX_RW_COUNT { len } else { MAX_RW_COUNT };
+            &&& actions == seq![Action::CopyFromUser { address, len: asked, to: Sink::Console }]
+            &&& b.pending() == Pending::Write { asked }
+        }
+    } else if number == SYS_WRITEV {
+        let fd = args[0] & 0xffff_ffff;
+        let (iov, count) = (args[1], args[2] & 0xffff_ffff);
+        if fd > 2 {
+            actions == seq![Action::Return((-EBADF) as i64)] && unchanged
+        } else if count > UIO_MAXIOV {
+            // A negative `int` count is a large one here.
+            actions == seq![Action::Return((-EINVAL) as i64)] && unchanged
+        } else if count == 0 {
+            actions == seq![Action::Return(0)] && unchanged
+        } else if !user_range(iov, (16 * count) as u64) {
+            actions == seq![Action::Return((-EFAULT) as i64)] && unchanged
+        } else {
+            &&& actions == seq![Action::CopyFromUser { address: iov, len: (16 * count) as u64, to: Sink::Kernel }]
+            &&& b.pending() == Pending::WritevSegments { count }
+        }
+    } else if number == SYS_IOCTL {
+        let fd = args[0] & 0xffff_ffff;
+        let (request, arg) = (args[1] & 0xffff_ffff, args[2]);
+        if fd > 2 {
+            actions == seq![Action::Return((-EBADF) as i64)] && unchanged
+        } else if request != TIOCGWINSZ {
+            actions == seq![Action::Return((-ENOTTY) as i64)] && unchanged
+        } else if !user_range(arg, 8) {
+            actions == seq![Action::Return((-EFAULT) as i64)] && unchanged
+        } else {
+            // The serial console's window size: no rows and no columns, as
+            // Linux reports it.
+            &&& actions.len() == 1
+            &&& actions[0] matches Action::CopyToUser { address, bytes } && address == arg && bytes@ == seq![0u8, 0, 0, 0, 0, 0, 0, 0]
+            &&& b.pending() == Pending::Winsize
+        }
+    } else if number == SYS_EXIT || number == SYS_EXIT_GROUP {
+        // The status is the low byte of the `int` argument.
+        actions == seq![Action::Exit((args[0] & 0xff) as u8)] && unchanged
+    } else if number == SYS_SET_TID_ADDRESS {
+        // The process's thread ID: 1, the first process.
+        actions == seq![Action::Return(1)] && unchanged
+    } else if number == SYS_GETUID {
+        actions == seq![Action::Return(a.ids().0 as i64)] && unchanged
+    } else if number == SYS_GETEUID {
+        actions == seq![Action::Return(a.ids().1 as i64)] && unchanged
+    } else if number == SYS_GETGID {
+        actions == seq![Action::Return(a.ids().2 as i64)] && unchanged
+    } else if number == SYS_GETEGID {
+        actions == seq![Action::Return(a.ids().3 as i64)] && unchanged
+    } else if number == SYS_SETUID || number == SYS_SETGID {
+        let id = (args[0] & 0xffff_ffff) as u32;
+        let (uid, euid, gid, egid) = a.ids();
+        let user = number == SYS_SETUID;
+        let real_id = if user { uid } else { gid };
+        if id == 0xffff_ffff {
+            // -1 is no valid ID.
+            actions == seq![Action::Return((-EINVAL) as i64)] && unchanged
+        } else if euid == 0 {
+            // Root sets the real and the effective ID.
+            &&& actions == seq![Action::Return(0)]
+            &&& b.ids() == if user { (id, id, gid, egid) } else { (uid, euid, id, id) }
+        } else if id == real_id {
+            // Others may only set the effective ID to the real one.
+            &&& actions == seq![Action::Return(0)]
+            &&& b.ids() == if user { (uid, id, gid, egid) } else { (uid, euid, gid, id) }
+        } else {
+            actions == seq![Action::Return((-EPERM) as i64)] && unchanged
+        }
+    } else if number == SYS_RT_SIGPROCMASK {
+        let (how, set, oset, size) = (args[0], args[1], args[2], args[3]);
+        if size != 8 {
+            actions == seq![Action::Return((-EINVAL) as i64)] && unchanged
+        } else if set != 0 {
+            if !user_range(set, 8) {
+                actions == seq![Action::Return((-EFAULT) as i64)] && unchanged
+            } else {
+                &&& actions == seq![Action::CopyFromUser { address: set, len: 8, to: Sink::Kernel }]
+                &&& b.pending() == Pending::SigmaskNew { how, oset }
+            }
+        } else if oset != 0 {
+            &&& actions.len() == 1
+            &&& actions[0] matches Action::CopyToUser { address, bytes } && address == oset && bytes@ == le_bytes(a.blocked())
+            &&& b.pending() == Pending::SigmaskOld
+        } else {
+            actions == seq![Action::Return(0)] && unchanged
+        }
+    } else if number == SYS_BRK || number == SYS_MMAP || number == SYS_MUNMAP {
+        memory_spec(a, b, number, args, actions)
+    } else {
+        actions == seq![Action::Unimplemented(number), Action::Return((-ENOSYS) as i64)] && unchanged
+    }
+}
+
+/// What the memory syscalls guarantee: they end with a return; every page
+/// they newly map was unmapped, and its frame is zeroed before the return;
+/// and an `mmap` that succeeds returns pages no mapping used.
+pub open spec fn memory_spec(a: KernelState, b: KernelState, number: u64, args: [u64; 6], actions: Seq<Action>) -> bool {
+    &&& actions.len() >= 1
+    &&& actions.last() is Return
+    &&& b.pending() == a.pending()
+    &&& forall|v: u64|
+        v < super::paging::VPN_LIMIT && a.memory().translate(v) is None && #[trigger] b.memory().translate(v) is Some
+            ==> actions.contains(Action::ZeroFrame(b.memory().translate(v).unwrap().frame))
+    &&& number == SYS_MMAP ==> match actions.last() {
+        Action::Return(address) => address >= 0 ==> forall|v: u64|
+            address as int / PAGE as int <= v < (address as int + args[1] + PAGE - 1) / PAGE as int ==> #[trigger] a.memory().translate(v) is None,
+        _ => true,
+    }
+}
+
+/// What a reported copy does to the syscall waiting on it.
+pub open spec fn copied_spec(a: KernelState, b: KernelState, len: u64, actions: Seq<Action>) -> bool {
+    match a.pending() {
+        Pending::Write { asked } => actions == seq![Action::Return(write_result(asked, len))] && b.pending() == Pending::Nothing,
+        Pending::SigmaskOld | Pending::Winsize => {
+            &&& actions == seq![Action::Return(if len < 8 { (-EFAULT) as i64 } else { 0 })]
+            &&& b.pending() == Pending::Nothing
+        },
+        Pending::WritevData { next, done } => {
+            let segments = a.segments();
+            let asked = segments[next as int].1;
+            let written = if len <= asked { len } else { asked };
+            if written < asked || next + 1 == segments.len() {
+                // A short copy, or the last segment: the bytes written so
+                // far, or EFAULT if none were.
+                let result = if done + written == 0 { (-EFAULT) as i64 } else { (done + written) as i64 };
+                actions == seq![Action::Return(result)] && b.pending() == Pending::Nothing
+            } else {
+                let following = segments[next + 1];
+                &&& actions == seq![Action::CopyFromUser { address: following.0, len: following.1, to: Sink::Console }]
+                &&& b.pending() == Pending::WritevData { next: (next + 1) as usize, done: (done + written) as u64 }
+                &&& b.segments() == segments
+            }
+        },
+        // A copy nobody asked for changes nothing.
+        _ => actions == Seq::<Action>::empty() && b.pending() == a.pending() && b.blocked() == a.blocked(),
+    }
+}
+
+/// What bytes reported from user memory do to the syscall waiting on them.
+pub open spec fn copied_in_spec(a: KernelState, b: KernelState, bytes: Seq<u8>, actions: Seq<Action>) -> bool {
+    match a.pending() {
+        Pending::WritevSegments { count } => {
+            // A return, or the copy of the first segment kept, which lies in
+            // user space.
+            &&& actions.len() == 1
+            &&& (actions[0] is Return || (actions[0] matches Action::CopyFromUser { address, len, to }
+                && to == Sink::Console && user_range(address, len) && len > 0))
+            &&& actions[0] is Return ==> b.pending() == Pending::Nothing
+            &&& bytes.len() < 16 * count ==> actions == seq![Action::Return((-EFAULT) as i64)]
+            &&& b.blocked() == a.blocked()
+        },
+        Pending::SigmaskNew { how, oset } => if bytes.len() < 8 {
+            actions == seq![Action::Return((-EFAULT) as i64)] && b.pending() == Pending::Nothing && b.blocked() == a.blocked()
+        } else {
+            match new_mask(a.blocked(), how, le_value(bytes)) {
+                None => actions == seq![Action::Return((-EINVAL) as i64)] && b.pending() == Pending::Nothing && b.blocked() == a.blocked(),
+                Some(mask) => {
+                    &&& b.blocked() == mask
+                    &&& if oset != 0 {
+                        &&& actions.len() == 1
+                        &&& actions[0] matches Action::CopyToUser { address, bytes } && address == oset && bytes@ == le_bytes(a.blocked())
+                        &&& b.pending() == Pending::SigmaskOld
+                    } else {
+                        actions == seq![Action::Return(0)] && b.pending() == Pending::Nothing
+                    }
+                },
+            }
+        },
+        _ => actions == Seq::<Action>::empty() && b.pending() == a.pending() && b.blocked() == a.blocked(),
     }
 }
 
 /// Carries out `event`. Every event leads somewhere: the function is total
-/// and never panics, which Verus checks, along with the outcome of each
-/// syscall, as Linux defines it.
+/// and never panics, which Verus checks, along with each outcome above.
 pub fn step(state: &mut KernelState, event: Event) -> (actions: Vec<Action>)
     requires
-        old(state).pending_write() matches Some(asked) ==> asked <= MAX_RW_COUNT,
+        old(state).wf(),
     ensures
-        final(state).pending_write() matches Some(asked) ==> asked <= MAX_RW_COUNT,
+        final(state).wf(),
         match event {
-            Event::Syscall { number, args } => if number == SYS_WRITE {
-                // A file descriptor is an `int`: its low 32 bits.
-                let fd = args[0] & 0xffff_ffff;
-                let (address, len) = (args[1], args[2]);
-                if fd > 2 {
-                    // Only file descriptors 0, 1, and 2, the terminal, are open.
-                    actions@ == seq![Action::Return((-EBADF) as i64)] && final(state).pending_write() == old(state).pending_write()
-                } else if !user_range(address, len) {
-                    actions@ == seq![Action::Return((-EFAULT) as i64)] && final(state).pending_write() == old(state).pending_write()
-                } else if len == 0 {
-                    actions@ == seq![Action::Return(0)] && final(state).pending_write() == old(state).pending_write()
-                } else {
-                    let asked = if len <= MAX_RW_COUNT {
-                        len
-                    } else {
-                        MAX_RW_COUNT
-                    };
-                    &&& actions@ == seq![
-                        Action::CopyFromUser { address, len: asked, to: Sink::Console },
-                    ]
-                    &&& final(state).pending_write() == Some(asked)
-                }
-            } else if number == SYS_EXIT || number == SYS_EXIT_GROUP {
-                // The status is the low byte of the `int` argument.
-                actions@ == seq![Action::Exit((args[0] & 0xff) as u8)] && final(state)
-                    .pending_write() == old(state).pending_write()
-            } else {
-                &&& actions@ == seq![Action::Unimplemented(number), Action::Return((-ENOSYS) as i64)]
-                &&& final(state).pending_write() == old(state).pending_write()
-            },
-            Event::Copied { len } => match old(state).pending_write() {
-                Some(asked) => {
-                    &&& actions@ == seq![Action::Return(write_result(asked, len))]
-                    &&& final(state).pending_write() is None
-                },
-                // A copy nobody asked for changes nothing.
-                None => actions@ == Seq::<Action>::empty() && final(state).pending_write() is None,
-            },
+            Event::Syscall { number, args } => syscall_spec(*old(state), *final(state), number, args, actions@),
+            Event::Copied { len } => copied_spec(*old(state), *final(state), len, actions@),
+            Event::CopiedIn { bytes } => copied_in_spec(*old(state), *final(state), bytes@, actions@),
         },
 {
-    let mut actions = Vec::new();
     match event {
-        Event::Syscall { number, args } => {
-            if number == SYS_WRITE {
-                let fd = args[0] & 0xffff_ffff;
-                let address = args[1];
-                let len = args[2];
-                if fd > 2 {
-                    actions.push(Action::Return(-EBADF));
-                    assert(actions@ =~= seq![Action::Return((-EBADF) as i64)]);
-                } else if address > USER_LIMIT || len > USER_LIMIT - address {
-                    actions.push(Action::Return(-EFAULT));
-                    assert(actions@ =~= seq![Action::Return((-EFAULT) as i64)]);
-                } else if len == 0 {
-                    actions.push(Action::Return(0));
-                    assert(actions@ =~= seq![Action::Return(0)]);
-                } else {
-                    let asked = if len <= MAX_RW_COUNT {
-                        len
-                    } else {
-                        MAX_RW_COUNT
-                    };
-                    state.pending_write = Some(asked);
-                    actions.push(Action::CopyFromUser { address, len: asked, to: Sink::Console });
-                    assert(actions@ =~= seq![Action::CopyFromUser { address, len: asked, to: Sink::Console }]);
-                }
-            } else if number == SYS_EXIT || number == SYS_EXIT_GROUP {
-                proof {
-                    let status = args[0];
-                    assert(status & 0xff <= 0xff) by (bit_vector);
-                }
-                actions.push(Action::Exit((args[0] & 0xff) as u8));
-                assert(actions@ =~= seq![Action::Exit((args[0] & 0xff) as u8)]);
+        Event::Syscall { number, args } => syscall(state, number, args),
+        Event::Copied { len } => copied(state, len),
+        Event::CopiedIn { bytes } => copied_in(state, bytes.as_slice()),
+    }
+}
+
+fn syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> (actions: Vec<Action>)
+    requires
+        old(state).wf(),
+    ensures
+        final(state).wf(),
+        syscall_spec(*old(state), *final(state), number, args, actions@),
+{
+    let mut actions = Vec::new();
+    if number == SYS_WRITE {
+        let fd = args[0] & 0xffff_ffff;
+        let address = args[1];
+        let len = args[2];
+        if fd > 2 {
+            actions.push(Action::Return(-EBADF));
+        } else if address > USER_LIMIT || len > USER_LIMIT - address {
+            actions.push(Action::Return(-EFAULT));
+        } else if len == 0 {
+            actions.push(Action::Return(0));
+        } else {
+            let asked = if len <= MAX_RW_COUNT { len } else { MAX_RW_COUNT };
+            state.pending = Pending::Write { asked };
+            actions.push(Action::CopyFromUser { address, len: asked, to: Sink::Console });
+        }
+    } else if number == SYS_WRITEV {
+        let fd = args[0] & 0xffff_ffff;
+        let iov = args[1];
+        let count = args[2] & 0xffff_ffff;
+        if fd > 2 {
+            actions.push(Action::Return(-EBADF));
+        } else if count > UIO_MAXIOV {
+            actions.push(Action::Return(-EINVAL));
+        } else if count == 0 {
+            actions.push(Action::Return(0));
+        } else if iov > USER_LIMIT - 16 * count {
+            actions.push(Action::Return(-EFAULT));
+        } else {
+            state.pending = Pending::WritevSegments { count };
+            actions.push(Action::CopyFromUser { address: iov, len: 16 * count, to: Sink::Kernel });
+        }
+    } else if number == SYS_IOCTL {
+        let fd = args[0] & 0xffff_ffff;
+        let request = args[1] & 0xffff_ffff;
+        let arg = args[2];
+        if fd > 2 {
+            actions.push(Action::Return(-EBADF));
+        } else if request != TIOCGWINSZ {
+            actions.push(Action::Return(-ENOTTY));
+        } else if arg > USER_LIMIT - 8 {
+            actions.push(Action::Return(-EFAULT));
+        } else {
+            state.pending = Pending::Winsize;
+            let mut zeros = Vec::new();
+            let mut k = 0;
+            while k < 8
+                invariant
+                    k <= 8,
+                    zeros@.len() == k,
+                    forall|j: int| 0 <= j < k ==> zeros@[j] == 0,
+                decreases 8 - k,
+            {
+                zeros.push(0u8);
+                k += 1;
+            }
+            assert(zeros@ =~= seq![0u8, 0, 0, 0, 0, 0, 0, 0]);
+            actions.push(Action::CopyToUser { address: arg, bytes: zeros });
+        }
+    } else if number == SYS_EXIT || number == SYS_EXIT_GROUP {
+        proof {
+            let status = args[0];
+            assert(status & 0xff <= 0xff) by (bit_vector);
+        }
+        actions.push(Action::Exit((args[0] & 0xff) as u8));
+    } else if number == SYS_SET_TID_ADDRESS {
+        actions.push(Action::Return(1));
+    } else if number == SYS_GETUID {
+        actions.push(Action::Return(state.uid as i64));
+    } else if number == SYS_GETEUID {
+        actions.push(Action::Return(state.euid as i64));
+    } else if number == SYS_GETGID {
+        actions.push(Action::Return(state.gid as i64));
+    } else if number == SYS_GETEGID {
+        actions.push(Action::Return(state.egid as i64));
+    } else if number == SYS_SETUID || number == SYS_SETGID {
+        proof {
+            let x = args[0];
+            assert(x & 0xffff_ffff <= 0xffff_ffff) by (bit_vector);
+        }
+        let id = (args[0] & 0xffff_ffff) as u32;
+        let user = number == SYS_SETUID;
+        let real_id = if user { state.uid } else { state.gid };
+        if id == 0xffff_ffff {
+            actions.push(Action::Return(-EINVAL));
+        } else if state.euid == 0 {
+            if user {
+                state.uid = id;
+                state.euid = id;
             } else {
-                actions.push(Action::Unimplemented(number));
-                actions.push(Action::Return(-ENOSYS));
-                assert(actions@ =~= seq![Action::Unimplemented(number), Action::Return((-ENOSYS) as i64)]);
+                state.gid = id;
+                state.egid = id;
+            }
+            actions.push(Action::Return(0));
+        } else if id == real_id {
+            if user {
+                state.euid = id;
+            } else {
+                state.egid = id;
+            }
+            actions.push(Action::Return(0));
+        } else {
+            actions.push(Action::Return(-EPERM));
+        }
+    } else if number == SYS_RT_SIGPROCMASK {
+        let how = args[0];
+        let set = args[1];
+        let oset = args[2];
+        if args[3] != 8 {
+            actions.push(Action::Return(-EINVAL));
+        } else if set != 0 {
+            if set > USER_LIMIT - 8 {
+                actions.push(Action::Return(-EFAULT));
+            } else {
+                state.pending = Pending::SigmaskNew { how, oset };
+                actions.push(Action::CopyFromUser { address: set, len: 8, to: Sink::Kernel });
+            }
+        } else if oset != 0 {
+            state.pending = Pending::SigmaskOld;
+            actions.push(Action::CopyToUser { address: oset, bytes: le_bytes_of(state.blocked) });
+        } else {
+            actions.push(Action::Return(0));
+        }
+    } else if number == SYS_BRK || number == SYS_MMAP || number == SYS_MUNMAP {
+        return memory_syscall(state, number, args);
+    } else {
+        actions.push(Action::Unimplemented(number));
+        actions.push(Action::Return(-ENOSYS));
+        assert(actions@ =~= seq![Action::Unimplemented(number), Action::Return((-ENOSYS) as i64)]);
+    }
+    proof {
+        assert(actions@ =~= actions@);
+    }
+    actions
+}
+
+/// A [`Action::ZeroFrame`] for each of `frames`, then a
+/// [`Action::SyncTables`] and a [`Action::Return`] of `value`.
+fn zero_sync_return(frames: &[u64], value: i64) -> (actions: Vec<Action>)
+    ensures
+        actions@.len() >= 1,
+        actions@.last() == Action::Return(value),
+        forall|f: u64| #[trigger] frames@.contains(f) ==> actions@.contains(Action::ZeroFrame(f)),
+{
+    let mut actions = Vec::new();
+    let mut i: usize = 0;
+    while i < frames.len()
+        invariant
+            i <= frames@.len(),
+            actions@.len() == i,
+            forall|j: int| 0 <= j < i ==> #[trigger] actions@[j] == Action::ZeroFrame(frames@[j]),
+        decreases frames@.len() - i,
+    {
+        actions.push(Action::ZeroFrame(frames[i]));
+        i += 1;
+    }
+    actions.push(Action::SyncTables);
+    actions.push(Action::Return(value));
+    proof {
+        assert forall|f: u64| #[trigger] frames@.contains(f) implies actions@.contains(Action::ZeroFrame(f)) by {
+            let j = choose|j: int| 0 <= j < frames@.len() && frames@[j] == f;
+            assert(actions@[j] == Action::ZeroFrame(f));
+        }
+    }
+    actions
+}
+
+#[allow(clippy::manual_div_ceil, reason = "Verus has no specification for div_ceil")]
+#[allow(clippy::manual_is_multiple_of, reason = "Verus has no specification for is_multiple_of")]
+fn memory_syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> (actions: Vec<Action>)
+    requires
+        old(state).wf(),
+        number == SYS_BRK || number == SYS_MMAP || number == SYS_MUNMAP,
+    ensures
+        final(state).wf(),
+        memory_spec(*old(state), *final(state), number, args, actions@),
+{
+    let mut actions = Vec::new();
+    if number == SYS_BRK {
+        let (value, frames) = state.memory.brk(args[0]);
+        return zero_sync_return(&frames, value as i64);
+    }
+    let address = args[0];
+    let len = args[1];
+    if number == SYS_MUNMAP {
+        if address % PAGE != 0 || len == 0 || len > USER_LIMIT || address > USER_LIMIT - len {
+            actions.push(Action::Return(-EINVAL));
+            return actions;
+        }
+        if !state.memory.munmap(address / PAGE, (len + PAGE - 1) / PAGE) {
+            // Splitting a reservation would pass the most ranges allowed.
+            actions.push(Action::Return(-ENOMEM));
+            return actions;
+        }
+        actions.push(Action::SyncTables);
+        actions.push(Action::Return(0));
+        return actions;
+    }
+    // mmap
+    let prot = args[2];
+    let flags = args[3];
+    let offset = args[5];
+    let map_type = flags & 3;
+    if offset % PAGE != 0 || len == 0 || (map_type != MAP_SHARED && map_type != MAP_PRIVATE) {
+        actions.push(Action::Return(-EINVAL));
+    } else if len > USER_LIMIT {
+        actions.push(Action::Return(-ENOMEM));
+    } else if flags & MAP_ANONYMOUS == 0 {
+        // A file mapping: the only open files, the terminal, cannot be
+        // mapped.
+        let fd = args[4] & 0xffff_ffff;
+        actions.push(Action::Return(if fd <= 2 { -ENODEV } else { -EBADF }));
+    } else if flags & MAP_FIXED != 0 {
+        // shortcut: no fixed mappings; support them when a program needs
+        // them.
+        actions.push(Action::Return(-EINVAL));
+    } else {
+        // shortcut: a shared anonymous mapping is private: there is one
+        // process to share it with; share it when `fork` comes.
+        let pages = (len + PAGE - 1) / PAGE;
+        let mapping = if prot & (PROT_READ | PROT_WRITE | PROT_EXEC) == 0 {
+            None
+        } else {
+            Some(Flags { writable: prot & PROT_WRITE != 0, executable: prot & PROT_EXEC != 0, user: true, device: false })
+        };
+        match state.memory.mmap(pages, mapping) {
+            Some((address, frames)) => {
+                proof {
+                    assert((address + len + PAGE - 1) / (PAGE as int) <= (address as int) / (PAGE as int) + pages) by (nonlinear_arith)
+                        requires
+                            address % PAGE == 0,
+                            pages as int == (len + PAGE - 1) / (PAGE as int),
+                    ;
+                }
+                return zero_sync_return(&frames, address as i64);
+            },
+            None => actions.push(Action::Return(-ENOMEM)),
+        }
+    }
+    actions
+}
+
+/// The little-endian number of the 8 bytes of `bytes` from `at`.
+fn read_u64(bytes: &[u8], at: usize) -> u64
+    requires
+        at + 8 <= bytes@.len(),
+{
+    // The vector's length is a usize, which bounds the positions.
+    let _ = bytes.len();
+    (bytes[at] as u64) | ((bytes[at + 1] as u64) << 8u64) | ((bytes[at + 2] as u64) << 16u64) | ((bytes[at + 3] as u64)
+        << 24u64) | ((bytes[at + 4] as u64) << 32u64) | ((bytes[at + 5] as u64) << 40u64) | ((bytes[at + 6] as u64)
+        << 48u64) | ((bytes[at + 7] as u64) << 56u64)
+}
+
+/// The total of the segments from `from` splits into the first one and the
+/// rest.
+proof fn lemma_total_split(segments: Seq<(u64, u64)>, from: int, to: int)
+    requires
+        0 <= from < to,
+    ensures
+        total(segments, from, to) == segments[from].1 + total(segments, from + 1, to),
+{
+}
+
+/// A total is never negative.
+proof fn lemma_total_nonnegative(segments: Seq<(u64, u64)>, from: int, to: int)
+    ensures
+        total(segments, from, to) >= 0,
+    decreases to - from,
+{
+    if from < to {
+        lemma_total_nonnegative(segments, from + 1, to);
+    }
+}
+
+/// Appending a segment adds its length to the total from `from`.
+proof fn lemma_total_push(segments: Seq<(u64, u64)>, segment: (u64, u64), from: int)
+    requires
+        0 <= from <= segments.len(),
+    ensures
+        total(segments.push(segment), from, segments.len() + 1 as int) == total(segments, from, segments.len() as int)
+            + segment.1,
+    decreases segments.len() - from,
+{
+    let longer = segments.push(segment);
+    let n = segments.len() as int;
+    if from < n {
+        lemma_total_push(segments, segment, from + 1);
+        assert(longer[from] == segments[from]);
+        assert(total(longer, from, n + 1) == longer[from].1 + total(longer, from + 1, n + 1));
+        assert(total(segments, from, n) == segments[from].1 + total(segments, from + 1, n));
+    } else {
+        assert(total(longer, n + 1, n + 1) == 0);
+        assert(total(longer, n, n + 1) == longer[n].1 + total(longer, n + 1, n + 1));
+        assert(total(segments, n, n) == 0);
+    }
+}
+
+/// Whether every segment lies in user space and is not empty.
+pub open spec fn segments_ok(segments: Seq<(u64, u64)>) -> bool {
+    forall|k: int| 0 <= k < segments.len() ==> user_range(#[trigger] segments[k].0, segments[k].1) && segments[k].1 > 0
+}
+
+/// Appends the segment of `len` bytes at `base` to `segments`, unless it is
+/// empty.
+fn add_segment(segments: &mut Vec<(u64, u64)>, base: u64, len: u64)
+    requires
+        segments_ok(old(segments)@),
+        user_range(base, len),
+    ensures
+        segments_ok(final(segments)@),
+        final(segments)@.len() <= old(segments)@.len() + 1,
+        total(final(segments)@, 0, final(segments)@.len() as int) == total(old(segments)@, 0, old(segments)@.len() as int) + len,
+{
+    if len == 0 {
+        return;
+    }
+    proof {
+        lemma_total_push(segments@, (base, len), 0);
+    }
+    let ghost before = segments@;
+    segments.push((base, len));
+    proof {
+        assert forall|k: int| 0 <= k < segments@.len() implies user_range(#[trigger] segments@[k].0, segments@[k].1)
+            && segments@[k].1 > 0 by {
+            if k < before.len() {
+                assert(segments@[k] == before[k]);
+            }
+        }
+        assert(segments_ok(segments@));
+    }
+}
+
+/// Starts a `writev` on the `count` segments in `bytes`, by Linux's rules: a
+/// negative length is EINVAL; the first segment outside user space is
+/// EFAULT, and a later one ends the list; the total is cut to
+/// `MAX_RW_COUNT`; empty segments are skipped.
+#[allow(clippy::len_zero, reason = "Verus has no specification for is_empty")]
+fn start_writev(state: &mut KernelState, bytes: &[u8], count: u64) -> (actions: Vec<Action>)
+    requires
+        old(state).wf(),
+        old(state).pending() == Pending::Nothing,
+        1 <= count <= UIO_MAXIOV,
+        bytes@.len() >= 16 * count,
+    ensures
+        final(state).wf(),
+        final(state).blocked() == old(state).blocked(),
+        actions@.len() == 1,
+        actions@[0] is Return || (actions@[0] matches Action::CopyFromUser { address, len, to }
+            && to == Sink::Console && user_range(address, len) && len > 0),
+        actions@[0] is Return ==> final(state).pending() == Pending::Nothing,
+{
+    let mut actions = Vec::new();
+    // Negative lengths first: Linux rejects them before anything else.
+    let mut i: u64 = 0;
+    while i < count
+        invariant
+            i <= count <= UIO_MAXIOV,
+            bytes@.len() >= 16 * count,
+            state.wf(),
+            state.pending() == Pending::Nothing,
+            state.blocked() == old(state).blocked(),
+            actions@.len() == 0,
+        decreases count - i,
+    {
+        if read_u64(bytes, (16 * i + 8) as usize) > 0x7fff_ffff_ffff_ffff {
+            actions.push(Action::Return(-EINVAL));
+            return actions;
+        }
+        i += 1;
+    }
+    let mut segments: Vec<(u64, u64)> = Vec::new();
+    let mut sum: u64 = 0;
+    let mut i: u64 = 0;
+    while i < count
+        invariant
+            i <= count <= UIO_MAXIOV,
+            bytes@.len() >= 16 * count,
+            state.wf(),
+            state.pending() == Pending::Nothing,
+            state.blocked() == old(state).blocked(),
+            actions@.len() == 0,
+            segments@.len() <= i,
+            sum <= MAX_RW_COUNT,
+            sum as int == total(segments@, 0, segments@.len() as int),
+            segments_ok(segments@),
+        decreases count - i,
+    {
+        let base = read_u64(bytes, (16 * i) as usize);
+        let mut len = read_u64(bytes, (16 * i + 8) as usize);
+        if base > USER_LIMIT || len > USER_LIMIT - base {
+            if i == 0 {
+                actions.push(Action::Return(-EFAULT));
+                return actions;
+            }
+            break;
+        }
+        if len > MAX_RW_COUNT - sum {
+            len = MAX_RW_COUNT - sum;
+        }
+        add_segment(&mut segments, base, len);
+        sum += len;
+        i += 1;
+    }
+    if segments.len() == 0 {
+        actions.push(Action::Return(0));
+        return actions;
+    }
+    let first = segments[0];
+    proof {
+        assert(writev_ok(segments@, 0, 0));
+    }
+    state.segments = segments;
+    state.pending = Pending::WritevData { next: 0, done: 0 };
+    actions.push(Action::CopyFromUser { address: first.0, len: first.1, to: Sink::Console });
+    actions
+}
+
+fn copied(state: &mut KernelState, len: u64) -> (actions: Vec<Action>)
+    requires
+        old(state).wf(),
+    ensures
+        final(state).wf(),
+        copied_spec(*old(state), *final(state), len, actions@),
+{
+    let mut actions = Vec::new();
+    match state.pending {
+        Pending::Write { asked } => {
+            state.pending = Pending::Nothing;
+            let result = if len == 0 {
+                -EFAULT
+            } else if len <= asked {
+                len as i64
+            } else {
+                asked as i64
+            };
+            actions.push(Action::Return(result));
+        },
+        Pending::SigmaskOld | Pending::Winsize => {
+            state.pending = Pending::Nothing;
+            actions.push(Action::Return(if len < 8 { -EFAULT } else { 0 }));
+        },
+        Pending::WritevData { next, done } => {
+            let asked = state.segments[next].1;
+            let written = if len <= asked { len } else { asked };
+            proof {
+                lemma_total_split(state.segments@, next as int, state.segments@.len() as int);
+                lemma_total_nonnegative(state.segments@, next as int + 1, state.segments@.len() as int);
+            }
+            if written < asked || next + 1 == state.segments.len() {
+                state.pending = Pending::Nothing;
+                let total = done + written;
+                actions.push(Action::Return(if total == 0 { -EFAULT } else { total as i64 }));
+            } else {
+                let following = state.segments[next + 1];
+                state.pending = Pending::WritevData { next: next + 1, done: done + written };
+                actions.push(Action::CopyFromUser { address: following.0, len: following.1, to: Sink::Console });
             }
         },
-        Event::Copied { len } => {
-            if let Some(asked) = state.pending_write {
-                state.pending_write = None;
-                let result = if len == 0 {
-                    -EFAULT
-                } else if len <= asked {
-                    len as i64
-                } else {
-                    asked as i64
-                };
-                actions.push(Action::Return(result));
-                assert(actions@ =~= seq![Action::Return(result)]);
-            }
-        },
+        _ => {},
+    }
+    proof {
+        assert(actions@ =~= actions@);
+    }
+    actions
+}
+
+fn copied_in(state: &mut KernelState, bytes: &[u8]) -> (actions: Vec<Action>)
+    requires
+        old(state).wf(),
+    ensures
+        final(state).wf(),
+        copied_in_spec(*old(state), *final(state), bytes@, actions@),
+{
+    let mut actions = Vec::new();
+    if let Pending::WritevSegments { count } = state.pending {
+        state.pending = Pending::Nothing;
+        if (bytes.len() as u64) < 16 * count {
+            actions.push(Action::Return(-EFAULT));
+            return actions;
+        }
+        return start_writev(state, bytes, count);
+    }
+    if let Pending::SigmaskNew { how, oset } = state.pending {
+        state.pending = Pending::Nothing;
+        if bytes.len() < 8 {
+            actions.push(Action::Return(-EFAULT));
+            return actions;
+        }
+        let set = (bytes[0] as u64) | ((bytes[1] as u64) << 8u64) | ((bytes[2] as u64) << 16u64) | ((bytes[3] as u64)
+            << 24u64) | ((bytes[4] as u64) << 32u64) | ((bytes[5] as u64) << 40u64) | ((bytes[6] as u64) << 48u64)
+            | ((bytes[7] as u64) << 56u64);
+        let old_mask = state.blocked;
+        let set = set & !UNBLOCKABLE;
+        if how == SIG_BLOCK {
+            state.blocked = old_mask | set;
+        } else if how == SIG_UNBLOCK {
+            state.blocked = old_mask & !set;
+        } else if how == SIG_SETMASK {
+            state.blocked = set;
+        } else {
+            actions.push(Action::Return(-EINVAL));
+            return actions;
+        }
+        if oset != 0 {
+            state.pending = Pending::SigmaskOld;
+            actions.push(Action::CopyToUser { address: oset, bytes: le_bytes_of(old_mask) });
+        } else {
+            actions.push(Action::Return(0));
+        }
     }
     actions
 }
@@ -214,6 +1036,14 @@ pub fn step(state: &mut KernelState, event: Event) -> (actions: Vec<Action>)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::{frames::FrameAllocator, paging::PageTables};
+
+    /// A process with no memory mapped, and room for 32 frames.
+    fn state() -> KernelState {
+        let mut frames = FrameAllocator::new(0x80000, 32);
+        let tables = PageTables::new(frames.alloc().unwrap());
+        KernelState::new(Memory::new(tables, frames, 0x56_2000).unwrap())
+    }
 
     fn syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> Vec<Action> {
         step(state, Event::Syscall { number, args })
@@ -221,7 +1051,7 @@ mod tests {
 
     #[test]
     fn write_copies_then_returns_what_was_copied() {
-        let mut state = KernelState::new();
+        let mut state = state();
         let actions = syscall(&mut state, SYS_WRITE, [1, 0x1000, 15, 0, 0, 0]);
         assert_eq!(
             actions,
@@ -239,7 +1069,7 @@ mod tests {
 
     #[test]
     fn write_returns_a_partial_count_or_efault() {
-        let mut state = KernelState::new();
+        let mut state = state();
         syscall(&mut state, SYS_WRITE, [1, 0x1000, 8, 0, 0, 0]);
         assert_eq!(
             step(&mut state, Event::Copied { len: 3 }),
@@ -254,7 +1084,7 @@ mod tests {
 
     #[test]
     fn write_checks_the_descriptor_then_the_range() {
-        let mut state = KernelState::new();
+        let mut state = state();
         assert_eq!(
             syscall(&mut state, SYS_WRITE, [3, 0x1000, 1, 0, 0, 0]),
             [Action::Return(-EBADF)]
@@ -286,7 +1116,7 @@ mod tests {
 
     #[test]
     fn write_moves_at_most_max_rw_count() {
-        let mut state = KernelState::new();
+        let mut state = state();
         assert_eq!(
             syscall(&mut state, SYS_WRITE, [1, 0, 1 << 40, 0, 0, 0]),
             [Action::CopyFromUser {
@@ -299,7 +1129,7 @@ mod tests {
 
     #[test]
     fn exit_takes_the_low_byte_of_the_status() {
-        let mut state = KernelState::new();
+        let mut state = state();
         assert_eq!(
             syscall(&mut state, SYS_EXIT_GROUP, [0x1_0203, 0, 0, 0, 0, 0]),
             [Action::Exit(3)]
@@ -312,7 +1142,7 @@ mod tests {
 
     #[test]
     fn an_unknown_syscall_is_logged_and_returns_enosys() {
-        let mut state = KernelState::new();
+        let mut state = state();
         assert_eq!(
             syscall(&mut state, 999, [0; 6]),
             [Action::Unimplemented(999), Action::Return(-ENOSYS)]
@@ -321,7 +1151,508 @@ mod tests {
 
     #[test]
     fn a_copy_nobody_asked_for_changes_nothing() {
-        let mut state = KernelState::new();
+        let mut state = state();
         assert_eq!(step(&mut state, Event::Copied { len: 4 }), []);
+        assert_eq!(step(&mut state, Event::CopiedIn { bytes: vec![0; 8] }), []);
+    }
+
+    #[test]
+    fn root_sets_both_ids_and_others_only_the_effective_one() {
+        let mut state = state();
+        assert_eq!(
+            syscall(&mut state, SYS_SETUID, [1000, 0, 0, 0, 0, 0]),
+            [Action::Return(0)]
+        );
+        assert_eq!(
+            syscall(&mut state, SYS_GETUID, [0; 6]),
+            [Action::Return(1000)]
+        );
+        assert_eq!(
+            syscall(&mut state, SYS_GETEUID, [0; 6]),
+            [Action::Return(1000)]
+        );
+        // No longer root: back to 0 is refused; to the real ID is allowed.
+        assert_eq!(
+            syscall(&mut state, SYS_SETUID, [0, 0, 0, 0, 0, 0]),
+            [Action::Return(-EPERM)]
+        );
+        assert_eq!(
+            syscall(&mut state, SYS_SETUID, [1000, 0, 0, 0, 0, 0]),
+            [Action::Return(0)]
+        );
+        assert_eq!(
+            syscall(&mut state, SYS_SETGID, [u32::MAX as u64, 0, 0, 0, 0, 0]),
+            [Action::Return(-EINVAL)]
+        );
+    }
+
+    #[test]
+    fn sigprocmask_reads_the_new_mask_and_writes_the_old_one() {
+        let mut state = state();
+        // Block SIGINT (2) and SIGKILL (9): SIGKILL stays unblocked.
+        let set = (1u64 << 1) | (1 << 8);
+        assert_eq!(
+            syscall(
+                &mut state,
+                SYS_RT_SIGPROCMASK,
+                [SIG_BLOCK, 0x1000, 0x2000, 8, 0, 0]
+            ),
+            [Action::CopyFromUser {
+                address: 0x1000,
+                len: 8,
+                to: Sink::Kernel
+            }]
+        );
+        assert_eq!(
+            step(
+                &mut state,
+                Event::CopiedIn {
+                    bytes: set.to_le_bytes().to_vec()
+                }
+            ),
+            [Action::CopyToUser {
+                address: 0x2000,
+                bytes: 0u64.to_le_bytes().to_vec()
+            }]
+        );
+        assert_eq!(
+            step(&mut state, Event::Copied { len: 8 }),
+            [Action::Return(0)]
+        );
+        // The old mask, now: SIGINT only.
+        assert_eq!(
+            syscall(
+                &mut state,
+                SYS_RT_SIGPROCMASK,
+                [SIG_BLOCK, 0, 0x2000, 8, 0, 0]
+            ),
+            [Action::CopyToUser {
+                address: 0x2000,
+                bytes: (1u64 << 1).to_le_bytes().to_vec()
+            }]
+        );
+        assert_eq!(
+            step(&mut state, Event::Copied { len: 8 }),
+            [Action::Return(0)]
+        );
+        assert_eq!(
+            syscall(&mut state, SYS_RT_SIGPROCMASK, [SIG_BLOCK, 0, 0, 4, 0, 0]),
+            [Action::Return(-EINVAL)]
+        );
+    }
+
+    #[test]
+    fn brk_grows_the_heap_with_zeroed_pages_and_refuses_to_go_below_it() {
+        let mut state = state();
+        assert_eq!(
+            syscall(&mut state, SYS_BRK, [0; 6]).last(),
+            Some(&Action::Return(0x56_2000))
+        );
+        let actions = syscall(&mut state, SYS_BRK, [0x56_3800, 0, 0, 0, 0, 0]);
+        assert_eq!(actions.last(), Some(&Action::Return(0x56_3800)));
+        let zeroed = actions
+            .iter()
+            .filter(|a| matches!(a, Action::ZeroFrame(_)))
+            .count();
+        assert_eq!(zeroed, 2);
+        let mapped = state.tables().lookup(0x563).unwrap();
+        assert!(actions.contains(&Action::ZeroFrame(mapped.frame)));
+        assert_eq!(
+            syscall(&mut state, SYS_BRK, [0x1000, 0, 0, 0, 0, 0]).last(),
+            Some(&Action::Return(0x56_3800))
+        );
+    }
+
+    #[test]
+    fn mmap_maps_fresh_zeroed_pages_and_munmap_unmaps_them() {
+        let mut state = state();
+        let rw = PROT_READ | PROT_WRITE;
+        let anon = MAP_PRIVATE | MAP_ANONYMOUS;
+        let actions = syscall(&mut state, SYS_MMAP, [0, 0x2000, rw, anon, u64::MAX, 0]);
+        let Some(&Action::Return(address)) = actions.last() else {
+            panic!("{actions:?}")
+        };
+        assert_eq!(address as u64, crate::core::memory::MMAP_BASE);
+        assert_eq!(
+            actions
+                .iter()
+                .filter(|a| matches!(a, Action::ZeroFrame(_)))
+                .count(),
+            2
+        );
+        let second = syscall(&mut state, SYS_MMAP, [0, 1, PROT_READ, anon, u64::MAX, 0]);
+        assert_eq!(second.last(), Some(&Action::Return(address + 0x2000)));
+        let page = address as u64 / PAGE;
+        assert!(state.tables().lookup(page).is_some());
+        assert_eq!(
+            syscall(&mut state, SYS_MUNMAP, [address as u64, 0x2000, 0, 0, 0, 0]).last(),
+            Some(&Action::Return(0))
+        );
+        assert!(state.tables().lookup(page).is_none());
+    }
+
+    #[test]
+    fn mmap_checks_its_arguments() {
+        let mut state = state();
+        let anon = MAP_PRIVATE | MAP_ANONYMOUS;
+        assert_eq!(
+            syscall(&mut state, SYS_MMAP, [0, 0, PROT_READ, anon, u64::MAX, 0]),
+            [Action::Return(-EINVAL)]
+        );
+        assert_eq!(
+            syscall(&mut state, SYS_MMAP, [0, 1, PROT_READ, anon, u64::MAX, 1]),
+            [Action::Return(-EINVAL)]
+        );
+        assert_eq!(
+            syscall(
+                &mut state,
+                SYS_MMAP,
+                [0, 1, PROT_READ, MAP_ANONYMOUS, u64::MAX, 0]
+            ),
+            [Action::Return(-EINVAL)]
+        );
+        assert_eq!(
+            syscall(&mut state, SYS_MMAP, [0, 1, PROT_READ, MAP_PRIVATE, 1, 0]),
+            [Action::Return(-ENODEV)]
+        );
+        assert_eq!(
+            syscall(&mut state, SYS_MMAP, [0, 1, PROT_READ, MAP_PRIVATE, 7, 0]),
+            [Action::Return(-EBADF)]
+        );
+        // More pages than frames: nothing changes.
+        assert_eq!(
+            syscall(
+                &mut state,
+                SYS_MMAP,
+                [0, 64 * PAGE, PROT_READ, anon, u64::MAX, 0]
+            ),
+            [Action::Return(-ENOMEM)]
+        );
+        assert!(
+            state
+                .tables()
+                .lookup(crate::core::memory::MMAP_BASE / PAGE)
+                .is_none()
+        );
+    }
+
+    /// The `iovec` array bytes for these segments.
+    fn iovecs(segments: &[(u64, u64)]) -> Vec<u8> {
+        segments
+            .iter()
+            .flat_map(|(base, len)| [base.to_le_bytes(), len.to_le_bytes()])
+            .flatten()
+            .collect()
+    }
+
+    #[test]
+    fn writev_writes_each_segment_in_turn() {
+        let mut state = state();
+        assert_eq!(
+            syscall(&mut state, SYS_WRITEV, [1, 0x1000, 3, 0, 0, 0]),
+            [Action::CopyFromUser {
+                address: 0x1000,
+                len: 48,
+                to: Sink::Kernel
+            }]
+        );
+        // The empty middle segment is skipped.
+        let bytes = iovecs(&[(0x2000, 5), (0x3000, 0), (0x4000, 7)]);
+        assert_eq!(
+            step(&mut state, Event::CopiedIn { bytes }),
+            [Action::CopyFromUser {
+                address: 0x2000,
+                len: 5,
+                to: Sink::Console
+            }]
+        );
+        assert_eq!(
+            step(&mut state, Event::Copied { len: 5 }),
+            [Action::CopyFromUser {
+                address: 0x4000,
+                len: 7,
+                to: Sink::Console
+            }]
+        );
+        assert_eq!(
+            step(&mut state, Event::Copied { len: 7 }),
+            [Action::Return(12)]
+        );
+    }
+
+    #[test]
+    fn writev_stops_at_a_short_copy() {
+        let mut state = state();
+        syscall(&mut state, SYS_WRITEV, [1, 0x1000, 2, 0, 0, 0]);
+        step(
+            &mut state,
+            Event::CopiedIn {
+                bytes: iovecs(&[(0x2000, 5), (0x4000, 7)]),
+            },
+        );
+        assert_eq!(
+            step(&mut state, Event::Copied { len: 2 }),
+            [Action::Return(2)]
+        );
+        syscall(&mut state, SYS_WRITEV, [1, 0x1000, 1, 0, 0, 0]);
+        step(
+            &mut state,
+            Event::CopiedIn {
+                bytes: iovecs(&[(0x2000, 5)]),
+            },
+        );
+        assert_eq!(
+            step(&mut state, Event::Copied { len: 0 }),
+            [Action::Return(-EFAULT)]
+        );
+    }
+
+    #[test]
+    fn writev_checks_counts_lengths_and_ranges() {
+        let mut state = state();
+        assert_eq!(
+            syscall(&mut state, SYS_WRITEV, [5, 0x1000, 1, 0, 0, 0]),
+            [Action::Return(-EBADF)]
+        );
+        assert_eq!(
+            syscall(&mut state, SYS_WRITEV, [1, 0x1000, 1025, 0, 0, 0]),
+            [Action::Return(-EINVAL)]
+        );
+        assert_eq!(
+            syscall(
+                &mut state,
+                SYS_WRITEV,
+                [1, 0x1000, u32::MAX as u64, 0, 0, 0]
+            ),
+            [Action::Return(-EINVAL)]
+        );
+        assert_eq!(
+            syscall(&mut state, SYS_WRITEV, [1, 0x1000, 0, 0, 0, 0]),
+            [Action::Return(0)]
+        );
+        // A negative length.
+        syscall(&mut state, SYS_WRITEV, [1, 0x1000, 1, 0, 0, 0]);
+        assert_eq!(
+            step(
+                &mut state,
+                Event::CopiedIn {
+                    bytes: iovecs(&[(0x2000, u64::MAX)])
+                }
+            ),
+            [Action::Return(-EINVAL)]
+        );
+        // The first segment outside user space; then a later one, which ends
+        // the list.
+        syscall(&mut state, SYS_WRITEV, [1, 0x1000, 1, 0, 0, 0]);
+        assert_eq!(
+            step(
+                &mut state,
+                Event::CopiedIn {
+                    bytes: iovecs(&[(USER_LIMIT, 1)])
+                }
+            ),
+            [Action::Return(-EFAULT)]
+        );
+        syscall(&mut state, SYS_WRITEV, [1, 0x1000, 2, 0, 0, 0]);
+        assert_eq!(
+            step(
+                &mut state,
+                Event::CopiedIn {
+                    bytes: iovecs(&[(0x2000, 3), (USER_LIMIT, 1)])
+                }
+            ),
+            [Action::CopyFromUser {
+                address: 0x2000,
+                len: 3,
+                to: Sink::Console
+            }]
+        );
+        assert_eq!(
+            step(&mut state, Event::Copied { len: 3 }),
+            [Action::Return(3)]
+        );
+        // A short iovec array.
+        syscall(&mut state, SYS_WRITEV, [1, 0x1000, 2, 0, 0, 0]);
+        assert_eq!(
+            step(&mut state, Event::CopiedIn { bytes: vec![0; 20] }),
+            [Action::Return(-EFAULT)]
+        );
+    }
+
+    #[test]
+    fn ioctl_reports_an_empty_window_and_refuses_other_requests() {
+        let mut state = state();
+        assert_eq!(
+            syscall(&mut state, SYS_IOCTL, [1, TIOCGWINSZ, 0x1000, 0, 0, 0]),
+            [Action::CopyToUser {
+                address: 0x1000,
+                bytes: vec![0; 8]
+            }]
+        );
+        assert_eq!(
+            step(&mut state, Event::Copied { len: 8 }),
+            [Action::Return(0)]
+        );
+        assert_eq!(
+            syscall(&mut state, SYS_IOCTL, [1, 0x5401, 0x1000, 0, 0, 0]),
+            [Action::Return(-ENOTTY)]
+        );
+        assert_eq!(
+            syscall(&mut state, SYS_IOCTL, [4, TIOCGWINSZ, 0x1000, 0, 0, 0]),
+            [Action::Return(-EBADF)]
+        );
+    }
+
+    #[test]
+    fn mapping_and_unmapping_in_a_loop_does_not_grow_the_tables() {
+        // Room for 2 MiB of pages and their tables.
+        let mut frames = FrameAllocator::new(0x80000, 600);
+        let tables = PageTables::new(frames.alloc().unwrap());
+        let mut state = KernelState::new(Memory::new(tables, frames, 0x56_2000).unwrap());
+        let rw = PROT_READ | PROT_WRITE;
+        let anon = MAP_PRIVATE | MAP_ANONYMOUS;
+        let mut counts = Vec::new();
+        for _ in 0..1000 {
+            let actions = syscall(&mut state, SYS_MMAP, [0, 0x20_0000, rw, anon, u64::MAX, 0]);
+            let Some(&Action::Return(address)) = actions.last() else {
+                panic!("{actions:?}")
+            };
+            assert_eq!(
+                address as u64,
+                crate::core::memory::MMAP_BASE,
+                "the same addresses, reused"
+            );
+            syscall(
+                &mut state,
+                SYS_MUNMAP,
+                [address as u64, 0x20_0000, 0, 0, 0, 0],
+            );
+            counts.push(state.tables().table_count());
+        }
+        assert!(
+            counts.iter().all(|&c| c == counts[0]),
+            "the tables grew: {counts:?}"
+        );
+    }
+
+    #[test]
+    fn a_reservation_is_not_handed_out_until_unmapped() {
+        let mut state = state();
+        let anon = MAP_PRIVATE | MAP_ANONYMOUS;
+        let mmap = |state: &mut KernelState, prot| match syscall(
+            state,
+            SYS_MMAP,
+            [0, PAGE, prot, anon, u64::MAX, 0],
+        )
+        .last()
+        {
+            Some(&Action::Return(address)) => address as u64,
+            other => panic!("{other:?}"),
+        };
+        let reserved = mmap(&mut state, 0);
+        let mapped = mmap(&mut state, PROT_READ);
+        assert_eq!(mapped, reserved + PAGE);
+        syscall(&mut state, SYS_MUNMAP, [reserved, PAGE, 0, 0, 0, 0]);
+        assert_eq!(mmap(&mut state, PROT_READ), reserved);
+    }
+
+    #[test]
+    fn a_huge_reservation_is_one_entry_and_quick_to_skip() {
+        let mut state = state();
+        let anon = MAP_PRIVATE | MAP_ANONYMOUS;
+        let gib4 = 4 << 30;
+        let reserved = match syscall(&mut state, SYS_MMAP, [0, gib4, 0, anon, u64::MAX, 0]).last() {
+            Some(&Action::Return(address)) => address as u64,
+            other => panic!("{other:?}"),
+        };
+        let started = std::time::Instant::now();
+        let next = syscall(
+            &mut state,
+            SYS_MMAP,
+            [0, PAGE, PROT_READ, anon, u64::MAX, 0],
+        );
+        assert_eq!(next.last(), Some(&Action::Return((reserved + gib4) as i64)));
+        assert!(
+            started.elapsed().as_secs() < 1,
+            "skipping the reservation took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn unmapping_the_middle_of_a_reservation_frees_only_the_middle() {
+        let mut state = state();
+        let anon = MAP_PRIVATE | MAP_ANONYMOUS;
+        let reserved =
+            match syscall(&mut state, SYS_MMAP, [0, 3 * PAGE, 0, anon, u64::MAX, 0]).last() {
+                Some(&Action::Return(address)) => address as u64,
+                other => panic!("{other:?}"),
+            };
+        syscall(&mut state, SYS_MUNMAP, [reserved + PAGE, PAGE, 0, 0, 0, 0]);
+        // The freed middle page fits a one-page mapping; a two-page one goes
+        // past the reservation's last page.
+        assert_eq!(
+            syscall(
+                &mut state,
+                SYS_MMAP,
+                [0, PAGE, PROT_READ, anon, u64::MAX, 0]
+            )
+            .last(),
+            Some(&Action::Return((reserved + PAGE) as i64))
+        );
+        assert_eq!(
+            syscall(&mut state, SYS_MMAP, [0, 2 * PAGE, 0, anon, u64::MAX, 0]).last(),
+            Some(&Action::Return((reserved + 3 * PAGE) as i64))
+        );
+    }
+
+    #[test]
+    fn too_many_reservations_fail_with_enomem() {
+        let mut state = state();
+        let anon = MAP_PRIVATE | MAP_ANONYMOUS;
+        for _ in 0..crate::core::memory::MAX_RESERVATIONS {
+            assert!(
+                matches!(syscall(&mut state, SYS_MMAP, [0, PAGE, 0, anon, u64::MAX, 0]).last(), Some(Action::Return(a)) if *a > 0)
+            );
+        }
+        assert_eq!(
+            syscall(&mut state, SYS_MMAP, [0, PAGE, 0, anon, u64::MAX, 0]),
+            [Action::Return(-ENOMEM)]
+        );
+    }
+
+    #[test]
+    fn splitting_reservations_past_the_cap_fails_with_enomem() {
+        let mut state = state();
+        let anon = MAP_PRIVATE | MAP_ANONYMOUS;
+        let pages = 2 * crate::core::memory::MAX_RESERVATIONS as u64 + 2;
+        let reserved = match syscall(
+            &mut state,
+            SYS_MMAP,
+            [0, pages * PAGE, 0, anon, u64::MAX, 0],
+        )
+        .last()
+        {
+            Some(&Action::Return(address)) => address as u64,
+            other => panic!("{other:?}"),
+        };
+        // Unmapping every other page splits the reservation once each time,
+        // until one more range would pass the cap.
+        let mut failed = None;
+        for k in 0..pages / 2 {
+            let page = reserved + (2 * k + 1) * PAGE;
+            match syscall(&mut state, SYS_MUNMAP, [page, PAGE, 0, 0, 0, 0]).last() {
+                Some(Action::Return(0)) => {},
+                Some(Action::Return(e)) if *e == -ENOMEM => {
+                    failed = Some(k);
+                    break;
+                },
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(
+            failed,
+            Some(crate::core::memory::MAX_RESERVATIONS as u64 - 1)
+        );
     }
 }

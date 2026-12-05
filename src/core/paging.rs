@@ -523,6 +523,73 @@ proof fn lemma_set_translate(a: PageTables, b: PageTables, t: int, k: int, m: Ma
     }
 }
 
+/// What [`PageTables::unmap`] changes: `b` is `a` with entry `k` of the
+/// level-3 table `t`, which mapped a page, empty.
+spec fn page_cleared(a: PageTables, b: PageTables, t: int, k: int) -> bool {
+    &&& b.len() == a.len()
+    &&& b.levels@ == a.levels@
+    &&& b.prefixes@ == a.prefixes@
+    &&& 0 <= t < a.len()
+    &&& 0 <= k < 512
+    &&& a.levels@[t] == 3
+    &&& a.entry(t, k) is Page
+    &&& b.entry(t, k) == Entry::Empty
+    &&& forall|u: int, i: int|
+        0 <= u < a.len() && 0 <= i < 512 && !(u == t && i == k) ==> #[trigger] b.entry(u, i)
+            == a.entry(u, i)
+}
+
+/// After [`PageTables::unmap`], every walk reaches the same tables, and only
+/// the page whose entry was cleared changes: it translates to nothing.
+proof fn lemma_clear_translate(a: PageTables, b: PageTables, t: int, k: int, vpn: u64, v: u64)
+    requires
+        a.wf(),
+        page_cleared(a, b, t, k),
+        vpn < VPN_LIMIT,
+        v < VPN_LIMIT,
+        a.reach(vpn, 3) == Some(t),
+        index(vpn, 3) == k,
+    ensures
+        b.translate(v) == if v == vpn {
+            None
+        } else {
+            a.translate(v)
+        },
+{
+    lemma_clear_reach(a, b, t, k, v, 3);
+    a.lemma_reach(v, 3);
+    a.lemma_reach(vpn, 3);
+    lemma_index_bound(v, 3);
+    let i = index(v, 3) as int;
+    if let Some(u) = a.reach(v, 3) {
+        if u == t && i == k {
+            lemma_same_page(v, vpn);
+        } else {
+            assert(b.entry(u, i) == a.entry(u, i));
+        }
+    }
+}
+
+proof fn lemma_clear_reach(a: PageTables, b: PageTables, t: int, k: int, vpn: u64, level: int)
+    requires
+        a.wf(),
+        page_cleared(a, b, t, k),
+        vpn < VPN_LIMIT,
+        0 <= level <= 3,
+    ensures
+        b.reach(vpn, level) == a.reach(vpn, level),
+    decreases level,
+{
+    if level > 0 {
+        lemma_clear_reach(a, b, t, k, vpn, level - 1);
+        a.lemma_reach(vpn, level - 1);
+        lemma_index_bound(vpn, level - 1);
+        if let Some(u) = a.reach(vpn, level - 1) {
+            assert(b.entry(u, index(vpn, level - 1) as int) == a.entry(u, index(vpn, level - 1) as int));
+        }
+    }
+}
+
 impl PageTables {
     /// The number of tables.
     pub closed spec fn len(&self) -> int {
@@ -697,6 +764,82 @@ impl PageTables {
             r == self.frame(t as int),
     {
         self.frames[t]
+    }
+
+    /// Unmaps virtual page `vpn`, and returns what it mapped to, if
+    /// anything. Afterwards `vpn` translates to nothing, and no other page's
+    /// translation changes.
+    pub fn unmap(&mut self, vpn: u64) -> (r: Option<Mapping>)
+        requires
+            old(self).wf(),
+            vpn < VPN_LIMIT,
+        ensures
+            final(self).wf(),
+            r == old(self).translate(vpn),
+            final(self).translate(vpn) is None,
+            forall|v: u64| v < VPN_LIMIT && v != vpn ==> #[trigger] final(self).translate(v) == old(self).translate(v),
+    {
+        let mut t: usize = 0;
+        let mut level: usize = 0;
+        while level < 3
+            invariant
+                self.wf(),
+                self == old(self),
+                vpn < VPN_LIMIT,
+                level <= 3,
+                self.reach(vpn, level as int) == Some(t as int),
+            decreases 3 - level,
+        {
+            let k = index_of(vpn, level);
+            proof {
+                self.lemma_reach(vpn, level as int);
+                lemma_slot(t as int, k as int, self.len());
+            }
+            let _ = self.entries.len();
+            match self.entries[t * ENTRIES + k] {
+                Entry::Table(j) => t = j,
+                _ => {
+                    proof {
+                        self.lemma_reach_stops(vpn, level as int + 1, 3);
+                    }
+                    return None;
+                },
+            }
+            level += 1;
+        }
+        let k = index_of(vpn, 3);
+        proof {
+            self.lemma_reach(vpn, 3);
+            lemma_slot(t as int, k as int, self.len());
+        }
+        let _ = self.entries.len();
+        let m = match self.entries[t * ENTRIES + k] {
+            Entry::Page(m) => m,
+            _ => return None,
+        };
+        let ghost a = *self;
+        self.entries.set(t * ENTRIES + k, Entry::Empty);
+        proof {
+            let b = *self;
+            assert forall|u: int, j: int|
+                0 <= u < a.len() && 0 <= j < 512 && !(u == t && j == k) implies #[trigger] b.entry(u, j)
+                == a.entry(u, j) by {
+                lemma_slot(u, j, a.len());
+                if u * 512 + j == t * 512 + k {
+                    lemma_slot_unique(u, j, t as int, k as int);
+                }
+            }
+            assert forall|u: int, j: int| 0 <= u < b.len() && 0 <= j < 512 implies #[trigger] b.entry_ok(u, j) by {
+                if !(u == t && j == k) {
+                    assert(a.entry_ok(u, j));
+                }
+            }
+            lemma_clear_translate(a, b, t as int, k as int, vpn, vpn);
+            assert forall|v: u64| v < VPN_LIMIT && v != vpn implies #[trigger] b.translate(v) == a.translate(v) by {
+                lemma_clear_translate(a, b, t as int, k as int, vpn, v);
+            }
+        }
+        Some(m)
     }
 
     /// Frees every table's frame, giving `frames` back what the tables took.
@@ -926,6 +1069,7 @@ impl PageTables {
             final(frames).frames() == old(frames).frames(),
             match r {
                 Ok(()) => {
+                    &&& old(self).translate(vpn) is None
                     &&& final(self).translate(vpn) == Some(m)
                     &&& forall|v: u64|
                         v < VPN_LIMIT && v != vpn ==> #[trigger] final(self).translate(v) == old(
@@ -1002,6 +1146,9 @@ impl PageTables {
         match self.entries[t * ENTRIES + k] {
             Entry::Empty => {
                 let ghost before = *self;
+                // The page was unmapped: its level-3 entry is empty, and the
+                // links added on the way changed no translation.
+                assert(self.translate(vpn) is None);
                 self.set_page(t, k, m);
                 proof {
                     lemma_set_translate(before, *self, t as int, k as int, m, vpn, vpn);

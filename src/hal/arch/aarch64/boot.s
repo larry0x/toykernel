@@ -56,11 +56,22 @@ _start:
     dsb nsh
     isb
 
-    // Turn on the MMU (M), the data cache (C), and the instruction cache (I).
+    // Let user code use the floating-point and SIMD registers (CPACR_EL1's
+    // FPEN = 0b11): the C library does. The kernel itself never touches them.
+    mov x2, #(0b11 << 20)
+    msr cpacr_el1, x2
+
+    // Turn on the MMU (M), the data cache (C), and the instruction cache (I);
+    // and let user code, as Linux does, zero cache lines with DC ZVA (DZE),
+    // read the cache geometry from CTR_EL0 (UCT), and clean caches by address
+    // (UCI).
     mrs x2, sctlr_el1
     orr x2, x2, #(1 << 0)
     orr x2, x2, #(1 << 2)
     orr x2, x2, #(1 << 12)
+    orr x2, x2, #(1 << 14)
+    orr x2, x2, #(1 << 15)
+    orr x2, x2, #(1 << 26)
     msr sctlr_el1, x2
     isb
 

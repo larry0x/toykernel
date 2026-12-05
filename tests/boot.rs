@@ -132,13 +132,45 @@ fn the_kernels_code_is_read_only() {
 #[test]
 #[ignore = "needs the kernel image; run `just kernel-boot-test`"]
 fn reads_the_command_line() {
-    let output = boot("init=/bin/sh hello world");
+    let output = boot("toykernel.test=1 hello world");
     assert!(
-        output.contains("toykernel: command line: init=/bin/sh hello world\n"),
+        output.contains("toykernel: command line: toykernel.test=1 hello world\n"),
         "the kernel printed:\n{output}"
     );
     assert!(
         output.ends_with("toykernel: powering off\n"),
+        "the kernel printed:\n{output}"
+    );
+}
+
+#[test]
+#[ignore = "needs the kernel image; run `just kernel-boot-test`"]
+fn runs_busybox_echo() {
+    // BusyBox's echo writes with `write`; its start-up exercises the C
+    // library's: the auxiliary vector, `brk`, `mmap`, the IDs, the mask.
+    let output = boot("init=/bin/busybox echo hello from busybox");
+    assert!(
+        output.contains("hello from busybox\ntoykernel: init exited with status 0\n"),
+        "the kernel printed:\n{output}"
+    );
+    assert!(
+        !output.contains("unimplemented syscall"),
+        "the kernel printed:\n{output}"
+    );
+}
+
+#[test]
+#[ignore = "needs the kernel image; run `just kernel-boot-test`"]
+fn runs_busybox_seq_through_stdio() {
+    // seq writes through the C library's buffered output, with `writev`,
+    // after asking `ioctl` for the terminal's window size.
+    let output = boot("init=/bin/busybox seq 3");
+    assert!(
+        output.contains("1\n2\n3\ntoykernel: init exited with status 0\n"),
+        "the kernel printed:\n{output}"
+    );
+    assert!(
+        !output.contains("unimplemented syscall"),
         "the kernel printed:\n{output}"
     );
 }

@@ -8,13 +8,15 @@ mod uart;
 
 use crate::core::{
     addr::PAGE_SIZE,
-    dtb,
+    cmdline, dtb, elf,
     frames::FrameAllocator,
     kernel::{self, Action, Event, KernelState, Sink},
+    memory::Memory,
     paging::{self, ENTRIES, KernelLayout, PageTables},
-    process::{self, INIT_CODE_VPN, INIT_STACK_VPN},
+    process::{self, INIT_CODE_VPN, INIT_STACK_VPN, STACK_BOTTOM, STACK_TOP},
+    stack::{self, *},
 };
-use alloc::{collections::BTreeMap, vec::Vec};
+use alloc::{collections::BTreeMap, vec, vec::Vec};
 use arch::KERNEL_OFFSET;
 use core::{fmt::Write, panic::PanicInfo, ptr, slice, str};
 
@@ -32,11 +34,25 @@ const DTB_MAX_SIZE: usize = 0x20_0000;
 
 /// What the kernel keeps once it runs user code.
 struct Kernel {
+    /// The running process: its memory, which holds the frame allocator,
+    /// and the rest the core keeps.
     state: KernelState,
-    /// Kept for the steps to come, which allocate frames and switch tables.
-    _frames: FrameAllocator,
+    /// Kept for the steps to come, which switch between processes.
     _kernel_tables: PageTables,
-    _init_tables: PageTables,
+}
+
+/// BusyBox, statically linked for aarch64, which the kernel runs as
+/// `/bin/busybox` until it has a file system.
+static BUSYBOX: &[u8] = include_bytes!(env!("TOYKERNEL_BUSYBOX"));
+
+/// Where init starts: its entry point, its stack pointer, and its page
+/// tables.
+struct Start {
+    entry: u64,
+    sp: u64,
+    tables: PageTables,
+    /// Where the heap starts.
+    brk: u64,
 }
 
 /// The kernel's state, which the trap handlers reach through [`kernel`]. It
@@ -145,43 +161,145 @@ extern "C" fn kmain() -> ! {
         println!("toykernel: the kernel's code is writable");
     }
 
-    // The first process: its code, copied from the kernel, and its stack.
+    // The first process: the program `init=` names, or, without one, the
+    // built-in test program.
+    let init = cmdline::parse(bootargs.as_bytes());
+    let start = match init.path.as_deref() {
+        Some(b"/bin/busybox") => start_executable(&mut frames, BUSYBOX, &init),
+        Some(path) => panic!(
+            "no program at {}",
+            str::from_utf8(path).unwrap_or("<not UTF-8>")
+        ),
+        None => start_test_program(&mut frames),
+    };
+    write_tables(&start.tables);
+    let root = start.tables.table_frame(0) * PAGE_SIZE;
+    let (entry, sp) = (start.entry, start.sp);
+    let memory =
+        Memory::new(start.tables, frames, start.brk).expect("init's heap starts below MMAP_BASE");
+
+    // SAFETY: no reference to the kernel's state exists yet.
+    unsafe {
+        (&raw mut KERNEL).write(Some(Kernel {
+            state: KernelState::new(memory),
+            _kernel_tables: kernel_tables,
+        }));
+    }
+    // SAFETY: init's tables are written, map its code executable by user
+    // code, and the kernel's state is set.
+    unsafe { arch::run_user(entry, sp, root) }
+}
+
+/// Sets up the built-in test program from init.s: its code, copied into a
+/// page, and a page of stack.
+fn start_test_program(frames: &mut FrameAllocator) -> Start {
     let code = frames.alloc().expect("a frame for init's code");
     let stack = frames.alloc().expect("a frame for init's stack");
     let program = arch::init_program();
     fill_frame(code, program);
     fill_frame(stack, &[]);
-    // SAFETY: fill_frame just wrote the frame, which the kernel's tables map
-    // at this address.
-    let copied = unsafe {
-        slice::from_raw_parts(
-            (KERNEL_OFFSET + code * PAGE_SIZE) as *const u8,
-            program.len(),
-        )
-    };
-    arch::sync_instructions(copied);
-    let init_tables = process::init_tables(&mut frames, code, stack)
+    arch::sync_instructions(frame_bytes(code, program.len()));
+    let tables = process::init_tables(frames, code, stack)
         .unwrap_or_else(|error| panic!("init's page tables: {error:?}"));
-    write_tables(&init_tables);
-    let root = init_tables.table_frame(0) * PAGE_SIZE;
-
-    // SAFETY: no reference to the kernel's state exists yet.
-    unsafe {
-        (&raw mut KERNEL).write(Some(Kernel {
-            state: KernelState::new(),
-            _frames: frames,
-            _kernel_tables: kernel_tables,
-            _init_tables: init_tables,
-        }));
+    Start {
+        entry: INIT_CODE_VPN * PAGE_SIZE,
+        sp: (INIT_STACK_VPN + 1) * PAGE_SIZE,
+        tables,
+        brk: (INIT_CODE_VPN + 1) * PAGE_SIZE,
     }
-    // SAFETY: init's tables are written, map its code executable by user
-    // code, and the kernel's state is set.
-    unsafe {
-        arch::run_user(
-            INIT_CODE_VPN * PAGE_SIZE,
-            (INIT_STACK_VPN + 1) * PAGE_SIZE,
-            root,
-        )
+}
+
+/// Sets up the executable `file` as init, with the arguments and
+/// environment the command line gives: its segments, and a stack laid out
+/// as Linux does.
+fn start_executable(
+    frames: &mut FrameAllocator,
+    file: &[u8],
+    init: &cmdline::InitCommand,
+) -> Start {
+    let exe = elf::parse(file).unwrap_or_else(|error| panic!("init's executable: {error:?}"));
+    let (tables, fills) = process::load(frames, &exe, file.len() as u64)
+        .unwrap_or_else(|error| panic!("init's address space: {error:?}"));
+    for fill in &fills {
+        let start = fill.offset as usize;
+        fill_frame_at(
+            fill.frame,
+            fill.at as usize,
+            &file[start..start + fill.len as usize],
+        );
+    }
+    for fill in &fills {
+        arch::sync_instructions(frame_bytes(fill.frame, PAGE_SIZE as usize));
+    }
+
+    // The program's name is its first argument.
+    let mut args = Vec::new();
+    args.push(init.path.clone().expect("init has a path"));
+    args.extend(init.args.iter().cloned());
+    let aux = [
+        (AT_PHDR, exe.phdr),
+        (AT_PHENT, exe.phent),
+        (AT_PHNUM, exe.phnum),
+        (AT_PAGESZ, PAGE_SIZE),
+        (AT_BASE, 0),
+        (AT_FLAGS, 0),
+        (AT_ENTRY, exe.entry),
+        (AT_UID, 0),
+        (AT_EUID, 0),
+        (AT_GID, 0),
+        (AT_EGID, 0),
+        // FP and ASIMD: every CPU the kernel runs on has both.
+        (AT_HWCAP, 0b11),
+        (AT_CLKTCK, 100),
+        (AT_SECURE, 0),
+    ];
+    // shortcut: fixed bytes, not random ones; read a hardware random number
+    // generator when the kernel has a driver for one.
+    let random = *b"toykernel random";
+    let image = stack::initial_stack(STACK_TOP, STACK_BOTTOM, &args, &init.env, &aux, random)
+        .expect("init's stack fits");
+    let words: Vec<u8> = image
+        .words
+        .iter()
+        .flat_map(|word| word.to_le_bytes())
+        .collect();
+    write_user_memory(&tables, image.sp, &words);
+    write_user_memory(&tables, image.bytes_at, &image.bytes);
+    // The heap starts on the page after the last segment's end.
+    let end = exe
+        .segments
+        .iter()
+        .map(|s| s.vaddr + s.memsz)
+        .max()
+        .unwrap_or(0);
+    Start {
+        entry: exe.entry,
+        sp: image.sp,
+        tables,
+        brk: end.div_ceil(PAGE_SIZE) * PAGE_SIZE,
+    }
+}
+
+/// The first `len` bytes of frame `frame`, through the kernel's mapping.
+fn frame_bytes(frame: u64, len: usize) -> &'static [u8] {
+    // SAFETY: the kernel's tables map every frame of the RAM at this address.
+    unsafe { slice::from_raw_parts((KERNEL_OFFSET + frame * PAGE_SIZE) as *const u8, len) }
+}
+
+/// Writes `bytes` into the memory of the process whose page tables are
+/// `tables`, from address `address`, through the kernel's mapping of the
+/// frames those pages map to.
+fn write_user_memory(tables: &PageTables, address: u64, bytes: &[u8]) {
+    let mut done = 0;
+    while done < bytes.len() {
+        let at = address + done as u64;
+        let mapping = tables
+            .lookup(at / PAGE_SIZE)
+            .expect("the process's memory is mapped");
+        let offset = (at % PAGE_SIZE) as usize;
+        let len = (bytes.len() - done).min(PAGE_SIZE as usize - offset);
+        fill_frame_at_offset(mapping.frame, offset, &bytes[done..done + len]);
+        done += len;
     }
 }
 
@@ -205,6 +323,26 @@ pub fn syscall(number: u64, args: [u64; 6]) -> u64 {
                         len: copy_to_console(address, len),
                     });
                 },
+                Action::CopyFromUser {
+                    address,
+                    len,
+                    to: Sink::Kernel,
+                } => {
+                    let mut bytes = vec![0u8; len as usize];
+                    let got = arch::read_user(&mut bytes, address);
+                    bytes.truncate(got);
+                    next = Some(Event::CopiedIn { bytes });
+                },
+                Action::CopyToUser { address, bytes } => {
+                    next = Some(Event::Copied {
+                        len: arch::write_user(address, &bytes) as u64,
+                    });
+                },
+                Action::ZeroFrame(frame) => fill_frame(frame, &[]),
+                Action::SyncTables => {
+                    write_tables(kernel.state.tables());
+                    arch::sync_translations();
+                },
                 Action::Return(result) => value = Some(result as u64),
                 Action::Exit(status) => {
                     println!("toykernel: init exited with status {status}");
@@ -216,7 +354,7 @@ pub fn syscall(number: u64, args: [u64; 6]) -> u64 {
             }
         }
         match next {
-            Some(copied) => event = copied,
+            Some(reported) => event = reported,
             None => break,
         }
     }
@@ -239,6 +377,27 @@ fn copy_to_console(address: u64, len: u64) -> u64 {
         }
     }
     copied
+}
+
+/// Zeroes frame `frame`, then writes `bytes` into it from byte `at`.
+fn fill_frame_at(frame: u64, at: usize, bytes: &[u8]) {
+    fill_frame(frame, &[]);
+    fill_frame_at_offset(frame, at, bytes);
+}
+
+/// Writes `bytes` into frame `frame` from byte `at`, leaving the rest as it
+/// is.
+fn fill_frame_at_offset(frame: u64, at: usize, bytes: &[u8]) {
+    assert!(
+        at + bytes.len() <= PAGE_SIZE as usize,
+        "the bytes fit in the frame"
+    );
+    // SAFETY: the frame allocator handed out this frame for this purpose
+    // alone, and the kernel's tables map all RAM as writable.
+    unsafe {
+        let base = (KERNEL_OFFSET + frame * PAGE_SIZE) as *mut u8;
+        ptr::copy_nonoverlapping(bytes.as_ptr(), base.add(at), bytes.len());
+    }
 }
 
 /// Writes `bytes` at the start of frame `frame`, and zeroes the rest.

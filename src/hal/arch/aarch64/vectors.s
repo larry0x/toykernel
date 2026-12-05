@@ -66,9 +66,9 @@ unexpected:
     mrs x3, far_el1
     b unexpected_exception
 
-// A synchronous exception from the kernel. A fault on copy_from_user's load
-// resumes copy_from_user at its end, which returns the bytes copied so far;
-// any other one is a kernel fault.
+// A synchronous exception from the kernel. A fault on copy_from_user's load,
+// or on copy_to_user's store, resumes that function at its end, which
+// returns the bytes copied so far; any other one is a kernel fault.
 kernel_sync:
     stp x0, x1, [sp, #-16]!
     mrs x0, elr_el1
@@ -76,10 +76,15 @@ kernel_sync:
     cmp x0, x1
     b.ne 1f
     adr x0, copy_from_user_end
-    msr elr_el1, x0
+    b 2f
+1:  adr x1, copy_to_user_store
+    cmp x0, x1
+    b.ne 3f
+    adr x0, copy_to_user_end
+2:  msr elr_el1, x0
     ldp x0, x1, [sp], #16
     eret
-1:  ldp x0, x1, [sp], #16
+3:  ldp x0, x1, [sp], #16
     mrs x0, esr_el1
     mrs x1, elr_el1
     mrs x2, far_el1
@@ -159,6 +164,36 @@ copy_from_user_load:
     b 1b
 copy_from_user_end:
     mov x0, x3
+    ret
+
+// copy_to_user(dst: x0, src: x1, len: x2) -> x0: copies `len` bytes from
+// kernel memory at `src` to user memory at `dst`, and returns how many it
+// copied. It stores with sttrb, which checks EL0's permissions: a byte user
+// code may not write, such as one in read-only code or in the kernel, faults,
+// and kernel_sync then resumes at copy_to_user_end with the count in x3.
+.global copy_to_user
+copy_to_user:
+    mov x3, #0
+1:  cmp x3, x2
+    b.hs copy_to_user_end
+    ldrb w5, [x1, x3]
+    add x4, x0, x3
+copy_to_user_store:
+    sttrb w5, [x4]
+    add x3, x3, #1
+    b 1b
+copy_to_user_end:
+    mov x0, x3
+    ret
+
+// flush_tlb(): drops every cached translation, after the page tables
+// changed.
+.global flush_tlb
+flush_tlb:
+    dsb ishst
+    tlbi vmalle1
+    dsb nsh
+    isb
     ret
 
 // enter_user(entry: x0, sp: x1, ttbr0: x2): switches TTBR0 to the user page
