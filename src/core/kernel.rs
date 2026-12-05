@@ -253,6 +253,7 @@ fn le_bytes_of(v: u64) -> (r: Vec<u8>)
 impl KernelState {
     pub closed spec fn wf(&self) -> bool {
         &&& self.memory.wf()
+        &&& self.segments@.len() <= UIO_MAXIOV
         &&& self.pending matches Pending::Write { asked } ==> asked <= MAX_RW_COUNT
         &&& self.pending matches Pending::WritevSegments { count } ==> 1 <= count <= UIO_MAXIOV
         &&& self.pending matches Pending::WritevData { next, done } ==> writev_ok(self.segments@, next as int, done)

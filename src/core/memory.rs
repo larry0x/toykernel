@@ -49,6 +49,7 @@ impl Memory {
         &&& forall|f: u64| self.frames.frames().contains(f) ==> f < super::paging::FRAME_LIMIT
         &&& self.brk_start % PAGE == 0
         &&& self.brk_start <= self.brk <= MMAP_BASE
+        &&& self.reserved@.len() <= MAX_RESERVATIONS
     }
 
     /// What virtual page `vpn` translates to.

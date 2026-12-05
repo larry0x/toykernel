@@ -623,7 +623,7 @@ impl PageTables {
     }
 
     pub closed spec fn wf(&self) -> bool {
-        &&& self.len() >= 1
+        &&& 1 <= self.len() <= MAX_TABLES + 3
         &&& self.levels@.len() == self.len()
         &&& self.prefixes@.len() == self.len()
         &&& self.entries@.len() == self.len() * 512
