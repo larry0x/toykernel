@@ -9,6 +9,7 @@
 
 pub mod addr;
 pub mod cmdline;
+pub mod cpio;
 pub mod dtb;
 pub mod elf;
 pub mod frames;
