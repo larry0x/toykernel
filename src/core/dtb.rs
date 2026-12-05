@@ -56,19 +56,36 @@ fn read_u32(blob: &[u8], pos: usize) -> (r: Option<u32>)
     Some((b0 << 24) | (b1 << 16) | (b2 << 8) | b3)
 }
 
-/// The number of 1 or 2 big-endian 32-bit cells at `pos`.
-fn read_cells(blob: &[u8], pos: usize, cells: u32) -> (r: Option<u64>) {
-    let high = read_u32(blob, pos)?;
+/// The number that `cells` big-endian 32-bit cells hold, 1 or 2 of them, at
+/// byte `at` of the property value of `len` bytes at `value`; or `None` if
+/// they run past the value's declared length. Every read of a property's
+/// value goes through here, so none reads past it, into what follows.
+#[allow(clippy::question_mark, clippy::manual_map, reason = "Verus has no specification for ? or map on Option")]
+fn read_value(blob: &[u8], value: usize, len: usize, at: usize, cells: u32) -> (r: Option<u64>)
+    requires
+        value + len <= blob@.len(),
+    ensures
+        r is Some ==> (cells == 1 || cells == 2) && at + 4 * cells <= len,
+{
+    // The slice's length is a usize, which bounds the positions.
+    let _ = blob.len();
+    if cells != 1 && cells != 2 {
+        return None;
+    }
+    let size = 4 * cells as usize;
+    if at > len || size > len - at {
+        return None;
+    }
+    let high = match read_u32(blob, value + at) {
+        Some(high) => high,
+        None => return None,
+    };
     if cells == 1 {
-        Some(high as u64)
-    } else if cells == 2 {
-        if pos > usize::MAX - 4 {
-            return None;
-        }
-        let low = read_u32(blob, pos + 4)?;
-        Some(((high as u64) << 32) | low as u64)
-    } else {
-        None
+        return Some(high as u64);
+    }
+    match read_u32(blob, value + at + 4) {
+        Some(low) => Some(((high as u64) << 32) | low as u64),
+        None => None,
     }
 }
 
@@ -226,36 +243,24 @@ pub fn parse(blob: &[u8]) -> (r: Result<DeviceTree, Error>)
                 return Err(Error::Truncated);
             }
             let name = off_strings + name_off;
-            // A property's value is read only within its declared length.
+            // A property's value is read only within its declared length:
+            // through read_value, and, for the command line, within `len`.
             if depth == 1 && name_is(blob, name, b"#address-cells", false) {
-                if len < 4 {
-                    return Err(Error::Malformed);
-                }
-                address_cells = match read_u32(blob, value) {
-                    Some(cells) => cells,
-                    None => return Err(Error::Truncated),
+                address_cells = match read_value(blob, value, len, 0, 1) {
+                    Some(cells) => cells as u32,
+                    None => return Err(Error::Malformed),
                 };
             } else if depth == 1 && name_is(blob, name, b"#size-cells", false) {
-                if len < 4 {
-                    return Err(Error::Malformed);
-                }
-                size_cells = match read_u32(blob, value) {
-                    Some(cells) => cells,
-                    None => return Err(Error::Truncated),
+                size_cells = match read_value(blob, value, len, 0, 1) {
+                    Some(cells) => cells as u32,
+                    None => return Err(Error::Malformed),
                 };
-            } else if depth == 2 && in_memory && name_is(blob, name, b"reg", false)
-                && (address_cells == 1 || address_cells == 2) && (size_cells == 1 || size_cells == 2)
-                && len >= 4 * (address_cells as usize + size_cells as usize) {
-                let base = read_cells(blob, value, address_cells);
-                // The size follows the address; an address cell count other
-                // than 1 or 2 has already made `base` None.
-                let size = if value > usize::MAX - 8 {
-                    None
-                } else if address_cells == 1 {
-                    read_cells(blob, value + 4, size_cells)
-                } else {
-                    read_cells(blob, value + 8, size_cells)
-                };
+            } else if depth == 2 && in_memory && name_is(blob, name, b"reg", false) {
+                // The size follows the address. A cell count other than 1 or
+                // 2, or a value too short for both, leaves the memory unknown.
+                let base = read_value(blob, value, len, 0, address_cells);
+                let size_at = if address_cells == 1 { 4 } else { 8 };
+                let size = read_value(blob, value, len, size_at, size_cells);
                 if let (Some(base), Some(size)) = (base, size) {
                     memory = Some((base, size));
                 }

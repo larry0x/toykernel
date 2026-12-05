@@ -205,11 +205,15 @@ Each step is one pull request against `main` and passes `just ci`. Each step add
 
 ### Step 3b: full specifications for the memory syscalls, `writev`, and the device tree
 
-- **Delivers:** stronger specifications, and whatever code changes they force.
+- **Delivers:** stronger specifications, and the code changes they forced.
 - **Proofs:**
-  - `mmap` maps exactly the pages from its result for the length asked, with the flags `prot` asks for, and changes no other page. `munmap` unmaps exactly its range. `brk` maps or unmaps exactly the pages between the old and the new break.
-  - `writev` follows Linux's rules for its segment list exactly: which segments it keeps, how it cuts them to `MAX_RW_COUNT`, and what it returns.
-  - The device-tree reader reads each property only within its declared length, and the memory size and command line come from the `reg` and `bootargs` properties.
+  - `brk` returns the new break. Refused, it changes nothing. Moved, it maps the pages between the old and the new end of the heap, each to a zeroed frame as heap, or unmaps them, and changes no other page.
+  - `mmap` returns Linux's errors in Linux's order, changing nothing. On success, the pages from the returned address, for the length asked, were unmapped, and each now maps a zeroed frame with exactly the flags `prot` asks for, or stays unmapped for no access. No other page changes.
+  - `munmap` returns `EINVAL` or `ENOMEM`, changing nothing, or unmaps exactly its range's pages.
+  - Reservations: `mmap` never returns a reserved page; for no access, it reserves exactly its range; `munmap` releases exactly its range; every other call, and every failure, leaves every page's reservation as it was.
+  - `writev` keeps exactly the segments Linux's rules keep (a segment outside user space ends the list; each is cut so the total stays within `MAX_RW_COUNT`; an empty one is skipped), returns `EINVAL` for a negative length and `EFAULT` for a first segment outside user space, and writes exactly that list.
+  - The device-tree reader reads every property value through `read_value`, which never reads past the value's declared length.
+- **Checks:** the boot tests and manual checks of steps 0 to 3 still pass. As a control, making `mmap` also unmap an unrelated page makes Verus reject the code.
 
 ### Later: page tables against the MMU's walk
 
@@ -259,7 +263,7 @@ Prove that the MMU's four-level walk over the descriptors the HAL writes to the 
 | 2: user mode and the event/action loop | done |
 | 3: ELF loading and process start | done |
 | 3a: frame ownership and isolation | done |
-| 3b: full specifications | not started |
+| 3b: full specifications | done |
 | 4: VFS, tmpfs, and file syscalls | not started |
 | 5: terminal input | not started |
 | 6: processes | not started |

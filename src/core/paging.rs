@@ -1115,14 +1115,14 @@ impl PageTables {
             vpn < VPN_LIMIT,
             m.frame < FRAME_LIMIT,
             forall|f: u64| old(frames).frames().contains(f) ==> f < FRAME_LIMIT,
-            forall|f: u64| old(self).holds_frame(f) ==> old(frames).allocated().contains(f),
+            forall|f: u64| #[trigger] old(self).holds_frame(f) ==> old(frames).allocated().contains(f),
         ensures
             final(self).wf(),
             final(frames).wf(),
             final(frames).frames() == old(frames).frames(),
             // Every table frame is allocated, the old tables keep theirs, and
             // the frames map takes are exactly its new tables' frames.
-            forall|f: u64| final(self).holds_frame(f) ==> final(frames).allocated().contains(f),
+            forall|f: u64| #[trigger] final(self).holds_frame(f) ==> final(frames).allocated().contains(f),
             forall|f: u64| old(self).holds_frame(f) ==> final(self).holds_frame(f),
             forall|f: u64| #[trigger] final(self).holds_frame(f) && !old(self).holds_frame(f) ==> !old(frames).allocated().contains(f),
             forall|f: u64|
@@ -1156,8 +1156,8 @@ impl PageTables {
                 a == *old(self),
                 a.wf(),
                 a.len() <= MAX_TABLES,
-                forall|f: u64| self.holds_frame(f) ==> frames.allocated().contains(f),
-                forall|f: u64| a.holds_frame(f) ==> self.holds_frame(f),
+                forall|f: u64| #[trigger] self.holds_frame(f) ==> frames.allocated().contains(f),
+                forall|f: u64| #[trigger] a.holds_frame(f) ==> self.holds_frame(f),
                 forall|f: u64| #[trigger] self.holds_frame(f) && !a.holds_frame(f) ==> !old(frames).allocated().contains(f),
                 forall|f: u64|
                     #[trigger] frames.allocated().contains(f) <==> old(frames).allocated().contains(f) || (
@@ -1325,7 +1325,7 @@ pub fn kernel_tables(frames: &mut FrameAllocator, layout: KernelLayout) -> (r: R
             tables.wf(),
             frames.wf(),
             frames.frames() == old(frames).frames(),
-            forall|g: u64| tables.holds_frame(g) ==> frames.allocated().contains(g),
+            forall|g: u64| #[trigger] tables.holds_frame(g) ==> frames.allocated().contains(g),
             forall|g: u64| #[trigger] tables.holds_frame(g) ==> !old(frames).allocated().contains(g),
             forall|g: u64| #[trigger] frames.allocated().contains(g) <==> old(frames).allocated().contains(g) || tables.holds_frame(g),
             forall|g: u64| frames.frames().contains(g) ==> g < FRAME_LIMIT,

@@ -5,10 +5,14 @@
 //! user memory takes more than one step: the core asks for a copy, the HAL
 //! attempts it and reports how far it got, and the core decides the result.
 
+#[allow(
+    unused_imports,
+    reason = "the specifications use them, and the normal build erases those"
+)]
 use super::{
     elf::PAGE,
-    memory::Memory,
-    paging::{Flags, PageTables},
+    memory::{HEAP, Memory},
+    paging::{Flags, PageTables, VPN_LIMIT},
 };
 use alloc::vec::Vec;
 use vstd::prelude::*;
@@ -192,6 +196,66 @@ pub open spec fn total(segments: Seq<(u64, u64)>, from: int, to: int) -> int
         0
     } else {
         segments[from].1 + total(segments, from + 1, to)
+    }
+}
+
+/// Segment `k` of an `iovec` array: its address and its length, each a
+/// little-endian 64-bit number.
+pub open spec fn iovec(bytes: Seq<u8>, k: int) -> (u64, u64) {
+    (le_value(bytes.subrange(16 * k, 16 * k + 8)), le_value(bytes.subrange(16 * k + 8, 16 * k + 16)))
+}
+
+/// The segments `writev` keeps, from segment `k` of the `count` in `bytes`
+/// on, with `sum` bytes kept before it, by Linux's rules: a segment outside
+/// user space ends the list; each is cut so the total stays within
+/// `MAX_RW_COUNT`; an empty one, as cut, is skipped.
+pub open spec fn kept(bytes: Seq<u8>, count: int, k: int, sum: int) -> Seq<(u64, u64)>
+    decreases count - k,
+{
+    if k >= count {
+        Seq::empty()
+    } else {
+        let (base, len) = iovec(bytes, k);
+        if !user_range(base, len) {
+            Seq::empty()
+        } else {
+            let cut = if len <= MAX_RW_COUNT - sum { len as int } else { MAX_RW_COUNT - sum };
+            let rest = kept(bytes, count, k + 1, sum + cut);
+            if cut > 0 {
+                seq![(base, cut as u64)] + rest
+            } else {
+                rest
+            }
+        }
+    }
+}
+
+/// What `writev` makes of its `count` segments in `bytes`: EINVAL if any
+/// length is negative as a signed number; EFAULT if the first segment lies
+/// outside user space; otherwise the segments it keeps.
+pub open spec fn writev_plan(bytes: Seq<u8>, count: int) -> Result<Seq<(u64, u64)>, i64> {
+    if exists|k: int| 0 <= k < count && #[trigger] iovec(bytes, k).1 > 0x7fff_ffff_ffff_ffff {
+        Err((-EINVAL) as i64)
+    } else if !user_range(iovec(bytes, 0).0, iovec(bytes, 0).1) {
+        Err((-EFAULT) as i64)
+    } else {
+        Ok(kept(bytes, count, 0, 0))
+    }
+}
+
+/// What starting a `writev` on its segments does: a return, or the copy of
+/// the first segment kept, the rest waiting in the state.
+pub open spec fn writev_started(a: KernelState, b: KernelState, bytes: Seq<u8>, count: int, actions: Seq<Action>) -> bool {
+    &&& b.blocked() == a.blocked()
+    &&& match writev_plan(bytes, count) {
+        Err(error) => actions == seq![Action::Return(error)] && b.pending() == Pending::Nothing,
+        Ok(segments) => if segments.len() == 0 {
+            actions == seq![Action::Return(0)] && b.pending() == Pending::Nothing
+        } else {
+            &&& actions == seq![Action::CopyFromUser { address: segments[0].0, len: segments[0].1, to: Sink::Console }]
+            &&& b.pending() == Pending::WritevData { next: 0, done: 0 }
+            &&& b.segments() == segments
+        },
     }
 }
 
@@ -411,20 +475,129 @@ pub open spec fn syscall_spec(a: KernelState, b: KernelState, number: u64, args:
     }
 }
 
-/// What the memory syscalls guarantee: they end with a return; every page
-/// they newly map was unmapped, and its frame is zeroed before the return;
-/// and an `mmap` that succeeds returns pages no mapping used.
+/// The flags an `mmap` with protection `prot` maps its pages with: `None`
+/// for no access, which reserves the addresses only.
+pub open spec fn prot_flags(prot: u64) -> Option<Flags> {
+    if prot & (PROT_READ | PROT_WRITE | PROT_EXEC) == 0 {
+        None
+    } else {
+        Some(Flags { writable: prot & PROT_WRITE != 0, executable: prot & PROT_EXEC != 0, user: true, device: false })
+    }
+}
+
+/// No page's translation, and no page's reservation, changes from `a` to
+/// `b`.
+pub open spec fn same_pages(a: Memory, b: Memory) -> bool {
+    &&& forall|v: u64| v < VPN_LIMIT ==> #[trigger] b.translate(v) == a.translate(v)
+    &&& same_reserved(a, b)
+}
+
+/// No page's reservation changes from `a` to `b`.
+pub open spec fn same_reserved(a: Memory, b: Memory) -> bool {
+    forall|v: u64| #[trigger] b.is_reserved(v) == a.is_reserved(v)
+}
+
+/// What the memory syscalls do: only the memory changes, and each ends
+/// with a return.
 pub open spec fn memory_spec(a: KernelState, b: KernelState, number: u64, args: [u64; 6], actions: Seq<Action>) -> bool {
     &&& actions.len() >= 1
-    &&& actions.last() is Return
     &&& b.pending() == a.pending()
-    &&& forall|v: u64|
-        v < super::paging::VPN_LIMIT && a.memory().translate(v) is None && #[trigger] b.memory().translate(v) is Some
-            ==> actions.contains(Action::ZeroFrame(b.memory().translate(v).unwrap().frame))
-    &&& number == SYS_MMAP ==> match actions.last() {
-        Action::Return(address) => address >= 0 ==> forall|v: u64|
-            address as int / PAGE as int <= v < (address as int + args[1] + PAGE - 1) / PAGE as int ==> #[trigger] a.memory().translate(v) is None,
-        _ => true,
+    &&& b.ids() == a.ids()
+    &&& b.blocked() == a.blocked()
+    &&& if number == SYS_BRK {
+        brk_spec(a.memory(), b.memory(), args[0], actions)
+    } else if number == SYS_MMAP {
+        mmap_spec(a.memory(), b.memory(), args, actions)
+    } else {
+        munmap_spec(a.memory(), b.memory(), args, actions)
+    }
+}
+
+/// `brk(addr)`: returns the new break. Refused, nothing changes; moved, the
+/// pages between the old and the new end of the heap are mapped, each to a
+/// zeroed frame as heap, or unmapped, and no other page changes.
+pub open spec fn brk_spec(a: Memory, b: Memory, addr: u64, actions: Seq<Action>) -> bool {
+    let (old_end, new_end) = (super::memory::heap_end(a.brk_value()), super::memory::heap_end(addr));
+    &&& actions.last() == Action::Return(b.brk_value() as i64)
+    &&& same_reserved(a, b)
+    &&& {
+        ||| b.brk_value() == a.brk_value() && same_pages(a, b)
+        ||| b.brk_value() == addr && forall|v: u64|
+            v < VPN_LIMIT ==> if old_end <= v < new_end {
+                a.translate(v) is None && (#[trigger] b.translate(v) matches Some(m) && m.flags == HEAP && actions.contains(
+                    Action::ZeroFrame(m.frame),
+                ))
+            } else if new_end <= v < old_end {
+                b.translate(v) is None
+            } else {
+                b.translate(v) == a.translate(v)
+            }
+    }
+}
+
+/// `mmap(addr, len, prot, flags, fd, offset)`, anonymous only: Linux's
+/// errors, in Linux's order, changing nothing; on success, the pages from
+/// the returned address, for `len` bytes, were unmapped, and each now maps a
+/// zeroed frame with the flags `prot` asks for, or, for no access, stays
+/// unmapped; no other page changes.
+pub open spec fn mmap_spec(a: Memory, b: Memory, args: [u64; 6], actions: Seq<Action>) -> bool {
+    let (len, prot, flags, fd, offset) = (args[1], args[2], args[3], args[4] & 0xffff_ffff, args[5]);
+    let map_type = flags & 3;
+    if offset % PAGE != 0 || len == 0 || (map_type != MAP_SHARED && map_type != MAP_PRIVATE) {
+        actions == seq![Action::Return((-EINVAL) as i64)] && same_pages(a, b)
+    } else if len > USER_LIMIT {
+        actions == seq![Action::Return((-ENOMEM) as i64)] && same_pages(a, b)
+    } else if flags & MAP_ANONYMOUS == 0 {
+        // The only open files, the terminal, cannot be mapped.
+        actions == seq![Action::Return(if fd <= 2 { (-ENODEV) as i64 } else { (-EBADF) as i64 })] && same_pages(a, b)
+    } else if flags & MAP_FIXED != 0 {
+        actions == seq![Action::Return((-EINVAL) as i64)] && same_pages(a, b)
+    } else {
+        let pages = (len as int + PAGE as int - 1) / PAGE as int;
+        match actions.last() {
+            Action::Return(address) => if address < 0 {
+                address == (-ENOMEM) as i64 && same_pages(a, b)
+            } else {
+                let first = address as int / PAGE as int;
+                &&& address as int % PAGE as int == 0
+                &&& forall|v: u64|
+                    first <= v < first + pages ==> a.translate(v) is None && match prot_flags(prot) {
+                        Some(flags) => #[trigger] b.translate(v) matches Some(m) && m.flags == flags && actions.contains(
+                            Action::ZeroFrame(m.frame),
+                        ),
+                        None => b.translate(v) is None,
+                    }
+                &&& forall|v: u64| v < VPN_LIMIT && !(first <= v < first + pages) ==> #[trigger] b.translate(v) == a.translate(v)
+                // No page it returns was reserved; for no access, it
+                // reserves exactly them.
+                &&& forall|v: u64| first <= v < first + pages ==> !#[trigger] a.is_reserved(v)
+                &&& forall|v: u64|
+                    #[trigger] b.is_reserved(v) == (a.is_reserved(v) || (prot_flags(prot) is None && first <= v < first + pages))
+            },
+            _ => false,
+        }
+    }
+}
+
+/// `munmap(addr, len)`: EINVAL for an unaligned address, a zero length, or a
+/// range outside user space, changing nothing; ENOMEM if splitting a
+/// reservation would pass the most ranges allowed, changing nothing; on
+/// success, exactly the range's pages are unmapped.
+pub open spec fn munmap_spec(a: Memory, b: Memory, args: [u64; 6], actions: Seq<Action>) -> bool {
+    let (addr, len) = (args[0], args[1]);
+    let first = addr as int / PAGE as int;
+    let pages = (len as int + PAGE as int - 1) / PAGE as int;
+    if addr % PAGE != 0 || len == 0 || !user_range(addr, len) {
+        actions == seq![Action::Return((-EINVAL) as i64)] && same_pages(a, b)
+    } else {
+        ||| actions == seq![Action::Return((-ENOMEM) as i64)] && same_pages(a, b)
+        ||| {
+            &&& actions.last() == Action::Return(0)
+            &&& forall|v: u64| first <= v < first + pages ==> #[trigger] b.translate(v) is None
+            &&& forall|v: u64| v < VPN_LIMIT && !(first <= v < first + pages) ==> #[trigger] b.translate(v) == a.translate(v)
+            &&& forall|v: u64| first <= v < first + pages ==> !#[trigger] b.is_reserved(v)
+            &&& forall|v: u64| !(first <= v < first + pages) ==> #[trigger] b.is_reserved(v) == a.is_reserved(v)
+        }
     }
 }
 
@@ -460,15 +633,11 @@ pub open spec fn copied_spec(a: KernelState, b: KernelState, len: u64, actions: 
 /// What bytes reported from user memory do to the syscall waiting on them.
 pub open spec fn copied_in_spec(a: KernelState, b: KernelState, bytes: Seq<u8>, actions: Seq<Action>) -> bool {
     match a.pending() {
-        Pending::WritevSegments { count } => {
-            // A return, or the copy of the first segment kept, which lies in
-            // user space.
-            &&& actions.len() == 1
-            &&& (actions[0] is Return || (actions[0] matches Action::CopyFromUser { address, len, to }
-                && to == Sink::Console && user_range(address, len) && len > 0))
-            &&& actions[0] is Return ==> b.pending() == Pending::Nothing
-            &&& bytes.len() < 16 * count ==> actions == seq![Action::Return((-EFAULT) as i64)]
-            &&& b.blocked() == a.blocked()
+        Pending::WritevSegments { count } => if bytes.len() < 16 * count {
+            // The iovec array was not all readable.
+            actions == seq![Action::Return((-EFAULT) as i64)] && b.pending() == Pending::Nothing && b.blocked() == a.blocked()
+        } else {
+            writev_started(a, b, bytes, count as int, actions)
         },
         Pending::SigmaskNew { how, oset } => if bytes.len() < 8 {
             actions == seq![Action::Return((-EFAULT) as i64)] && b.pending() == Pending::Nothing && b.blocked() == a.blocked()
@@ -697,8 +866,21 @@ fn memory_syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> (acti
 {
     let mut actions = Vec::new();
     if number == SYS_BRK {
+        let ghost before = state.memory;
         let (value, frames) = state.memory.brk(args[0]);
-        return zero_sync_return(&frames, value as i64);
+        let actions = zero_sync_return(&frames, value as i64);
+        proof {
+            let (old_end, new_end) = (super::memory::heap_end(before.brk_value()), super::memory::heap_end(args[0]));
+            if state.memory.brk_value() == args[0] && !(state.memory.brk_value() == before.brk_value() && same_pages(before, state.memory)) {
+                assert forall|v: u64| v < VPN_LIMIT && old_end <= v < new_end implies (#[trigger] state.memory.translate(v) matches Some(m)
+                    && m.flags == HEAP && actions@.contains(Action::ZeroFrame(m.frame))) by {
+                    let k = v - old_end;
+                    assert(0 <= k < frames@.len());
+                    assert(frames@.contains(frames@[k]));
+                }
+            }
+        }
+        return actions;
     }
     let address = args[0];
     let len = args[1];
@@ -710,6 +892,7 @@ fn memory_syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> (acti
         if !state.memory.munmap(address / PAGE, (len + PAGE - 1) / PAGE) {
             // Splitting a reservation would pass the most ranges allowed.
             actions.push(Action::Return(-ENOMEM));
+            assert(actions@ =~= seq![Action::Return((-ENOMEM) as i64)]);
             return actions;
         }
         actions.push(Action::SyncTables);
@@ -745,14 +928,17 @@ fn memory_syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> (acti
         };
         match state.memory.mmap(pages, mapping) {
             Some((address, frames)) => {
+                let actions = zero_sync_return(&frames, address as i64);
                 proof {
-                    assert((address + len + PAGE - 1) / (PAGE as int) <= (address as int) / (PAGE as int) + pages) by (nonlinear_arith)
-                        requires
-                            address % PAGE == 0,
-                            pages as int == (len + PAGE - 1) / (PAGE as int),
-                    ;
+                    assert(mapping == prot_flags(prot));
+                    assert forall|v: u64| address / PAGE <= v < address / PAGE + pages && mapping is Some implies (#[trigger] state.memory.translate(v)
+                        matches Some(m) && m.flags == mapping.unwrap() && actions@.contains(Action::ZeroFrame(m.frame))) by {
+                        let k = v - address / PAGE;
+                        assert(0 <= k < frames@.len());
+                        assert(frames@.contains(frames@[k]));
+                    }
                 }
-                return zero_sync_return(&frames, address as i64);
+                return actions;
             },
             None => actions.push(Action::Return(-ENOMEM)),
         }
@@ -761,9 +947,11 @@ fn memory_syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> (acti
 }
 
 /// The little-endian number of the 8 bytes of `bytes` from `at`.
-fn read_u64(bytes: &[u8], at: usize) -> u64
+fn read_u64(bytes: &[u8], at: usize) -> (r: u64)
     requires
         at + 8 <= bytes@.len(),
+    ensures
+        r == le_value(bytes@.subrange(at as int, at + 8)),
 {
     // The vector's length is a usize, which bounds the positions.
     let _ = bytes.len();
@@ -829,7 +1017,7 @@ fn add_segment(segments: &mut Vec<(u64, u64)>, base: u64, len: u64)
         user_range(base, len),
     ensures
         segments_ok(final(segments)@),
-        final(segments)@.len() <= old(segments)@.len() + 1,
+        final(segments)@ == if len > 0 { old(segments)@.push((base, len)) } else { old(segments)@ },
         total(final(segments)@, 0, final(segments)@.len() as int) == total(old(segments)@, 0, old(segments)@.len() as int) + len,
 {
     if len == 0 {
@@ -864,11 +1052,7 @@ fn start_writev(state: &mut KernelState, bytes: &[u8], count: u64) -> (actions: 
         bytes@.len() >= 16 * count,
     ensures
         final(state).wf(),
-        final(state).blocked() == old(state).blocked(),
-        actions@.len() == 1,
-        actions@[0] is Return || (actions@[0] matches Action::CopyFromUser { address, len, to }
-            && to == Sink::Console && user_range(address, len) && len > 0),
-        actions@[0] is Return ==> final(state).pending() == Pending::Nothing,
+        writev_started(*old(state), *final(state), bytes@, count as int, actions@),
 {
     let mut actions = Vec::new();
     // Negative lengths first: Linux rejects them before anything else.
@@ -880,50 +1064,97 @@ fn start_writev(state: &mut KernelState, bytes: &[u8], count: u64) -> (actions: 
             state.wf(),
             state.pending() == Pending::Nothing,
             state.blocked() == old(state).blocked(),
+            *state == *old(state),
             actions@.len() == 0,
+            forall|k: int| 0 <= k < i ==> #[trigger] iovec(bytes@, k).1 <= 0x7fff_ffff_ffff_ffff,
         decreases count - i,
     {
         if read_u64(bytes, (16 * i + 8) as usize) > 0x7fff_ffff_ffff_ffff {
             actions.push(Action::Return(-EINVAL));
+            proof {
+                assert(iovec(bytes@, i as int).1 > 0x7fff_ffff_ffff_ffff);
+                assert(actions@ =~= seq![Action::Return((-EINVAL) as i64)]);
+            }
             return actions;
         }
         i += 1;
     }
+    assert(!(exists|k: int| 0 <= k < count && #[trigger] iovec(bytes@, k).1 > 0x7fff_ffff_ffff_ffff));
     let mut segments: Vec<(u64, u64)> = Vec::new();
     let mut sum: u64 = 0;
     let mut i: u64 = 0;
-    while i < count
+    // Set when a segment after the first lies outside user space: it ends
+    // the list.
+    let mut stopped = false;
+    while i < count && !stopped
         invariant
             i <= count <= UIO_MAXIOV,
             bytes@.len() >= 16 * count,
             state.wf(),
             state.pending() == Pending::Nothing,
             state.blocked() == old(state).blocked(),
+            *state == *old(state),
             actions@.len() == 0,
             segments@.len() <= i,
             sum <= MAX_RW_COUNT,
             sum as int == total(segments@, 0, segments@.len() as int),
             segments_ok(segments@),
-        decreases count - i,
+            !(exists|k: int| 0 <= k < count && #[trigger] iovec(bytes@, k).1 > 0x7fff_ffff_ffff_ffff),
+            i > 0 ==> user_range(iovec(bytes@, 0).0, iovec(bytes@, 0).1),
+            stopped ==> i > 0,
+            segments@ + (if stopped { Seq::empty() } else { kept(bytes@, count as int, i as int, sum as int) }) == kept(
+                bytes@,
+                count as int,
+                0,
+                0,
+            ),
+        decreases count - i + (if stopped { 0int } else { 1int }),
     {
         let base = read_u64(bytes, (16 * i) as usize);
         let mut len = read_u64(bytes, (16 * i + 8) as usize);
+        proof {
+            assert(iovec(bytes@, i as int) == (base, len));
+        }
         if base > USER_LIMIT || len > USER_LIMIT - base {
             if i == 0 {
                 actions.push(Action::Return(-EFAULT));
+                assert(actions@ =~= seq![Action::Return((-EFAULT) as i64)]);
                 return actions;
             }
-            break;
+            proof {
+                assert(segments@ + Seq::<(u64, u64)>::empty() =~= segments@);
+            }
+            stopped = true;
+        } else {
+            let ghost before = segments@;
+            let ghost sum_before = sum as int;
+            if len > MAX_RW_COUNT - sum {
+                len = MAX_RW_COUNT - sum;
+            }
+            add_segment(&mut segments, base, len);
+            sum += len;
+            proof {
+                let rest = kept(bytes@, count as int, i + 1, sum as int);
+                if len > 0 {
+                    assert(before + (seq![(base, len)] + rest) =~= before.push((base, len)) + rest);
+                } else {
+                    assert(before + rest =~= segments@ + rest);
+                }
+                let _ = sum_before;
+            }
+            i += 1;
         }
-        if len > MAX_RW_COUNT - sum {
-            len = MAX_RW_COUNT - sum;
+    }
+    proof {
+        if !stopped {
+            assert(kept(bytes@, count as int, i as int, sum as int) == Seq::<(u64, u64)>::empty());
         }
-        add_segment(&mut segments, base, len);
-        sum += len;
-        i += 1;
+        assert(segments@ + Seq::<(u64, u64)>::empty() =~= segments@);
+        assert(segments@ == kept(bytes@, count as int, 0, 0));
     }
     if segments.len() == 0 {
         actions.push(Action::Return(0));
+        assert(actions@ =~= seq![Action::Return(0)]);
         return actions;
     }
     let first = segments[0];
@@ -933,6 +1164,7 @@ fn start_writev(state: &mut KernelState, bytes: &[u8], count: u64) -> (actions: 
     state.segments = segments;
     state.pending = Pending::WritevData { next: 0, done: 0 };
     actions.push(Action::CopyFromUser { address: first.0, len: first.1, to: Sink::Console });
+    assert(actions@ =~= seq![Action::CopyFromUser { address: first.0, len: first.1, to: Sink::Console }]);
     actions
 }
 
