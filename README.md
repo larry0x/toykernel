@@ -180,7 +180,7 @@ Each step is one pull request against `main` and passes `just ci`. Each step add
   - The command line read by Linux's rules: `init=` names the program; a word without `=` becomes an argument; `NAME=VALUE` becomes an environment variable unless `NAME` holds a `.`; everything after `--` becomes an argument.
   - The syscalls the C library and BusyBox make to start and to write: `brk`, anonymous `mmap`, which takes the lowest free addresses so that freed ones are reused, `munmap`, `set_tid_address`, `getuid`, `geteuid`, `getgid`, `getegid`, `setuid`, `setgid`, `rt_sigprocmask`, `writev`, and `ioctl`'s `TIOCGWINSZ`, which reports no rows and no columns, as Linux's serial console does. New pages are zeroed before user code sees them.
   - User access to the floating-point registers, and to the cache instructions Linux allows (`DC ZVA`, `CTR_EL0`, cleaning by address).
-  - BusyBox 1.37.0, statically linked against musl, built into the kernel as `/bin/busybox`, until step 4 brings a file system. Without `init=`, the kernel still runs step 2's test program.
+  - BusyBox 1.37.0, statically linked against musl, built into the kernel as `/bin/busybox`, until step 4b brings a file system. Without `init=`, the kernel still runs step 2's test program.
 - **Proofs:**
   - The ELF parser never reads outside the file. Every segment it accepts lies inside the file and inside user space, and no two share a page.
   - The loader maps each page to its own frame, and no page's copy runs past its frame or past the file.
@@ -219,10 +219,21 @@ Each step is one pull request against `main` and passes `just ci`. Each step add
 
 Prove that the MMU's four-level walk over the descriptors the HAL writes to the tables' frames equals `translate`. Step 3a's distinct table frames are what this proof needs.
 
-### Step 4: VFS, tmpfs, and file syscalls: BusyBox `ls` and `cat`
+### Step 4a: the file system's core: cpio, the tree, permissions, path resolution
 
-- **Delivers:** a cpio parser; tmpfs with directories, regular files, and symlinks; path resolution; file-descriptor tables; `openat`, `close`, `read`, `lseek`, `getdents64`, `newfstatat`, `fstat`, `statx`, `readlinkat`, `faccessat`, `getcwd`, `chdir`, `fcntl`, `dup3`; `/dev/console` (output only, for now); credentials and permission checks; `execve`'s path lookup through the VFS.
-- **Proofs:** path resolution terminates, returning `ELOOP` after 40 symlinks. `..` at `/` stays at `/`. `openat` returns the lowest unused descriptor. After `dup3(a, b)`, `b` refers to the same open file as `a`. The permission check matches the specification's owner, group, and other rule, and clearing permission bits never grants access. The directory tree stays acyclic. `getdents64` records decode back to the same entries. The cpio parser never reads out of bounds.
+- **Delivers:** a reader for cpio archives in the newc format; the file tree, filled from the archive, with directories, regular files, symlinks, and character devices; Linux's permission check; path resolution.
+- **Proofs:**
+  - The cpio reader reads at most `MAX_ENTRIES` entries, never reads past the archive's end, and every entry's name and data lie in the archive.
+  - The permission check computes the specification of Linux's `generic_permission`: the owner's bits for the owner, the group's for the group, the others' for everyone else; root may do anything but execute a file with no execute bit. Clearing permission bits never grants access.
+  - The tree's invariant: at most `MAX_INODES` inodes; every directory entry names an existing inode, with a name that is unique in its directory, not empty, at most `NAME_MAX` bytes, without `/` or a zero byte, and neither `.` nor `..`; every directory's parent is a directory one level shallower, the root being its own parent at depth 0, so following parents always reaches the root. Every regular file's data lies in the archive.
+  - Path resolution terminates, giving up with `ELOOP` after 40 symlinks, and returns only `ENOENT`, `EACCES`, `ENOTDIR`, `ENAMETOOLONG`, or `ELOOP` as errors; `ENAMETOOLONG` for a path of `PATH_MAX` bytes or more. The inode it returns exists, and is not a symlink when following. It is reached by a walk from the root (an absolute path) or the current directory (a relative one), of steps that each look up a name in a directory that grants search permission: `.` is the directory itself, `..` its parent (so `..` at `/` stays at `/`), any other name an entry of the directory. Each step starts where the step before ended, or, after a symlink, at the root or at the symlink's directory.
+  - Each step's errors are exactly Linux's, in Linux's order: `ENOTDIR` for a non-directory, then `EACCES` without search permission, then `ENAMETOOLONG` for a name over `NAME_MAX` bytes, then `ENOENT` when no entry has the name.
+- **Checks:** unit tests resolve absolute and relative paths, `.` and `..`, symlinks relative and absolute, followed or not, with a trailing `/`, chains of 40 and 41 symlinks, and each error; and build trees from bad archives. As controls, removing the search-permission check, continuing a relative symlink from the symlink instead of its directory, or adding an entry without checking its name is new, makes Verus reject the code.
+
+### Step 4b: file syscalls: BusyBox `ls` and `cat`
+
+- **Delivers:** file-descriptor tables; `openat`, `close`, `read`, `lseek`, `getdents64`, `newfstatat`, `fstat`, `statx`, `readlinkat`, `faccessat`, `getcwd`, `chdir`, `fcntl`, `dup3`; `/dev/console` (output only, for now); an initramfs built by Nix and embedded in the kernel; `execve`'s path lookup through the file tree.
+- **Proofs:** `openat` returns the lowest unused descriptor. After `dup3(a, b)`, `b` refers to the same open file as `a`. `getdents64` records decode back to the same entries. The descriptor table stays within its bound.
 - **Boot tests:** with `init=/bin/busybox ls /`, the output lists `bin`, `dev`, `etc`, `root`, `tmp`, one per line. With `init=/bin/busybox cat /etc/passwd`, the output contains `root:x:0:0:root:/root:/bin/sh`.
 - **Manual check:** run `just kernel-run init=/bin/busybox ls /`. It prints those five names, then the exit line.
 
@@ -264,7 +275,8 @@ Prove that the MMU's four-level walk over the descriptors the HAL writes to the 
 | 3: ELF loading and process start | done |
 | 3a: frame ownership and isolation | done |
 | 3b: full specifications | done |
-| 4: VFS, tmpfs, and file syscalls | not started |
+| 4a: the file system's core | done |
+| 4b: file syscalls | not started |
 | 5: terminal input | not started |
 | 6: processes | not started |
 | 7: interactive shell | not started |
