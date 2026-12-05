@@ -1037,13 +1037,11 @@ fn copied_in(state: &mut KernelState, bytes: &[u8]) -> (actions: Vec<Action>)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::{frames::FrameAllocator, paging::PageTables};
+    use crate::core::frames::FrameAllocator;
 
     /// A process with no memory mapped, and room for 32 frames.
     fn state() -> KernelState {
-        let mut frames = FrameAllocator::new(0x80000, 32);
-        let tables = PageTables::new(frames.alloc().unwrap());
-        KernelState::new(Memory::new(tables, frames, 0x56_2000).unwrap())
+        KernelState::new(Memory::new(FrameAllocator::new(0x80000, 32), 0x56_2000).unwrap())
     }
 
     fn syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> Vec<Action> {
@@ -1507,9 +1505,8 @@ mod tests {
     #[test]
     fn mapping_and_unmapping_in_a_loop_does_not_grow_the_tables() {
         // Room for 2 MiB of pages and their tables.
-        let mut frames = FrameAllocator::new(0x80000, 600);
-        let tables = PageTables::new(frames.alloc().unwrap());
-        let mut state = KernelState::new(Memory::new(tables, frames, 0x56_2000).unwrap());
+        let frames = FrameAllocator::new(0x80000, 600);
+        let mut state = KernelState::new(Memory::new(frames, 0x56_2000).unwrap());
         let rw = PROT_READ | PROT_WRITE;
         let anon = MAP_PRIVATE | MAP_ANONYMOUS;
         let mut counts = Vec::new();

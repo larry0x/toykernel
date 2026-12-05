@@ -121,6 +121,7 @@ impl FrameAllocator {
             final(self).frames() == old(self).frames(),
             match r {
                 Some(f) => old(self).frames().contains(f) && old(self).unallocated().contains(f)
+                    && !old(self).allocated().contains(f)
                     && final(self).allocated() == old(self).allocated().insert(f),
                 None => final(self).allocated() == old(self).allocated() && old(
                     self,
