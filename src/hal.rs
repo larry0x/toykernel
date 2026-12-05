@@ -321,15 +321,6 @@ pub fn syscall(number: u64, args: [u64; 6]) -> u64 {
                 Action::CopyFromUser {
                     address,
                     len,
-                    to: Sink::Console,
-                } => {
-                    next = Some(Event::Copied {
-                        len: copy_to_console(address, len),
-                    });
-                },
-                Action::CopyFromUser {
-                    address,
-                    len,
                     to: Sink::Kernel,
                 } => {
                     let mut bytes = vec![0u8; len as usize];
@@ -342,6 +333,7 @@ pub fn syscall(number: u64, args: [u64; 6]) -> u64 {
                         len: arch::write_user(address, &bytes) as u64,
                     });
                 },
+                Action::Console(bytes) => uart::send(&bytes),
                 Action::CopyFileToUser { address, at, len } => {
                     let bytes = &INITRAMFS[at..at + len as usize];
                     next = Some(Event::Copied {
@@ -369,24 +361,6 @@ pub fn syscall(number: u64, args: [u64; 6]) -> u64 {
         }
     }
     value.expect("the core returns from every syscall")
-}
-
-/// Copies `len` bytes of user memory from `address` to the serial terminal,
-/// and returns how many it copied before the first one user code may not
-/// read.
-fn copy_to_console(address: u64, len: u64) -> u64 {
-    let mut buffer = [0u8; 256];
-    let mut copied = 0;
-    while copied < len {
-        let chunk = (len - copied).min(buffer.len() as u64) as usize;
-        let got = arch::read_user(&mut buffer[..chunk], address + copied);
-        uart::write_bytes(&buffer[..got]);
-        copied += got as u64;
-        if got < chunk {
-            break;
-        }
-    }
-    copied
 }
 
 /// Zeroes frame `frame`, then writes `bytes` into it from byte `at`.

@@ -127,14 +127,16 @@ pub enum Event {
     CopiedIn { bytes: Vec<u8> },
 }
 
-/// Where the bytes of an [`Action::CopyFromUser`] go.
+/// Where the bytes of an [`Action::CopyFromUser`] go: back to the core,
+/// which the HAL reports with [`Event::CopiedIn`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sink {
-    /// The serial terminal; the HAL reports with [`Event::Copied`].
-    Console,
-    /// Back to the core; the HAL reports with [`Event::CopiedIn`].
     Kernel,
 }
+
+/// The most bytes a `write` or `writev` copies in at a time, to process
+/// them for the terminal.
+pub const CHUNK: u64 = 4096;
 
 /// Something for the HAL to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -145,6 +147,9 @@ pub enum Action {
     /// Copy `bytes` into user memory at `address`, stopping at the first
     /// byte user code could not write, then report with [`Event::Copied`].
     CopyToUser { address: u64, bytes: Vec<u8> },
+    /// Send `bytes` to the serial console, as they are: the terminal has
+    /// processed them.
+    Console(Vec<u8>),
     /// Copy the `len` bytes of the initramfs from `at` into user memory at
     /// `address`, the same way.
     CopyFileToUser { address: u64, at: usize, len: u64 },
@@ -165,14 +170,15 @@ pub enum Action {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pending {
     Nothing,
-    /// A `write` that asked for this many bytes.
-    Write { asked: u64 },
+    /// A `write` of `asked` bytes from `address`, `done` of them written.
+    Write { address: u64, asked: u64, done: u64 },
     /// A `writev` that asked for its `count` segments' addresses and
     /// lengths.
     WritevSegments { count: u64 },
     /// A `writev` writing its segments, which the state keeps: segment
-    /// `next` is being copied, and `done` bytes are written.
-    WritevData { next: usize, done: u64 },
+    /// `next` is being copied from offset `off`, and the segments before it
+    /// were written, `done` bytes.
+    WritevData { next: usize, off: u64, done: u64 },
     /// An `ioctl` writing a terminal's settings or window size, `size`
     /// bytes.
     IoctlOut { size: u64 },
@@ -245,15 +251,48 @@ pub open spec fn user_range(address: u64, len: u64) -> bool {
     address as int + len as int <= USER_LIMIT as int
 }
 
-/// What a `write` returns after its copy: the bytes copied, at most the
-/// bytes asked for; or `EFAULT` if it copied none.
-pub open spec fn write_result(asked: u64, copied: u64) -> i64 {
-    if copied == 0 {
-        (-EFAULT) as i64
-    } else if copied <= asked {
-        copied as i64
+/// The bytes the next copy of a `write` or `writev` asks for, of `left`.
+pub open spec fn chunk(left: u64) -> u64 {
+    if left <= CHUNK {
+        left
     } else {
-        asked as i64
+        CHUNK
+    }
+}
+
+/// Whether terminal `u` is `t` after writing `bytes`: the columns moved as
+/// [`tty::out`] says, sending `sent`, and nothing else changed.
+pub open spec fn wrote(t: Tty, u: Tty, bytes: Seq<u8>, sent: Seq<u8>) -> bool {
+    let (s, col, canon) = tty::out(t.settings(), t.column(), t.canon(), bytes);
+    &&& sent == s
+    &&& u.column() == col && u.canon() == canon
+    &&& u.settings() == t.settings() && u.window() == t.window() && u.line() == t.line() && u.lines() == t.lines()
+    &&& u.cooked() == t.cooked() && u.taken() == t.taken()
+}
+
+/// What the copy of the next `got` bytes of a `write` or `writev`, which
+/// asked for `want`, leads to, `total` bytes written: the console gets
+/// them, processed; then, after a short copy or at the end, the call
+/// returns the bytes written, or `EFAULT` if none were; otherwise the next
+/// copy, `next`, follows, with pending `then`.
+pub open spec fn wrote_chunk(
+    a: KernelState,
+    b: KernelState,
+    bytes: Seq<u8>,
+    got: int,
+    want: int,
+    total: int,
+    end: bool,
+    next: Action,
+    then: Pending,
+    actions: Seq<Action>,
+) -> bool {
+    &&& actions.len() == 2
+    &&& actions[0] matches Action::Console(sent) && wrote(a.tty(), b.tty(), bytes.take(got), sent@)
+    &&& if got < want || end {
+        actions[1] == Action::Return(if total == 0 { (-EFAULT) as i64 } else { total as i64 }) && b.pending() == Pending::Nothing
+    } else {
+        actions[1] == next && b.pending() == then
     }
 }
 
@@ -330,8 +369,8 @@ pub open spec fn writev_started(a: KernelState, b: KernelState, bytes: Seq<u8>, 
         Ok(segments) => if segments.len() == 0 {
             actions == seq![Action::Return(0)] && b.pending() == Pending::Nothing
         } else {
-            &&& actions == seq![Action::CopyFromUser { address: segments[0].0, len: segments[0].1, to: Sink::Console }]
-            &&& b.pending() == Pending::WritevData { next: 0, done: 0 }
+            &&& actions == seq![Action::CopyFromUser { address: segments[0].0, len: chunk(segments[0].1), to: Sink::Kernel }]
+            &&& b.pending() == Pending::WritevData { next: 0, off: 0, done: 0 }
             &&& b.segments() == segments
         },
     }
@@ -395,9 +434,11 @@ impl KernelState {
     pub closed spec fn wf(&self) -> bool {
         &&& self.memory.wf()
         &&& self.segments@.len() <= UIO_MAXIOV
-        &&& self.pending matches Pending::Write { asked } ==> asked <= MAX_RW_COUNT
+        &&& self.pending matches Pending::Write { address, asked, done } ==> asked <= MAX_RW_COUNT && done < asked
+            && user_range(address, asked)
         &&& self.pending matches Pending::WritevSegments { count } ==> 1 <= count <= UIO_MAXIOV
-        &&& self.pending matches Pending::WritevData { next, done } ==> writev_ok(self.segments@, next as int, done)
+        &&& self.pending matches Pending::WritevData { next, off, done } ==> writev_ok(self.segments@, next as int, done)
+            && off < self.segments@[next as int].1
         &&& self.tty.wf()
         &&& self.fs.wf()
         &&& self.fs.named_all()
@@ -725,8 +766,8 @@ pub open spec fn syscall_spec(a: KernelState, b: KernelState, number: u64, args:
             actions == seq![Action::Return(0)] && unchanged
         } else {
             let asked = if len <= MAX_RW_COUNT { len } else { MAX_RW_COUNT };
-            &&& actions == seq![Action::CopyFromUser { address, len: asked, to: Sink::Console }]
-            &&& b.pending() == Pending::Write { asked }
+            &&& actions == seq![Action::CopyFromUser { address, len: chunk(asked), to: Sink::Kernel }]
+            &&& b.pending() == Pending::Write { address, asked, done: 0 }
         }
     } else if number == SYS_WRITEV {
         let fd = args[0] & 0xffff_ffff;
@@ -1075,7 +1116,6 @@ pub open spec fn munmap_spec(a: Memory, b: Memory, args: [u64; 6], actions: Seq<
 /// What a reported copy does to the syscall waiting on it.
 pub open spec fn copied_spec(a: KernelState, b: KernelState, len: u64, actions: Seq<Action>) -> bool {
     match a.pending() {
-        Pending::Write { asked } => actions == seq![Action::Return(write_result(asked, len))] && b.pending() == Pending::Nothing,
         Pending::SigmaskOld => {
             &&& actions == seq![Action::Return(if len < 8 { (-EFAULT) as i64 } else { 0 })]
             &&& b.pending() == Pending::Nothing
@@ -1083,22 +1123,6 @@ pub open spec fn copied_spec(a: KernelState, b: KernelState, len: u64, actions: 
         Pending::IoctlOut { size } => {
             &&& actions == seq![Action::Return(if len < size { (-EFAULT) as i64 } else { 0 })]
             &&& b.pending() == Pending::Nothing
-        },
-        Pending::WritevData { next, done } => {
-            let segments = a.segments();
-            let asked = segments[next as int].1;
-            let written = if len <= asked { len } else { asked };
-            if written < asked || next + 1 == segments.len() {
-                // A short copy, or the last segment: the bytes written so
-                // far, or EFAULT if none were.
-                let result = if done + written == 0 { (-EFAULT) as i64 } else { (done + written) as i64 };
-                actions == seq![Action::Return(result)] && b.pending() == Pending::Nothing
-            } else {
-                let following = segments[next + 1];
-                &&& actions == seq![Action::CopyFromUser { address: following.0, len: following.1, to: Sink::Console }]
-                &&& b.pending() == Pending::WritevData { next: (next + 1) as usize, done: (done + written) as u64 }
-                &&& b.segments() == segments
-            }
         },
         Pending::StatOut => {
             &&& actions == seq![Action::Return(if len < STAT_SIZE { (-EFAULT) as i64 } else { 0 })]
@@ -1159,6 +1183,61 @@ pub open spec fn copied_in_spec(a: KernelState, b: KernelState, bytes: Seq<u8>, 
         Pending::OpenPath { dirfd, flags, .. } => open_done_spec(a, b, dirfd, flags, bytes, actions),
         Pending::StatPath { dirfd, flags, buf, .. } => stat_done_spec(a, b, dirfd, flags, buf, bytes, actions),
         Pending::PathFor { call, .. } => path_done_spec(a, b, call, bytes, actions),
+        Pending::Write { address, asked, done } => {
+            let want = chunk((asked - done) as u64) as int;
+            let got = if bytes.len() < want { bytes.len() as int } else { want };
+            let total = done + got;
+            wrote_chunk(
+                a,
+                b,
+                bytes,
+                got,
+                want,
+                total,
+                total == asked,
+                Action::CopyFromUser { address: (address + total) as u64, len: chunk((asked - total) as u64), to: Sink::Kernel },
+                Pending::Write { address, asked, done: total as u64 },
+                actions,
+            )
+        },
+        Pending::WritevData { next, off, done } => {
+            let segments = a.segments();
+            let segment = segments[next as int];
+            let want = chunk((segment.1 - off) as u64) as int;
+            let got = if bytes.len() < want { bytes.len() as int } else { want };
+            let total = done + off + got;
+            let off2 = off + got;
+            let last = next + 1 == segments.len();
+            &&& b.segments() == segments
+            &&& if off2 < segment.1 {
+                wrote_chunk(
+                    a,
+                    b,
+                    bytes,
+                    got,
+                    want,
+                    total,
+                    false,
+                    Action::CopyFromUser { address: (segment.0 + off2) as u64, len: chunk((segment.1 - off2) as u64), to: Sink::Kernel },
+                    Pending::WritevData { next, off: off2 as u64, done },
+                    actions,
+                )
+            } else {
+                let following = if last { segment } else { segments[next + 1] };
+                wrote_chunk(
+                    a,
+                    b,
+                    bytes,
+                    got,
+                    want,
+                    total,
+                    last,
+                    Action::CopyFromUser { address: following.0, len: chunk(following.1), to: Sink::Kernel },
+                    Pending::WritevData { next: (next + 1) as usize, off: 0, done: total as u64 },
+                    actions,
+                )
+            }
+        },
         Pending::TermiosIn { flush } => {
             let t = a.tty();
             let u = b.tty();
@@ -1218,9 +1297,11 @@ pub open spec fn same_fs(a: KernelState, b: KernelState) -> bool {
 }
 
 /// Whether `event`, with `a` waiting on what it was, may change the
-/// terminal: new settings or a new window size arriving.
+/// terminal: new settings or a new window size arriving, or bytes to
+/// write.
 pub open spec fn changes_tty(a: KernelState, event: Event) -> bool {
-    event is CopiedIn && (a.pending() is TermiosIn || a.pending() is WinsizeIn)
+    event is CopiedIn && (a.pending() is TermiosIn || a.pending() is WinsizeIn || a.pending() is Write
+        || a.pending() is WritevData)
 }
 
 /// Whether `event`, with `a` waiting on what it was, may change the current
@@ -1277,8 +1358,8 @@ fn syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> (actions: Ve
             actions.push(Action::Return(0));
         } else {
             let asked = if len <= MAX_RW_COUNT { len } else { MAX_RW_COUNT };
-            state.pending = Pending::Write { asked };
-            actions.push(Action::CopyFromUser { address, len: asked, to: Sink::Console });
+            state.pending = Pending::Write { address, asked, done: 0 };
+            actions.push(Action::CopyFromUser { address, len: if asked <= CHUNK { asked } else { CHUNK }, to: Sink::Kernel });
         }
     } else if number == SYS_WRITEV {
         let fd = args[0] & 0xffff_ffff;
@@ -1917,9 +1998,10 @@ fn start_writev(state: &mut KernelState, bytes: &[u8], count: u64) -> (actions: 
         assert(writev_ok(segments@, 0, 0));
     }
     state.segments = segments;
-    state.pending = Pending::WritevData { next: 0, done: 0 };
-    actions.push(Action::CopyFromUser { address: first.0, len: first.1, to: Sink::Console });
-    assert(actions@ =~= seq![Action::CopyFromUser { address: first.0, len: first.1, to: Sink::Console }]);
+    state.pending = Pending::WritevData { next: 0, off: 0, done: 0 };
+    let len = if first.1 <= CHUNK { first.1 } else { CHUNK };
+    actions.push(Action::CopyFromUser { address: first.0, len, to: Sink::Kernel });
+    assert(actions@ =~= seq![Action::CopyFromUser { address: first.0, len, to: Sink::Kernel }]);
     actions
 }
 
@@ -1935,17 +2017,6 @@ fn copied(state: &mut KernelState, len: u64) -> (actions: Vec<Action>)
 {
     let mut actions = Vec::new();
     match state.pending {
-        Pending::Write { asked } => {
-            state.pending = Pending::Nothing;
-            let result = if len == 0 {
-                -EFAULT
-            } else if len <= asked {
-                len as i64
-            } else {
-                asked as i64
-            };
-            actions.push(Action::Return(result));
-        },
         Pending::SigmaskOld => {
             state.pending = Pending::Nothing;
             actions.push(Action::Return(if len < 8 { -EFAULT } else { 0 }));
@@ -1953,23 +2024,6 @@ fn copied(state: &mut KernelState, len: u64) -> (actions: Vec<Action>)
         Pending::IoctlOut { size } => {
             state.pending = Pending::Nothing;
             actions.push(Action::Return(if len < size { -EFAULT } else { 0 }));
-        },
-        Pending::WritevData { next, done } => {
-            let asked = state.segments[next].1;
-            let written = if len <= asked { len } else { asked };
-            proof {
-                lemma_total_split(state.segments@, next as int, state.segments@.len() as int);
-                lemma_total_nonnegative(state.segments@, next as int + 1, state.segments@.len() as int);
-            }
-            if written < asked || next + 1 == state.segments.len() {
-                state.pending = Pending::Nothing;
-                let total = done + written;
-                actions.push(Action::Return(if total == 0 { -EFAULT } else { total as i64 }));
-            } else {
-                let following = state.segments[next + 1];
-                state.pending = Pending::WritevData { next: next + 1, done: done + written };
-                actions.push(Action::CopyFromUser { address: following.0, len: following.1, to: Sink::Console });
-            }
         },
         Pending::StatOut => {
             state.pending = Pending::Nothing;
@@ -2006,6 +2060,95 @@ fn copied(state: &mut KernelState, len: u64) -> (actions: Vec<Action>)
     }
     proof {
         assert(actions@ =~= actions@);
+    }
+    actions
+}
+
+/// Sends the first `got` bytes of `bytes` to the console, processed by the
+/// terminal.
+fn send(state: &mut KernelState, bytes: &[u8], got: usize) -> (r: Action)
+    requires
+        old(state).wf(),
+        got <= bytes@.len(),
+    ensures
+        final(state).wf(),
+        same_tree(*old(state), *final(state)),
+        final(state).files() == old(state).files(),
+        final(state).pending() == old(state).pending(),
+        final(state).segments() == old(state).segments(),
+        r matches Action::Console(sent) && wrote(old(state).tty(), final(state).tty(), bytes@.take(got as int), sent@),
+{
+    let chunk = slice_prefix(bytes, got);
+    Action::Console(state.tty.output(chunk.as_slice()))
+}
+
+/// Carries on a `write` of `asked` bytes from `address`, `done` written,
+/// now that the next of them are copied in as `bytes`.
+fn write_done(state: &mut KernelState, bytes: &[u8], address: u64, asked: u64, done: u64) -> (actions: Vec<Action>)
+    requires
+        old(state).wf(),
+        old(state).pending() == (Pending::Write { address, asked, done }),
+    ensures
+        final(state).wf(),
+        same_tree(*old(state), *final(state)),
+        final(state).files() == old(state).files(),
+        copied_in_spec(*old(state), *final(state), bytes@, actions@),
+{
+    let want = if asked - done <= CHUNK { asked - done } else { CHUNK };
+    let got = if (bytes.len() as u64) < want { bytes.len() as u64 } else { want };
+    let mut actions = Vec::new();
+    actions.push(send(state, bytes, got as usize));
+    let total = done + got;
+    if got < want || total == asked {
+        state.pending = Pending::Nothing;
+        actions.push(Action::Return(if total == 0 { -EFAULT } else { total as i64 }));
+    } else {
+        let left = asked - total;
+        state.pending = Pending::Write { address, asked, done: total };
+        actions.push(Action::CopyFromUser { address: address + total, len: if left <= CHUNK { left } else { CHUNK }, to: Sink::Kernel });
+    }
+    actions
+}
+
+/// Carries on a `writev` at segment `next`, offset `off`, the segments
+/// before it written, `done` bytes, now that the next bytes are copied in
+/// as `bytes`.
+fn writev_done(state: &mut KernelState, bytes: &[u8], next: usize, off: u64, done: u64) -> (actions: Vec<Action>)
+    requires
+        old(state).wf(),
+        old(state).pending() == (Pending::WritevData { next, off, done }),
+    ensures
+        final(state).wf(),
+        same_tree(*old(state), *final(state)),
+        final(state).files() == old(state).files(),
+        copied_in_spec(*old(state), *final(state), bytes@, actions@),
+{
+    let segment = state.segments[next];
+    let want = if segment.1 - off <= CHUNK { segment.1 - off } else { CHUNK };
+    let got = if (bytes.len() as u64) < want { bytes.len() as u64 } else { want };
+    proof {
+        lemma_total_split(state.segments@, next as int, state.segments@.len() as int);
+        lemma_total_nonnegative(state.segments@, next as int + 1, state.segments@.len() as int);
+    }
+    let mut actions = Vec::new();
+    actions.push(send(state, bytes, got as usize));
+    let total = done + off + got;
+    let off2 = off + got;
+    let last = next + 1 == state.segments.len();
+    if got < want {
+        state.pending = Pending::Nothing;
+        actions.push(Action::Return(if total == 0 { -EFAULT } else { total as i64 }));
+    } else if off2 < segment.1 {
+        let left = segment.1 - off2;
+        state.pending = Pending::WritevData { next, off: off2, done };
+        actions.push(Action::CopyFromUser { address: segment.0 + off2, len: if left <= CHUNK { left } else { CHUNK }, to: Sink::Kernel });
+    } else if last {
+        state.pending = Pending::Nothing;
+        actions.push(Action::Return(if total == 0 { -EFAULT } else { total as i64 }));
+    } else {
+        let following = state.segments[next + 1];
+        state.pending = Pending::WritevData { next: next + 1, off: 0, done: total };
+        actions.push(Action::CopyFromUser { address: following.0, len: if following.1 <= CHUNK { following.1 } else { CHUNK }, to: Sink::Kernel });
     }
     actions
 }
@@ -2282,15 +2425,20 @@ fn copied_in(state: &mut KernelState, bytes: &[u8]) -> (actions: Vec<Action>)
             state,
         ).cwd(),
         !(old(state).pending() is OpenPath) ==> final(state).files() == old(state).files(),
-        !(old(state).pending() is TermiosIn || old(state).pending() is WinsizeIn) ==> final(state).tty() == old(
-            state,
-        ).tty(),
+        !(old(state).pending() is TermiosIn || old(state).pending() is WinsizeIn || old(state).pending() is Write
+            || old(state).pending() is WritevData) ==> final(state).tty() == old(state).tty(),
         copied_in_spec(*old(state), *final(state), bytes@, actions@),
 {
     let mut actions = Vec::new();
     if let Pending::OpenPath { dirfd, flags, .. } = state.pending {
         state.pending = Pending::Nothing;
         return open_done(state, dirfd, flags, bytes);
+    }
+    if let Pending::Write { address, asked, done } = state.pending {
+        return write_done(state, bytes, address, asked, done);
+    }
+    if let Pending::WritevData { next, off, done } = state.pending {
+        return writev_done(state, bytes, next, off, done);
     }
     if let Pending::TermiosIn { flush } = state.pending {
         state.pending = Pending::Nothing;
@@ -2446,20 +2594,28 @@ mod tests {
     }
 
     #[test]
-    fn write_copies_then_returns_what_was_copied() {
+    fn write_copies_in_then_sends_the_processed_bytes() {
         let mut state = state();
-        let actions = syscall(&mut state, SYS_WRITE, [1, 0x1000, 15, 0, 0, 0]);
         assert_eq!(
-            actions,
+            syscall(&mut state, SYS_WRITE, [1, 0x1000, 15, 0, 0, 0]),
             [Action::CopyFromUser {
                 address: 0x1000,
                 len: 15,
-                to: Sink::Console
+                to: Sink::Kernel
             }]
         );
+        // The terminal sends each newline as a carriage return and a newline.
         assert_eq!(
-            step(&mut state, Event::Copied { len: 15 }),
-            [Action::Return(15)]
+            step(
+                &mut state,
+                Event::CopiedIn {
+                    bytes: b"hello, world!\n\n".to_vec()
+                }
+            ),
+            [
+                Action::Console(b"hello, world!\r\n\r\n".to_vec()),
+                Action::Return(15)
+            ]
         );
     }
 
@@ -2468,13 +2624,18 @@ mod tests {
         let mut state = state();
         syscall(&mut state, SYS_WRITE, [1, 0x1000, 8, 0, 0, 0]);
         assert_eq!(
-            step(&mut state, Event::Copied { len: 3 }),
-            [Action::Return(3)]
+            step(
+                &mut state,
+                Event::CopiedIn {
+                    bytes: b"abc".to_vec()
+                }
+            ),
+            [Action::Console(b"abc".to_vec()), Action::Return(3)]
         );
         syscall(&mut state, SYS_WRITE, [1, 0x1000, 8, 0, 0, 0]);
         assert_eq!(
-            step(&mut state, Event::Copied { len: 0 }),
-            [Action::Return(-EFAULT)]
+            step(&mut state, Event::CopiedIn { bytes: vec![] }),
+            [Action::Console(vec![]), Action::Return(-EFAULT)]
         );
     }
 
@@ -2511,15 +2672,40 @@ mod tests {
     }
 
     #[test]
-    fn write_moves_at_most_max_rw_count() {
+    fn write_copies_in_chunks() {
         let mut state = state();
         assert_eq!(
-            syscall(&mut state, SYS_WRITE, [1, 0, 1 << 40, 0, 0, 0]),
+            syscall(&mut state, SYS_WRITE, [1, 0x1000, 5000, 0, 0, 0]),
             [Action::CopyFromUser {
-                address: 0,
-                len: MAX_RW_COUNT,
-                to: Sink::Console
+                address: 0x1000,
+                len: CHUNK,
+                to: Sink::Kernel
             }]
+        );
+        assert_eq!(
+            step(
+                &mut state,
+                Event::CopiedIn {
+                    bytes: vec![b'a'; 4096]
+                }
+            ),
+            [
+                Action::Console(vec![b'a'; 4096]),
+                Action::CopyFromUser {
+                    address: 0x1000 + 4096,
+                    len: 904,
+                    to: Sink::Kernel
+                }
+            ]
+        );
+        assert_eq!(
+            step(
+                &mut state,
+                Event::CopiedIn {
+                    bytes: vec![b'b'; 904]
+                }
+            ),
+            [Action::Console(vec![b'b'; 904]), Action::Return(5000)]
         );
     }
 
@@ -2759,20 +2945,33 @@ mod tests {
             [Action::CopyFromUser {
                 address: 0x2000,
                 len: 5,
-                to: Sink::Console
+                to: Sink::Kernel
             }]
         );
         assert_eq!(
-            step(&mut state, Event::Copied { len: 5 }),
-            [Action::CopyFromUser {
-                address: 0x4000,
-                len: 7,
-                to: Sink::Console
-            }]
+            step(
+                &mut state,
+                Event::CopiedIn {
+                    bytes: b"hello".to_vec()
+                }
+            ),
+            [
+                Action::Console(b"hello".to_vec()),
+                Action::CopyFromUser {
+                    address: 0x4000,
+                    len: 7,
+                    to: Sink::Kernel
+                }
+            ]
         );
         assert_eq!(
-            step(&mut state, Event::Copied { len: 7 }),
-            [Action::Return(12)]
+            step(
+                &mut state,
+                Event::CopiedIn {
+                    bytes: b" world\n".to_vec()
+                }
+            ),
+            [Action::Console(b" world\r\n".to_vec()), Action::Return(12)]
         );
     }
 
@@ -2787,8 +2986,13 @@ mod tests {
             },
         );
         assert_eq!(
-            step(&mut state, Event::Copied { len: 2 }),
-            [Action::Return(2)]
+            step(
+                &mut state,
+                Event::CopiedIn {
+                    bytes: b"ab".to_vec()
+                }
+            ),
+            [Action::Console(b"ab".to_vec()), Action::Return(2)]
         );
         syscall(&mut state, SYS_WRITEV, [1, 0x1000, 1, 0, 0, 0]);
         step(
@@ -2798,8 +3002,8 @@ mod tests {
             },
         );
         assert_eq!(
-            step(&mut state, Event::Copied { len: 0 }),
-            [Action::Return(-EFAULT)]
+            step(&mut state, Event::CopiedIn { bytes: vec![] }),
+            [Action::Console(vec![]), Action::Return(-EFAULT)]
         );
     }
 
@@ -2860,12 +3064,17 @@ mod tests {
             [Action::CopyFromUser {
                 address: 0x2000,
                 len: 3,
-                to: Sink::Console
+                to: Sink::Kernel
             }]
         );
         assert_eq!(
-            step(&mut state, Event::Copied { len: 3 }),
-            [Action::Return(3)]
+            step(
+                &mut state,
+                Event::CopiedIn {
+                    bytes: b"abc".to_vec()
+                }
+            ),
+            [Action::Console(b"abc".to_vec()), Action::Return(3)]
         );
         // A short iovec array.
         syscall(&mut state, SYS_WRITEV, [1, 0x1000, 2, 0, 0, 0]);
