@@ -242,10 +242,16 @@ Prove that the MMU's four-level walk over the descriptors the HAL writes to the 
 
 ### Step 4c: file descriptors, `open`, `read`: BusyBox `cat`
 
-- **Delivers:** the file system and a file-descriptor table in the core's state; `openat`, `close`, `read`, `lseek`, `dup3`, `fcntl`; `write` and `writev` through the descriptor table; `/dev/console` (output only, for now).
-- **Proofs:** `openat` returns the lowest unused descriptor. After `dup3(a, b)`, `b` refers to the same open file as `a`. A `read` returns bytes of the file from its offset, at most the bytes asked for, and moves the offset by as many. The descriptor table stays within its bound.
-- **Boot test:** with `init=/bin/cat /etc/passwd`, the output contains `root:x:0:0:root:/root:/bin/sh`.
-- **Manual check:** run `just kernel-run init=/bin/cat /etc/passwd`. It prints that line, then the exit line.
+- **Delivers:** the file tree, the initramfs's length, a file-descriptor table, and a current directory in the core's state; init starts with `/dev/console` open for reading and writing on descriptors 0 to 2, as Linux opens it. `openat`, `close`, `read`, `lseek`, `dup`, `dup3`, and `fcntl` (`F_DUPFD`, `F_DUPFD_CLOEXEC`, `F_GETFD`, `F_SETFD`, `F_GETFL`, `F_SETFL`); `write`, `writev`, and `ioctl` through the descriptor table. A new action copies file data from the initramfs to user memory, so it never passes through the core.
+- **Proofs:**
+  - The descriptor table: both tables have 1,024 slots; every open descriptor refers to an open file, and every open file has a descriptor referring to it, so closing the last one frees it. Opening takes the lowest closed descriptor, and `F_DUPFD` the lowest from its minimum. After `dup3(a, b)`, `b` refers to the open file `a` does, sharing its offset. Each operation changes no other descriptor, and every failure changes nothing.
+  - `openat` copies in the path, up to `PATH_MAX` bytes: `EFAULT` without a zero byte before a fault, `ENAMETOOLONG` without one in `PATH_MAX` bytes, `ENOENT` for an empty path. Then `EMFILE` with every descriptor open; then, for a relative path, `dirfd` must be `AT_FDCWD` (`EBADF`) or a directory (`ENOTDIR`). On success, a walk of the path's components (step 4a's `resolved`) reaches the inode, Linux's checks accept it in Linux's order (`EEXIST`, `EISDIR`, `ENOTDIR`, `ELOOP`, `EROFS`, `EACCES`, `ENXIO`), and it is open on the lowest closed descriptor, at offset 0.
+  - `read` returns `EBADF`, `EFAULT`, or `EISDIR` as Linux does; otherwise it copies the file's bytes from the open file's offset: at most the bytes asked, at most `MAX_RW_COUNT`, none past the end. After the copy, it returns the bytes copied and sets the offset past them, from where the read started, as Linux does; `EFAULT` if none were copied.
+  - `lseek` sets the offset from the start, the current offset, or the end; `ESPIPE` on the console; `EINVAL` for a negative result or a bad base.
+  - Only the console is ever open for writing, so `write` and `writev` reach the console only.
+- **Boot tests:** with `init=/bin/cat /etc/passwd /etc/group`, the output contains both files, then `toykernel: init exited with status 0`. With `init=/bin/cat /etc/nope`, it contains `cat: can't open '/etc/nope': No such file or directory`, and the exit status is 1.
+- **Checks:** unit tests open, read, seek, and close a file, and check each refusal of `openat`, `dup3`, and `fcntl`. As controls, copying from the file's start instead of its offset, leaving the offset after a read, skipping `openat`'s permission check, or letting `write` use a descriptor open only for reading, makes Verus reject the code.
+- **Manual check:** run `just kernel-run init=/bin/cat /etc/passwd`. It prints `root:x:0:0:root:/root:/bin/sh`, then the exit line.
 
 ### Step 4d: directories and metadata: BusyBox `ls`
 
@@ -294,7 +300,7 @@ Prove that the MMU's four-level walk over the descriptors the HAL writes to the 
 | 3b: full specifications | done |
 | 4a: the file system's core | done |
 | 4b: the initramfs | done |
-| 4c: file descriptors, `open`, `read` | not started |
+| 4c: file descriptors, `open`, `read` | done |
 | 4d: directories and metadata | not started |
 | 5: terminal input | not started |
 | 6: processes | not started |
