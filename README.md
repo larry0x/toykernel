@@ -253,12 +253,23 @@ Prove that the MMU's four-level walk over the descriptors the HAL writes to the 
 - **Checks:** unit tests open, read, seek, and close a file, and check each refusal of `openat`, `dup3`, and `fcntl`. As controls, copying from the file's start instead of its offset, leaving the offset after a read, skipping `openat`'s permission check, or letting `write` use a descriptor open only for reading, makes Verus reject the code.
 - **Manual check:** run `just kernel-run init=/bin/cat /etc/passwd`. It prints `root:x:0:0:root:/root:/bin/sh`, then the exit line.
 
-### Step 4d: directories and metadata: BusyBox `ls`
+### Step 4d: metadata and directories: BusyBox `ls`
 
-- **Delivers:** `getdents64`, `newfstatat`, `fstat`, `statx`, `readlinkat`, `faccessat`, `getcwd`, `chdir`.
-- **Proofs:** `getdents64` records decode back to the directory's entries, each once. `stat` reports the inode's mode, owner, size, and device numbers. `getcwd` returns a path that resolves back to the current directory.
-- **Boot test:** with `init=/bin/ls /`, the output lists `bin`, `dev`, `etc`, `root`, `tmp`, one per line.
-- **Manual check:** run `just kernel-run init=/bin/ls /`. It prints those five names, then the exit line.
+- **Delivers:** `fstat`, `newfstatat`, and `getdents64`; `file::lookup`, which the `*at` syscalls share: `dirfd` for a relative path, `AT_EMPTY_PATH` for `dirfd` itself, and `AT_SYMLINK_NOFOLLOW`. `stat` reports tmpfs's link counts (2 plus the subdirectories, for a directory) and directory sizes (20 bytes per entry, with `.` and `..`), inode numbers from 1 at the root, and times 0, as the archive has them.
+- **Proofs:**
+  - `stat` produces exactly `stat_bytes`: the 128 bytes of aarch64's `struct stat`, field by field.
+  - `getdents64` produces exactly `dents`: from the open file's position, the records of `.`, `..`, then the directory's entries in the order they were added, each whole, each with its inode number, the position after it, its length (a multiple of 8), its type, and its name with a zero byte, until the next would not fit. It returns `EINVAL` when the first does not fit, 0 at the end, and `ENOTDIR` for a file. The offset moves past the records only once their copy completes; a short copy is `EFAULT` and leaves it.
+  - `newfstatat` copies in its path as `openat` does; `ENOENT` for an empty one unless `AT_EMPTY_PATH`; `EINVAL` for another flag; then `file::lookup`: `EBADF` or `ENOTDIR` for `dirfd`, or a walk of the path's components (step 4a's `resolved`), following a final symlink unless `AT_SYMLINK_NOFOLLOW`. A short copy of the record is `EFAULT`.
+- **Boot tests:** with `init=/bin/ls /`, the output lists `bin   dev   etc   root  tmp`. With `init=/bin/ls -l /etc`, it lists `group` and `passwd`, mode `-rw-r--r--`, owned by `root`, of 10 and 30 bytes. With `init=/bin/ls -la /dev`, it lists `console` as `crw-------`, device `5,   1`, and `..` with 7 links.
+- **Checks:** unit tests decode `stat` records and `getdents64` records independently, from Linux's layouts, including a buffer that holds two records at a time, which lists each entry once; and check each error. As controls, writing the group where the owner goes, giving a record the wrong next position, listing the entries of other directories, or moving the offset after a short copy, makes Verus reject the code.
+- **Manual check:** run `just kernel-run init=/bin/ls -l /etc`. It lists `group` and `passwd`, then the exit line.
+
+### Step 4e: the current directory and symlinks: BusyBox `pwd`
+
+- **Delivers:** `getcwd`, `chdir`, `readlinkat`, and `faccessat`.
+- **Proofs:** `getcwd` returns a path whose components lead from the root to the current directory, entry by entry. `chdir` changes the current directory only to a directory that path resolution reaches. `readlinkat` returns a symlink's target, cut to the buffer's size.
+- **Boot tests:** with `init=/bin/pwd`, the output is `/`. With `init=/bin/ls -l /bin`, each applet's symlink shows `-> busybox`.
+- **Manual check:** run `just kernel-run init=/bin/ls -l /bin`. It lists `busybox` and its symlinks, then the exit line.
 
 ### Step 5: terminal input: interrupts, line discipline, blocking
 
@@ -301,7 +312,8 @@ Prove that the MMU's four-level walk over the descriptors the HAL writes to the 
 | 4a: the file system's core | done |
 | 4b: the initramfs | done |
 | 4c: file descriptors, `open`, `read` | done |
-| 4d: directories and metadata | not started |
+| 4d: metadata and directories | done |
+| 4e: the current directory and symlinks | not started |
 | 5: terminal input | not started |
 | 6: processes | not started |
 | 7: interactive shell | not started |
