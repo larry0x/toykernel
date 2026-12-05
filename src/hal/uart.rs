@@ -33,16 +33,17 @@ pub fn enable_receive() {
     unsafe { ptr::write_volatile((BASE + IMSC) as *mut u32, RECEIVE) };
 }
 
-/// The bytes received so far, which empties the receive FIFO and clears the
-/// receive interrupts.
+/// The bytes received so far, which empties the receive FIFO. The receive
+/// interrupts are cleared first: a byte that arrives after the FIFO looks
+/// empty raises them again, so waiting for it with `wfi` cannot miss it.
 pub fn take_input() -> alloc::vec::Vec<u8> {
     let mut bytes = alloc::vec::Vec::new();
     // SAFETY: as in `write_byte`.
     unsafe {
+        ptr::write_volatile((BASE + ICR) as *mut u32, RECEIVE);
         while ptr::read_volatile((BASE + FR) as *const u32) & FR_RXFE == 0 {
             bytes.push(ptr::read_volatile((BASE + DR) as *const u32) as u8);
         }
-        ptr::write_volatile((BASE + ICR) as *mut u32, RECEIVE);
     }
     bytes
 }
