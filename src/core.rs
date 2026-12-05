@@ -52,3 +52,4 @@ pub mod paging;
 pub mod perm;
 pub mod process;
 pub mod stack;
+pub mod tty;
