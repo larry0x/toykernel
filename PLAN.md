@@ -166,10 +166,14 @@ Prove that the MMU's four-level walk over the descriptors the HAL writes to the 
 
 ### Step 5c: terminal input: interrupts and blocking
 
-- **Delivers:** the GICv3 driver; PL011 receive interrupts; an input event that feeds typed bytes to the console's `Tty`, echoing them; blocking `read` on the console, using the block and wake actions; an idle loop that waits with `wfi`; the boot-test harness typing into QEMU.
-- **Proofs:** a blocked process does not run until woken. A read of the console returns what `Tty::read` gives, once a line is complete.
-- **Boot test:** with `init=/bin/busybox cat`, typing `abc` then Enter shows `abc` twice: once as echo, once from `cat`. Typing `^D` makes `cat` exit, then `toykernel: init exited with status 0`.
-- **Manual check:** run `just kernel-run init=/bin/busybox cat`. Type `hello`, press Enter, and check that `hello` appears twice. Press `Ctrl-D`, and check for the exit line.
+- **Delivers:** the GICv3 driver: the distributor, the redistributor, and the CPU interface through system registers, with the kernel's page tables mapping the GIC's registers as device memory; PL011 receive interrupts; user code running with IRQs unmasked, and an IRQ path from user space; an input event, `Input`, that feeds typed bytes to the console's `Tty`, which echoes them; blocking `read` on the console, with a new action, `Block`, during which the HAL waits with `wfi`; the boot-test harness typing into QEMU.
+- **Proofs:**
+  - `Input` does what `tty::type_bytes` says: each byte cooked, its echo processed for output, and the echo sent to the console.
+  - A `read` of the console takes up to the bytes asked from the oldest completed line, at most that line; an end of file returns 0. Without a completed line, it returns `Block` and waits: no input returns from it until one completes a line, and then it gets exactly the bytes the terminal gives.
+  - The kernel's page tables map every frame of the GIC's registers as device memory, as they map the UART's.
+- **Boot tests:** with `init=/bin/cat`, typing `abc`, Enter, and `^D` shows `abc` twice, as echo and from `cat`, then `toykernel: init exited with status 0`. Typing `abx`, DEL, `c`, and Enter echoes the erase as backspace, space, backspace, and `cat` writes `abc`.
+- **Checks:** unit tests block a read and complete it with typed bytes, type ahead of a read, read a line in pieces, and end a file. As controls, a blocked read staying blocked though a line is complete, or a read without a line returning end of file instead of blocking, makes Verus reject the code.
+- **Manual check:** run `just kernel-run init=/bin/cat`. Type `hello`, press Enter, and check that `hello` appears twice. Press `Ctrl-D`, and check for the exit line.
 
 ### Step 6: processes: timer, scheduler, `fork`, `execve`, `wait4`
 
@@ -209,7 +213,7 @@ Prove that the MMU's four-level walk over the descriptors the HAL writes to the 
 | 4e: the current directory and symlinks | done |
 | 5a: the terminal's core | done |
 | 5b: console output through the terminal | done |
-| 5c: terminal input | not started |
+| 5c: terminal input | done |
 | 6: processes | not started |
 | 7: interactive shell | not started |
 | 8: target utilities and differential testing | not started |

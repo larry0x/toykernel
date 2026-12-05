@@ -694,6 +694,35 @@ pub fn winsize_from_bytes(b: &[u8]) -> (r: (u16, u16, u16, u16))
     r
 }
 
+/// A terminal's state, as typing changes it: the output column, the column
+/// where the input line began, the line being edited, and the completed
+/// lines.
+pub type Typing = (u32, u32, Seq<u8>, Seq<Seq<u8>>);
+
+/// What typing byte `c` does to `s`, with settings `t`, and the bytes it
+/// echoes: [`cook`], then [`out`] of the echo.
+pub open spec fn type_byte(t: Termios, s: Typing, c: u8) -> (Typing, Seq<u8>) {
+    let (col, canon, line, lines) = s;
+    let (line2, lines2, e, start) = cook(t, canon, line, lines, c);
+    let canon1 = if start { col } else { canon };
+    let (sent, col2, canon2) = out(t, col, canon1, e);
+    ((col2, canon2, line2, lines2), sent)
+}
+
+/// What typing `bytes`, one after another, does to `s`, and everything it
+/// echoes.
+pub open spec fn type_bytes(t: Termios, s: Typing, bytes: Seq<u8>) -> (Typing, Seq<u8>)
+    decreases bytes.len(),
+{
+    if bytes.len() == 0 {
+        (s, Seq::empty())
+    } else {
+        let (s1, e1) = type_bytes(t, s, bytes.drop_last());
+        let (s2, e2) = type_byte(t, s1, bytes.last());
+        (s2, e1 + e2)
+    }
+}
+
 /// A terminal: its settings and window size, the line being edited, and
 /// the completed lines, oldest first.
 pub struct Tty {
@@ -732,6 +761,11 @@ impl Tty {
     /// The column where the input line began.
     pub closed spec fn canon(&self) -> u32 {
         self.canon_column
+    }
+
+    /// The state typing changes.
+    pub open spec fn typing(&self) -> Typing {
+        (self.column(), self.canon(), self.line(), self.lines())
     }
 
     /// The line being edited.
@@ -982,6 +1016,95 @@ impl Tty {
         sent
     }
 
+    /// Takes typed `bytes`, one after another, as [`type_bytes`] says, and
+    /// returns everything they echo.
+    pub fn feed(&mut self, bytes: &[u8]) -> (echo: Vec<u8>)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            (final(self).typing(), echo@) == type_bytes(old(self).settings(), old(self).typing(), bytes@),
+            final(self).settings() == old(self).settings(),
+            final(self).window() == old(self).window(),
+            final(self).taken() == old(self).taken(),
+    {
+        let mut echo = Vec::new();
+        let mut i: usize = 0;
+        while i < bytes.len()
+            invariant
+                self.wf(),
+                i <= bytes@.len(),
+                (self.typing(), echo@) == type_bytes(old(self).settings(), old(self).typing(), bytes@.take(i as int)),
+                self.settings() == old(self).settings(),
+                self.window() == old(self).window(),
+                self.taken() == old(self).taken(),
+            decreases bytes@.len() - i,
+        {
+            proof {
+                assert(bytes@.take(i + 1).drop_last() =~= bytes@.take(i as int));
+                assert(bytes@.take(i + 1).last() == bytes@[i as int]);
+            }
+            let mut more = self.input(bytes[i]);
+            echo.append(&mut more);
+            i += 1;
+        }
+        proof {
+            assert(bytes@.take(i as int) =~= bytes@);
+        }
+        echo
+    }
+
+    /// The start of the oldest completed line, up to `count` bytes, which
+    /// [`Tty::read`] would take, without taking it; `None` without a line.
+    pub fn peek(&self, count: usize) -> (r: Option<Vec<u8>>)
+        requires
+            self.wf(),
+        ensures
+            match r {
+                None => self.lines().len() == 0,
+                Some(bytes) => {
+                    let first = self.lines()[0];
+                    &&& self.lines().len() > 0
+                    &&& bytes@ == if count >= first.len() { first } else { first.take(count as int) }
+                },
+            },
+    {
+        if self.lines.len() == 0 {
+            return None;
+        }
+        let first = &self.lines[0];
+        let n = if count >= first.len() { first.len() } else { count };
+        let mut out = Vec::new();
+        let mut i: usize = 0;
+        while i < n
+            invariant
+                i <= n <= first@.len(),
+                out@ == first@.take(i as int),
+            decreases n - i,
+        {
+            out.push(first[i]);
+            i += 1;
+            assert(out@ =~= first@.take(i as int));
+        }
+        proof {
+            assert(self.lines()[0] == first@);
+            if count >= first@.len() {
+                assert(first@.take(n as int) =~= first@);
+            }
+        }
+        Some(out)
+    }
+
+    /// Whether a completed line waits for `read`.
+    pub fn has_line(&self) -> (r: bool)
+        requires
+            self.wf(),
+        ensures
+            r == (self.lines().len() > 0),
+    {
+        self.lines.len() > 0
+    }
+
     /// Writes `bytes` to the terminal, as a program's `write` does: returns
     /// what [`out`] sends, and moves the columns as it says. Nothing else
     /// changes.
@@ -1054,6 +1177,8 @@ impl Tty {
             final(self).window() == old(self).window(),
             final(self).line() == old(self).line(),
             final(self).cooked() == old(self).cooked(),
+            final(self).column() == old(self).column(),
+            final(self).canon() == old(self).canon(),
             match r {
                 None => old(self).lines().len() == 0 && final(self).lines() == old(self).lines() && final(self).taken()
                     == old(self).taken(),

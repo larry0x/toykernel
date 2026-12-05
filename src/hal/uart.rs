@@ -12,10 +12,40 @@ use super::arch::KERNEL_OFFSET;
 pub const PHYS_BASE: u64 = 0x0900_0000;
 const BASE: usize = (KERNEL_OFFSET + PHYS_BASE) as usize;
 
-/// The data register, and the flag register with its "transmit FIFO full" bit.
+/// The data register, and the flag register with its "transmit FIFO full"
+/// and "receive FIFO empty" bits.
 const DR: usize = 0x00;
 const FR: usize = 0x18;
 const FR_TXFF: u32 = 1 << 5;
+const FR_RXFE: u32 = 1 << 4;
+/// The interrupt mask and clear registers, and the receive and receive
+/// timeout interrupts' bit.
+const IMSC: usize = 0x38;
+const ICR: usize = 0x44;
+const RECEIVE: u32 = (1 << 4) | (1 << 6);
+
+/// The UART's interrupt ID at the GIC: shared peripheral interrupt 1.
+pub const INTID: u32 = 33;
+
+/// Raises the UART's interrupt when bytes arrive.
+pub fn enable_receive() {
+    // SAFETY: as in `write_byte`.
+    unsafe { ptr::write_volatile((BASE + IMSC) as *mut u32, RECEIVE) };
+}
+
+/// The bytes received so far, which empties the receive FIFO and clears the
+/// receive interrupts.
+pub fn take_input() -> alloc::vec::Vec<u8> {
+    let mut bytes = alloc::vec::Vec::new();
+    // SAFETY: as in `write_byte`.
+    unsafe {
+        while ptr::read_volatile((BASE + FR) as *const u32) & FR_RXFE == 0 {
+            bytes.push(ptr::read_volatile((BASE + DR) as *const u32) as u8);
+        }
+        ptr::write_volatile((BASE + ICR) as *mut u32, RECEIVE);
+    }
+    bytes
+}
 
 /// The serial terminal, as a [`fmt::Write`] target.
 pub struct Uart;

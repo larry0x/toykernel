@@ -1252,6 +1252,10 @@ pub struct KernelLayout {
     pub rodata_end: u64,
     /// The frame of the UART's registers.
     pub uart: u64,
+    /// The frames of the interrupt controller's registers: `gic_start` to
+    /// `gic_end - 1`.
+    pub gic_start: u64,
+    pub gic_end: u64,
 }
 
 /// The kernel's code: read-only and executable by the kernel.
@@ -1288,9 +1292,9 @@ fn kernel_flags_of(layout: &KernelLayout, f: u64) -> (r: Flags)
 }
 
 /// The kernel's page tables, with frames from `frames`: every frame of the
-/// RAM mapped to itself with [`kernel_flags`], and the UART's frame mapped
-/// to itself as device memory. On failure, the frames the tables took are
-/// freed.
+/// RAM mapped to itself with [`kernel_flags`], and the UART's frame and the
+/// interrupt controller's mapped to themselves as device memory. On
+/// failure, the frames the tables took are freed.
 pub fn kernel_tables(frames: &mut FrameAllocator, layout: KernelLayout) -> (r: Result<PageTables, MapError>)
     requires
         old(frames).wf(),
@@ -1298,6 +1302,9 @@ pub fn kernel_tables(frames: &mut FrameAllocator, layout: KernelLayout) -> (r: R
         layout.ram_start <= layout.ram_end <= VPN_LIMIT,
         layout.uart < VPN_LIMIT,
         !(layout.ram_start <= layout.uart < layout.ram_end),
+        layout.gic_start <= layout.gic_end <= VPN_LIMIT,
+        layout.gic_end <= layout.ram_start || layout.ram_end <= layout.gic_start,
+        !(layout.gic_start <= layout.uart < layout.gic_end),
     ensures
         final(frames).wf(),
         final(frames).frames() == old(frames).frames(),
@@ -1311,6 +1318,10 @@ pub fn kernel_tables(frames: &mut FrameAllocator, layout: KernelLayout) -> (r: R
                     Mapping { frame: f, flags: kernel_flags(layout, f) },
                 )
             &&& tables.translate(layout.uart) == Some(Mapping { frame: layout.uart, flags: KERNEL_DEVICE })
+            &&& forall|f: u64|
+                layout.gic_start <= f < layout.gic_end ==> #[trigger] tables.translate(f) == Some(
+                    Mapping { frame: f, flags: KERNEL_DEVICE },
+                )
         },
 {
     let root = match frames.alloc() {
@@ -1336,6 +1347,34 @@ pub fn kernel_tables(frames: &mut FrameAllocator, layout: KernelLayout) -> (r: R
         decreases layout.ram_end - f,
     {
         let mapping = Mapping { frame: f, flags: kernel_flags_of(&layout, f) };
+        if let Err(error) = tables.map(frames, f, mapping) {
+            tables.release(frames);
+            return Err(error);
+        }
+        f += 1;
+    }
+    let mut f = layout.gic_start;
+    while f < layout.gic_end
+        invariant
+            tables.wf(),
+            frames.wf(),
+            frames.frames() == old(frames).frames(),
+            forall|g: u64| #[trigger] tables.holds_frame(g) ==> frames.allocated().contains(g),
+            forall|g: u64| #[trigger] tables.holds_frame(g) ==> !old(frames).allocated().contains(g),
+            forall|g: u64| #[trigger] frames.allocated().contains(g) <==> old(frames).allocated().contains(g) || tables.holds_frame(g),
+            forall|g: u64| frames.frames().contains(g) ==> g < FRAME_LIMIT,
+            layout.ram_start <= layout.ram_end <= VPN_LIMIT,
+            layout.gic_start <= f <= layout.gic_end <= VPN_LIMIT,
+            layout.gic_end <= layout.ram_start || layout.ram_end <= layout.gic_start,
+            forall|g: u64|
+                layout.ram_start <= g < layout.ram_end ==> #[trigger] tables.translate(g) == Some(
+                    Mapping { frame: g, flags: kernel_flags(layout, g) },
+                ),
+            forall|g: u64|
+                layout.gic_start <= g < f ==> #[trigger] tables.translate(g) == Some(Mapping { frame: g, flags: KERNEL_DEVICE }),
+        decreases layout.gic_end - f,
+    {
+        let mapping = Mapping { frame: f, flags: KERNEL_DEVICE };
         if let Err(error) = tables.map(frames, f, mapping) {
             tables.release(frames);
             return Err(error);
@@ -1485,6 +1524,8 @@ mod tests {
             text_end: 0x40000,
             rodata_end: 0x40000,
             uart: 0x9000,
+            gic_start: 0x8000,
+            gic_end: 0x8002,
         };
         let mut frames = FrameAllocator::new(0x80000, 6);
         assert_eq!(
@@ -1508,6 +1549,8 @@ mod tests {
             text_end: 0x40010,
             rodata_end: 0x40012,
             uart: 0x9000,
+            gic_start: 0x8000,
+            gic_end: 0x8002,
         };
         let mut frames = FrameAllocator::new(layout.ram_start, 64);
         let tables = kernel_tables(&mut frames, layout).unwrap();

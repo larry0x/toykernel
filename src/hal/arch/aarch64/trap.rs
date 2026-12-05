@@ -80,6 +80,13 @@ extern "C" fn handle_user_trap(frame: &mut TrapFrame) {
     }
 }
 
+/// An IRQ from user space: the HAL handles it, and user code resumes where
+/// it was.
+#[unsafe(no_mangle)]
+extern "C" fn handle_user_irq(_frame: &mut TrapFrame) {
+    hal::interrupt();
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn kernel_fault(esr: u64, elr: u64, far: u64) -> ! {
     match esr >> 26 {
