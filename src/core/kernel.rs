@@ -2314,6 +2314,7 @@ mod tests {
             ("etc", 0o040755, b""),
             ("etc/passwd", 0o100644, b"root:x:0:0:root:/root:/bin/sh\n"),
             ("etc/shell", 0o120777, b"/bin/sh"),
+            ("secret", 0o100040, b""),
         ]);
         let fs = Fs::from_archive(&archive).unwrap();
         let memory = Memory::new(frames, 0x56_2000).unwrap();
@@ -3464,11 +3465,32 @@ mod tests {
             syscall(&mut state, SYS_FACCESSAT, args(8)),
             [Action::Return(-EINVAL)]
         );
-        // The real user, not the effective one: root's real ID stays 0
-        // after `setuid` from root changes both, so drop to 1000 first.
-        syscall(&mut state, SYS_SETUID, [1000, 0, 0, 0, 0, 0]);
+        // The real IDs decide, not the effective ones. No syscall yet sets
+        // them apart, so the test sets the state's fields. The console is
+        // mode 0600, owned by root.
+        state.uid = 0;
+        state.euid = 1000;
         assert_eq!(
             with_path(&mut state, SYS_FACCESSAT, args(4), b"/dev/console"),
+            [Action::Return(0)]
+        );
+        state.uid = 1000;
+        state.euid = 0;
+        assert_eq!(
+            with_path(&mut state, SYS_FACCESSAT, args(4), b"/dev/console"),
+            [Action::Return(-EACCES)]
+        );
+        // /secret is mode 0040, owned by group 0: only the group may read.
+        state.gid = 0;
+        state.egid = 1000;
+        assert_eq!(
+            with_path(&mut state, SYS_FACCESSAT, args(4), b"/secret"),
+            [Action::Return(0)]
+        );
+        state.gid = 1000;
+        state.egid = 0;
+        assert_eq!(
+            with_path(&mut state, SYS_FACCESSAT, args(4), b"/secret"),
             [Action::Return(-EACCES)]
         );
     }
