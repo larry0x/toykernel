@@ -138,9 +138,146 @@ pub open spec fn kind_bits(kind: Kind) -> u32 {
     }
 }
 
-/// A step of a resolution: a directory, a name looked up in it, and the
-/// inode found.
-pub type Step = (int, Seq<u8>, int);
+/// A step of a resolution: a directory, a name looked up in it, the inode
+/// found, and whether the resolution followed it, a symlink.
+pub type Step = (int, Seq<u8>, int, bool);
+
+/// The length of the name path `s` starts with: its bytes before the first
+/// `/`.
+pub open spec fn component_len(s: Seq<u8>) -> nat
+    decreases s.len(),
+{
+    if s.len() == 0 || s[0] == SLASH {
+        0
+    } else {
+        1 + component_len(s.drop_first())
+    }
+}
+
+/// The components of path `s`: the names between its `/`s, without the
+/// empty ones.
+pub open spec fn components(s: Seq<u8>) -> Seq<Seq<u8>>
+    decreases s.len(),
+    via components_decreases
+{
+    if s.len() == 0 {
+        Seq::empty()
+    } else if s[0] == SLASH {
+        components(s.drop_first())
+    } else {
+        let n = component_len(s) as int;
+        seq![s.take(n)] + components(s.skip(n))
+    }
+}
+
+#[verifier::decreases_by]
+proof fn components_decreases(s: Seq<u8>) {
+    if s.len() > 0 && s[0] != SLASH {
+        lemma_component_len(s);
+    }
+}
+
+/// The name `s` starts with lies in `s`, has no `/`, and is followed by one,
+/// or by the end; and it is not empty when `s` starts with a byte other
+/// than `/`.
+proof fn lemma_component_len(s: Seq<u8>)
+    ensures
+        component_len(s) <= s.len(),
+        forall|i: int| 0 <= i < component_len(s) ==> s[i] != SLASH,
+        component_len(s) < s.len() ==> s[component_len(s) as int] == SLASH,
+        s.len() > 0 && s[0] != SLASH ==> component_len(s) >= 1,
+    decreases s.len(),
+{
+    if s.len() > 0 && s[0] != SLASH {
+        let rest = s.drop_first();
+        lemma_component_len(rest);
+        assert forall|i: int| 0 <= i < component_len(s) implies s[i] != SLASH by {
+            if i > 0 {
+                assert(s[i] == rest[i - 1]);
+            }
+        }
+    }
+}
+
+/// A name of `n` bytes without `/`, followed by a `/` or the end, is `n`
+/// bytes long.
+proof fn lemma_component_len_is(s: Seq<u8>, n: int)
+    requires
+        0 <= n <= s.len(),
+        forall|i: int| 0 <= i < n ==> s[i] != SLASH,
+        n == s.len() || s[n] == SLASH,
+    ensures
+        component_len(s) == n,
+    decreases n,
+{
+    if n > 0 {
+        let rest = s.drop_first();
+        assert forall|i: int| 0 <= i < n - 1 implies rest[i] != SLASH by {
+            assert(rest[i] == s[i + 1]);
+        }
+        lemma_component_len_is(rest, n - 1);
+    }
+}
+
+/// Slashes before a path add no components.
+proof fn lemma_components_skip(buf: Seq<u8>, from: int, to: int)
+    requires
+        0 <= from <= to <= buf.len(),
+        forall|k: int| from <= k < to ==> buf[k] == SLASH,
+    ensures
+        components(buf.skip(from)) == components(buf.skip(to)),
+    decreases to - from,
+{
+    if from < to {
+        assert(buf.skip(from).drop_first() =~= buf.skip(from + 1));
+        lemma_components_skip(buf, from + 1, to);
+    }
+}
+
+/// The bytes from `from` to `end`, without `/`, and followed by a `/` or
+/// the end, are the first component of the path from `from`.
+proof fn lemma_components_split(buf: Seq<u8>, from: int, end: int)
+    requires
+        0 <= from < end <= buf.len(),
+        forall|k: int| from <= k < end ==> buf[k] != SLASH,
+        end == buf.len() || buf[end] == SLASH,
+    ensures
+        components(buf.skip(from)) == seq![buf.subrange(from, end)] + components(buf.skip(end)),
+{
+    let s = buf.skip(from);
+    lemma_component_len_is(s, end - from);
+    assert(s.take(end - from) =~= buf.subrange(from, end));
+    assert(s.skip(end - from) =~= buf.skip(end));
+}
+
+/// A path followed by a path that is empty or starts with `/` has the
+/// components of the first, then those of the second.
+proof fn lemma_components_concat(a: Seq<u8>, b: Seq<u8>)
+    requires
+        b.len() == 0 || b[0] == SLASH,
+    ensures
+        components(a + b) == components(a) + components(b),
+    decreases a.len(),
+{
+    let ab = a + b;
+    if a.len() == 0 {
+        assert(ab =~= b);
+        assert(components(a) + components(b) =~= components(b));
+    } else if a[0] == SLASH {
+        assert(ab.drop_first() =~= a.drop_first() + b);
+        lemma_components_concat(a.drop_first(), b);
+    } else {
+        lemma_component_len(a);
+        let n = component_len(a) as int;
+        lemma_component_len_is(ab, n);
+        assert(ab.take(n) =~= a.take(n));
+        assert(ab.skip(n) =~= a.skip(n) + b);
+        lemma_components_concat(a.skip(n), b);
+        assert(seq![a.take(n)] + (components(a.skip(n)) + components(b)) =~= (seq![a.take(n)] + components(
+            a.skip(n),
+        )) + components(b));
+    }
+}
 
 impl Fs {
     /// Inode `i`.
@@ -209,6 +346,7 @@ impl Fs {
     /// Whether looking up `s.1` in directory `s.0` may give `s.2` to
     /// `creds`: the directory grants them search permission, and `.` is the
     /// directory itself, `..` its parent, and any other name an entry of it.
+    /// Only a symlink is followed.
     pub open spec fn step_ok(&self, s: Step, creds: Creds) -> bool {
         let n = self.inode(s.0);
         &&& self.is_dir(s.0)
@@ -220,39 +358,79 @@ impl Fs {
         } else {
             self.has_entry(s.0, s.1, s.2)
         }
+        &&& s.3 ==> self.inode(s.2).kind == Kind::Symlink
     }
 
-    /// Whether step `next` may follow step `prev`: it starts where `prev`
-    /// ended; or `prev` found a symlink, and `next` starts at the root (an
-    /// absolute target) or where `prev` started (a relative one).
-    pub open spec fn linked(&self, prev: Step, next: Step) -> bool {
-        ||| next.0 == prev.2
-        ||| self.inode(prev.2).kind == Kind::Symlink && (next.0 == ROOT || next.0 == prev.0)
+    /// Where the step after `s` starts: where `s` ended; or, if `s` followed
+    /// a symlink, the root for an absolute target and the symlink's
+    /// directory for a relative one.
+    pub open spec fn after(&self, s: Step) -> int {
+        let target = self.inode(s.2).target@;
+        if !s.3 {
+            s.2
+        } else if target.len() > 0 && target[0] == SLASH {
+            ROOT as int
+        } else {
+            s.0
+        }
     }
 
-    /// Whether steps `t`, starting at `start`, are each permitted and
-    /// linked to the one before.
-    pub open spec fn walk(&self, start: int, creds: Creds, t: Seq<Step>) -> bool {
+    /// The components left to look up before step `k` of steps `t`, from
+    /// components `path`: each step takes the first; following a symlink
+    /// puts its target's components in front of the rest.
+    pub open spec fn pending(&self, path: Seq<Seq<u8>>, t: Seq<Step>, k: int) -> Seq<Seq<u8>>
+        decreases k,
+    {
+        if k <= 0 || k > t.len() {
+            path
+        } else {
+            let rest = self.pending(path, t, k - 1).drop_first();
+            let s = t[k - 1];
+            if s.3 {
+                components(self.inode(s.2).target@) + rest
+            } else {
+                rest
+            }
+        }
+    }
+
+    /// Whether steps `t` resolve components `path` from directory `start`
+    /// to inode `end`, for `creds`: the first step starts at `start`, each
+    /// other where the one before leads, and `end` is where the last leads;
+    /// each step is permitted and looks up the first component pending; and
+    /// none is pending after the last.
+    pub open spec fn walk(&self, start: int, creds: Creds, path: Seq<Seq<u8>>, t: Seq<Step>, end: int) -> bool {
         &&& forall|k: int| 0 <= k < t.len() ==> self.step_ok(#[trigger] t[k], creds)
-        &&& t.len() > 0 ==> t[0].0 == start
-        &&& forall|k: int| 0 < k < t.len() ==> self.linked(t[k - 1], #[trigger] t[k])
-    }
-
-    /// Whether steps `t`, starting at `start`, end at `end`: the last found
-    /// it, or found a symlink to the root.
-    pub open spec fn walk_to(&self, start: int, creds: Creds, t: Seq<Step>, end: int) -> bool {
-        &&& self.walk(start, creds, t)
+        &&& forall|k: int|
+            0 <= k < t.len() ==> #[trigger] self.pending(path, t, k).len() > 0 && t[k].1 == self.pending(path, t, k)[0]
+        &&& self.pending(path, t, t.len() as int).len() == 0
         &&& t.len() == 0 ==> end == start
-        &&& t.len() > 0 ==> end == t.last().2 || self.inode(t.last().2).kind == Kind::Symlink && end == ROOT
+        &&& t.len() > 0 ==> t[0].0 == start && end == self.after(t.last())
+        &&& forall|k: int| 0 < k < t.len() ==> (#[trigger] t[k]).0 == self.after(t[k - 1])
     }
 
     /// Whether `path`, looked up from directory `cwd` if it is relative,
-    /// may name inode `ino` for `creds`: some walk from where the path starts
-    /// ends at `ino`, which is not a symlink if `follow_last`.
+    /// may name inode `ino` for `creds`: some walk resolves the path's
+    /// components to `ino`, which is not a symlink if `follow_last`.
     pub open spec fn resolved(&self, cwd: int, path: Seq<u8>, follow_last: bool, creds: Creds, ino: int) -> bool {
         &&& 0 <= ino < self.len()
         &&& follow_last ==> self.inode(ino).kind != Kind::Symlink
-        &&& exists|t: Seq<Step>| self.walk_to(start_of(cwd, path), creds, t, ino)
+        &&& exists|t: Seq<Step>| self.walk(start_of(cwd, path), creds, components(path), t, ino)
+    }
+
+    /// Adding a step leaves the components pending before the earlier ones
+    /// as they were.
+    proof fn lemma_pending_push(&self, path: Seq<Seq<u8>>, t: Seq<Step>, s: Step, k: int)
+        requires
+            0 <= k <= t.len(),
+        ensures
+            self.pending(path, t.push(s), k) == self.pending(path, t, k),
+        decreases k,
+    {
+        if k > 0 {
+            self.lemma_pending_push(path, t, s, k - 1);
+            assert(t.push(s)[k - 1] == t[k - 1]);
+        }
     }
 
     /// `..` at the root is the root.
@@ -364,7 +542,7 @@ impl Fs {
                 let may = super::perm::permitted(n.mode, n.uid, n.gid, creds, MAY_EXEC);
                 let name = sub(buf@, at, len);
                 match r {
-                    Ok(to) => to < self.len() && self.step_ok((from as int, name, to as int), creds),
+                    Ok(to) => to < self.len() && self.step_ok((from as int, name, to as int, false), creds),
                     Err(e) => {
                         ||| e == ENOTDIR && !self.is_dir(from as int)
                         ||| e == EACCES && self.is_dir(from as int) && !may
@@ -437,11 +615,13 @@ impl Fs {
             return Err(ENOENT);
         }
         let ghost start = start_of(cwd as int, path@);
+        let ghost names = components(path@);
         let mut cur: usize = if path[0] == SLASH { ROOT } else { cwd };
         let mut buf = append(Vec::new(), path, 0, path.len());
         let mut pos: usize = 0;
         let mut left: usize = MAX_SYMLINKS;
         let ghost mut t: Seq<Step> = Seq::empty();
+        assert(buf@.skip(0) =~= path@);
         loop
             invariant
                 self.wf(),
@@ -450,54 +630,78 @@ impl Fs {
                 left <= MAX_SYMLINKS,
                 pos <= buf@.len(),
                 buf@.len() <= PATH_MAX * (MAX_SYMLINKS + 1 - left),
-                self.walk(start, creds, t),
+                // The steps so far, ending at `cur`, but for the components
+                // still in the buffer.
+                forall|k: int| 0 <= k < t.len() ==> self.step_ok(#[trigger] t[k], creds),
+                forall|k: int|
+                    0 <= k < t.len() ==> #[trigger] self.pending(names, t, k).len() > 0 && t[k].1 == self.pending(
+                        names,
+                        t,
+                        k,
+                    )[0],
+                self.pending(names, t, t.len() as int) == components(buf@.skip(pos as int)),
                 t.len() == 0 ==> cur == start,
-                t.len() > 0 ==> {
-                    ||| cur == t.last().2
-                    ||| self.inode(t.last().2).kind == Kind::Symlink && cur == ROOT
-                    ||| self.inode(t.last().2).kind == Kind::Symlink && cur == t.last().0 && pos < buf@.len()
-                        && buf@[pos as int] != SLASH
-                },
+                t.len() > 0 ==> t[0].0 == start && cur == self.after(t.last()),
+                forall|k: int| 0 < k < t.len() ==> (#[trigger] t[k]).0 == self.after(t[k - 1]),
                 self.inode(cur as int).kind == Kind::Symlink ==> !follow_last && pos == buf@.len(),
                 path@.len() < PATH_MAX,
                 start == start_of(cwd as int, path@),
+                names == components(path@),
             decreases left, buf@.len() - pos,
         {
             let first = skip_slashes(buf.as_slice(), pos, buf.len());
+            proof {
+                lemma_components_skip(buf@, pos as int, first as int);
+            }
             if first == buf.len() {
                 proof {
-                    assert(self.walk_to(start, creds, t, cur as int));
+                    assert(buf@.skip(first as int) =~= Seq::<u8>::empty());
+                    assert(self.walk(start, creds, names, t, cur as int));
                     assert(self.resolved(cwd as int, path@, follow_last, creds, cur as int));
                 }
                 return Ok(cur);
             }
             let end = component_end(buf.as_slice(), first, buf.len());
             let next = self.step(cur, buf.as_slice(), first, end - first, creds)?;
-            let ghost s: Step = (cur as int, sub(buf@, first, (end - first) as usize), next as int);
+            let ghost name = sub(buf@, first, (end - first) as usize);
             proof {
-                if t.len() > 0 {
-                    assert(self.linked(t.last(), s));
-                }
-                t = t.push(s);
-                assert(self.walk(start, creds, t)) by {
-                    assert forall|k: int| 0 < k < t.len() implies self.linked(t[k - 1], #[trigger] t[k]) by {
-                        if k < t.len() - 1 {
-                            assert(t[k] == t.drop_last()[k]);
-                        }
-                    }
-                    assert forall|k: int| 0 <= k < t.len() implies self.step_ok(#[trigger] t[k], creds) by {
-                        if k < t.len() - 1 {
-                            assert(t[k] == t.drop_last()[k]);
-                        }
-                    }
-                }
+                lemma_components_split(buf@, first as int, end as int);
+                assert(name == buf@.subrange(first as int, end as int));
             }
             let after = skip_slashes(buf.as_slice(), end, buf.len());
             let is_last = after == buf.len();
             let trailing = is_last && end < buf.len();
             let n = &self.inodes[next];
             let is_link = matches!(n.kind, Kind::Symlink);
-            if is_link && (!is_last || follow_last || trailing) {
+            let follow = is_link && (!is_last || follow_last || trailing);
+            let ghost s: Step = (cur as int, name, next as int, follow);
+            let ghost before = t;
+            proof {
+                t = t.push(s);
+                self.lemma_pending_push(names, before, s, before.len() as int);
+                assert(self.step_ok(s, creds));
+                assert forall|k: int| 0 <= k < t.len() implies self.step_ok(#[trigger] t[k], creds) by {
+                    if k < before.len() {
+                        assert(t[k] == before[k]);
+                    }
+                }
+                assert forall|k: int|
+                    0 <= k < t.len() implies #[trigger] self.pending(names, t, k).len() > 0 && t[k].1 == self.pending(
+                    names,
+                    t,
+                    k,
+                )[0] by {
+                    if k < before.len() {
+                        self.lemma_pending_push(names, before, s, k);
+                    }
+                }
+                assert forall|k: int| 0 < k < t.len() implies (#[trigger] t[k]).0 == self.after(t[k - 1]) by {
+                    if k < before.len() {
+                        assert(t[k] == before[k] && t[k - 1] == before[k - 1]);
+                    }
+                }
+            }
+            if follow {
                 if left == 0 {
                     return Err(ELOOP);
                 }
@@ -505,14 +709,17 @@ impl Fs {
                     assert(self.inode_ok(next as int));
                 }
                 let target = n.target.as_slice();
-                let relative = target[0] != SLASH;
                 let head = append(Vec::new(), target, 0, target.len());
                 // The rest of the path is empty or starts with a `/`.
                 let joined = append(head, buf.as_slice(), end, buf.len());
                 proof {
-                    assert(joined@[0] == target@[0]);
+                    let rest = buf@.subrange(end as int, buf@.len() as int);
+                    assert(rest =~= buf@.skip(end as int));
+                    assert(target@.subrange(0, target@.len() as int) =~= target@);
+                    lemma_components_concat(target@, rest);
+                    assert(joined@.skip(0) =~= joined@);
                 }
-                if !relative {
+                if target[0] == SLASH {
                     cur = ROOT;
                 }
                 buf = joined;
@@ -842,12 +1049,14 @@ fn skip_slashes(buf: &[u8], pos: usize, limit: usize) -> (r: usize)
         pos <= r <= limit,
         r < limit ==> buf@[r as int] != SLASH,
         pos < limit && buf@[pos as int] != SLASH ==> r == pos,
+        forall|k: int| pos <= k < r ==> buf@[k] == SLASH,
 {
     let mut i = pos;
     while i < limit && buf[i] == SLASH
         invariant
             pos <= i <= limit <= buf@.len(),
             pos < limit && buf@[pos as int] != SLASH ==> i == pos,
+            forall|k: int| pos <= k < i ==> buf@[k] == SLASH,
         decreases limit - i,
     {
         i += 1;
@@ -863,12 +1072,13 @@ fn component_end(buf: &[u8], pos: usize, limit: usize) -> (r: usize)
         pos <= r <= limit,
         r < limit ==> buf@[r as int] == SLASH,
         pos < limit && buf@[pos as int] != SLASH ==> r > pos,
+        forall|k: int| pos <= k < r ==> buf@[k] != SLASH,
 {
     let mut i = pos;
     while i < limit && buf[i] != SLASH
         invariant
             pos <= i <= limit <= buf@.len(),
-            pos < limit && buf@[pos as int] != SLASH ==> i > pos || i == pos,
+            forall|k: int| pos <= k < i ==> buf@[k] != SLASH,
         decreases limit - i,
     {
         i += 1;
