@@ -144,6 +144,36 @@ impl Memory {
         assert(self.others(frames) =~= kernel);
     }
 
+    /// Memories sharing one allocator: when an operation turns memory
+    /// `before` into `after`, and allocator `a` into `b`, leaving the
+    /// others' frames as they were, memory `other`, which owns none of
+    /// `before`'s frames, still fits, and owns none of `after`'s.
+    pub proof fn lemma_shared(before: Memory, after: Memory, other: Memory, a: FrameAllocator, b: FrameAllocator)
+        requires
+            before.fits(a),
+            after.fits(b),
+            after.others(b) == before.others(a),
+            b.frames() == a.frames(),
+            other.fits(a),
+            forall|f: u64| #[trigger] before.owns(f) ==> !other.owns(f),
+        ensures
+            other.fits(b),
+            forall|f: u64| #[trigger] after.owns(f) ==> !other.owns(f),
+    {
+        // What `other` owns is allocated in `a`, and not `before`'s, so it
+        // is among `before`'s others, which stay allocated in `b`.
+        assert forall|f: u64| #[trigger] other.owns(f) implies after.others(b).contains(f) by {
+            assert(a.allocated().contains(f));
+        }
+        assert forall|f: u64| #[trigger] b.allocated().contains(f) <==> other.others(b).contains(f)
+            || other.tables.holds_frame(f) || other.page_of@.dom().contains(f) by {
+            if other.owns(f) {
+                assert(after.others(b).contains(f));
+            }
+        }
+        other.lemma_owned(b, other.others(b));
+    }
+
     /// What virtual page `vpn` translates to.
     pub closed spec fn translate(&self, vpn: u64) -> Option<Mapping> {
         self.tables.translate(vpn)
