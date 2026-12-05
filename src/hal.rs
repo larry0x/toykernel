@@ -10,9 +10,11 @@ use crate::core::{
     addr::PAGE_SIZE,
     cmdline, dtb, elf,
     frames::FrameAllocator,
+    fs::{Fs, ROOT},
     kernel::{self, Action, Event, KernelState, Sink},
     memory::Memory,
     paging::{self, ENTRIES, KernelLayout, PageTables},
+    perm::Creds,
     process::{self, INIT_CODE_VPN, INIT_STACK_VPN, STACK_BOTTOM, STACK_TOP},
     stack::{self, *},
 };
@@ -41,9 +43,9 @@ struct Kernel {
     _kernel_tables: PageTables,
 }
 
-/// BusyBox, statically linked for aarch64, which the kernel runs as
-/// `/bin/busybox` until it has a file system.
-static BUSYBOX: &[u8] = include_bytes!(env!("TOYKERNEL_BUSYBOX"));
+/// The initramfs: a cpio archive build.rs writes from
+/// `initramfs/initramfs.list`.
+static INITRAMFS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/initramfs.cpio"));
 
 /// Where init starts: its entry point, its stack pointer, and its page
 /// tables.
@@ -161,15 +163,23 @@ extern "C" fn kmain() -> ! {
         println!("toykernel: the kernel's code is writable");
     }
 
-    // The first process: the program `init=` names, or, without one, the
-    // built-in test program.
+    let fs = Fs::from_archive(INITRAMFS).unwrap_or_else(|error| panic!("initramfs: {error:?}"));
+    println!("toykernel: initramfs: {} inodes", fs.count());
+
+    // The first process: the program `init=` names, looked up in the
+    // initramfs as root, or, without one, the built-in test program.
     let init = cmdline::parse(bootargs.as_bytes());
     let start = match init.path.as_deref() {
-        Some(b"/bin/busybox") => start_executable(frames, BUSYBOX, &init),
-        Some(path) => panic!(
-            "no program at {}",
-            str::from_utf8(path).unwrap_or("<not UTF-8>")
-        ),
+        Some(path) => {
+            let root = Creds { uid: 0, gid: 0 };
+            let ino = fs.open_exec(ROOT, path, root).unwrap_or_else(|errno| {
+                let path = str::from_utf8(path).unwrap_or("<not UTF-8>");
+                panic!("cannot run init {path}: error {errno}")
+            });
+            let file = fs.get(ino);
+            let data = &INITRAMFS[file.data_at..file.data_at + file.data_len];
+            start_executable(frames, data, &init)
+        },
         None => start_test_program(frames),
     };
     write_tables(start.memory.tables());

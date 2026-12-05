@@ -55,6 +55,9 @@ src/
   hal/
     arch/
       aarch64/  // boot code, linker script, and every other piece of code specific to aarch64
+initramfs/
+  initramfs.list  // the initramfs's files, which build.rs writes into a cpio archive the kernel embeds
+build.rs        // links with the linker script, and writes the initramfs
 tests/
   boot.rs       // boot tests: start QEMU, drive the serial terminal, check the output
 ```
@@ -180,7 +183,7 @@ Each step is one pull request against `main` and passes `just ci`. Each step add
   - The command line read by Linux's rules: `init=` names the program; a word without `=` becomes an argument; `NAME=VALUE` becomes an environment variable unless `NAME` holds a `.`; everything after `--` becomes an argument.
   - The syscalls the C library and BusyBox make to start and to write: `brk`, anonymous `mmap`, which takes the lowest free addresses so that freed ones are reused, `munmap`, `set_tid_address`, `getuid`, `geteuid`, `getgid`, `getegid`, `setuid`, `setgid`, `rt_sigprocmask`, `writev`, and `ioctl`'s `TIOCGWINSZ`, which reports no rows and no columns, as Linux's serial console does. New pages are zeroed before user code sees them.
   - User access to the floating-point registers, and to the cache instructions Linux allows (`DC ZVA`, `CTR_EL0`, cleaning by address).
-  - BusyBox 1.37.0, statically linked against musl, built into the kernel as `/bin/busybox`, until step 4b brings a file system. Without `init=`, the kernel still runs step 2's test program.
+  - BusyBox 1.37.0, statically linked against musl, built into the kernel as `/bin/busybox`, until step 4b brings the initramfs. Without `init=`, the kernel still runs step 2's test program.
 - **Proofs:**
   - The ELF parser never reads outside the file. Every segment it accepts lies inside the file and inside user space, and no two share a page.
   - The loader maps each page to its own frame, and no page's copy runs past its frame or past the file.
@@ -230,12 +233,26 @@ Prove that the MMU's four-level walk over the descriptors the HAL writes to the 
   - Each step's errors are exactly Linux's, in Linux's order: `ENOTDIR` for a non-directory, then `EACCES` without search permission, then `ENAMETOOLONG` for a name over `NAME_MAX` bytes, then `ENOENT` when no entry has the name.
 - **Checks:** unit tests resolve absolute and relative paths, `.` and `..`, symlinks relative and absolute, followed or not, with a trailing `/`, chains of 40 and 41 symlinks, and each error; and build trees from bad archives, including a hard link, which the tree refuses. As controls, removing the search-permission check, continuing a relative symlink from the symlink instead of its directory, adding an entry without checking its name is new, returning the starting directory for every path, or following a symlink without looking up its target's components, makes Verus reject the code.
 
-### Step 4b: file syscalls: BusyBox `ls` and `cat`
+### Step 4b: the initramfs, and init loaded from it
 
-- **Delivers:** file-descriptor tables; `openat`, `close`, `read`, `lseek`, `getdents64`, `newfstatat`, `fstat`, `statx`, `readlinkat`, `faccessat`, `getcwd`, `chdir`, `fcntl`, `dup3`; `/dev/console` (output only, for now); an initramfs built by Nix and embedded in the kernel; `execve`'s path lookup through the file tree.
-- **Proofs:** `openat` returns the lowest unused descriptor. After `dup3(a, b)`, `b` refers to the same open file as `a`. `getdents64` records decode back to the same entries. The descriptor table stays within its bound.
-- **Boot tests:** with `init=/bin/busybox ls /`, the output lists `bin`, `dev`, `etc`, `root`, `tmp`, one per line. With `init=/bin/busybox cat /etc/passwd`, the output contains `root:x:0:0:root:/root:/bin/sh`.
-- **Manual check:** run `just kernel-run init=/bin/busybox ls /`. It prints those five names, then the exit line.
+- **Delivers:** `initramfs/initramfs.list`, a file list in the format of Linux's `gen_init_cpio`, from which `build.rs` writes a newc archive that the kernel embeds in place of BusyBox. It holds `/bin/busybox` with symlinks for the applets in use, `/dev/console`, `/etc/passwd`, `/etc/group`, `/root`, and `/tmp`. At boot, the kernel builds the file tree from it, and looks up `init=` in it as `execve` would, as root.
+- **Proofs:** `Fs::open_exec` returns only a regular file that the caller may execute, which the path resolves to, following a final symlink, by a walk of its components (step 4a's `resolved`). Its errors are path resolution's, or `EACCES` for a file that is not regular or not executable.
+- **Boot tests:** step 3's tests still pass, with BusyBox now from the initramfs. With `init=/bin/echo hello through a symlink`, the output contains `hello through a symlink`, then the exit line. With `init=/bin/nope`, the kernel panics with `cannot run init /bin/nope: error 2` (`ENOENT`); with `init=/etc/passwd`, with error 13 (`EACCES`).
+- **Manual check:** run `just kernel-run init=/bin/echo hi`. It prints `toykernel: initramfs: 16 inodes`, `hi`, then the exit line.
+
+### Step 4c: file descriptors, `open`, `read`: BusyBox `cat`
+
+- **Delivers:** the file system and a file-descriptor table in the core's state; `openat`, `close`, `read`, `lseek`, `dup3`, `fcntl`; `write` and `writev` through the descriptor table; `/dev/console` (output only, for now).
+- **Proofs:** `openat` returns the lowest unused descriptor. After `dup3(a, b)`, `b` refers to the same open file as `a`. A `read` returns bytes of the file from its offset, at most the bytes asked for, and moves the offset by as many. The descriptor table stays within its bound.
+- **Boot test:** with `init=/bin/cat /etc/passwd`, the output contains `root:x:0:0:root:/root:/bin/sh`.
+- **Manual check:** run `just kernel-run init=/bin/cat /etc/passwd`. It prints that line, then the exit line.
+
+### Step 4d: directories and metadata: BusyBox `ls`
+
+- **Delivers:** `getdents64`, `newfstatat`, `fstat`, `statx`, `readlinkat`, `faccessat`, `getcwd`, `chdir`.
+- **Proofs:** `getdents64` records decode back to the directory's entries, each once. `stat` reports the inode's mode, owner, size, and device numbers. `getcwd` returns a path that resolves back to the current directory.
+- **Boot test:** with `init=/bin/ls /`, the output lists `bin`, `dev`, `etc`, `root`, `tmp`, one per line.
+- **Manual check:** run `just kernel-run init=/bin/ls /`. It prints those five names, then the exit line.
 
 ### Step 5: terminal input: interrupts, line discipline, blocking
 
@@ -261,7 +278,7 @@ Prove that the MMU's four-level walk over the descriptors the HAL writes to the 
 ### Step 8: target utilities, pipes, and differential testing
 
 - **Delivers:** `pipe2`; whatever syscalls `whoami`, `pwd`, `ls -l`, and `cat` still need, found with `strace -f` on Linux; the differential test harness, which boots nixpkgs' aarch64 Linux kernel with the same initramfs and compares outputs.
-- **Proofs:** bytes read from a pipe are a prefix of the bytes written to it, with nothing lost or duplicated. `getcwd` returns a path that resolves back to the current directory.
+- **Proofs:** bytes read from a pipe are a prefix of the bytes written to it, with nothing lost or duplicated.
 - **Boot and differential tests:** at the prompt, each of these must match Linux's output: `whoami` (prints `root`), `pwd` (prints `/`), `cd /etc` then `pwd` (prints `/etc`), `ls /`, `ls -l /etc`, `cat /etc/passwd`, `ls / | cat`.
 - **Manual check:** run `just kernel-run`. At the prompt, type each command above, pressing Enter after each, and compare with the outputs listed.
 
@@ -276,7 +293,9 @@ Prove that the MMU's four-level walk over the descriptors the HAL writes to the 
 | 3a: frame ownership and isolation | done |
 | 3b: full specifications | done |
 | 4a: the file system's core | done |
-| 4b: file syscalls | not started |
+| 4b: the initramfs | done |
+| 4c: file descriptors, `open`, `read` | not started |
+| 4d: directories and metadata | not started |
 | 5: terminal input | not started |
 | 6: processes | not started |
 | 7: interactive shell | not started |
