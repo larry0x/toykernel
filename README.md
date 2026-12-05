@@ -210,6 +210,7 @@ Each step is one pull request against `main` and passes `just ci`. Each step add
   - `brk` returns the new break. Refused, it changes nothing. Moved, it maps the pages between the old and the new end of the heap, each to a zeroed frame as heap, or unmaps them, and changes no other page.
   - `mmap` returns Linux's errors in Linux's order, changing nothing. On success, the pages from the returned address, for the length asked, were unmapped, and each now maps a zeroed frame with exactly the flags `prot` asks for, or stays unmapped for no access. No other page changes.
   - `munmap` returns `EINVAL` or `ENOMEM`, changing nothing, or unmaps exactly its range's pages.
+  - Reservations: `mmap` never returns a reserved page; for no access, it reserves exactly its range; `munmap` releases exactly its range; every other call, and every failure, leaves every page's reservation as it was.
   - `writev` keeps exactly the segments Linux's rules keep (a segment outside user space ends the list; each is cut so the total stays within `MAX_RW_COUNT`; an empty one is skipped), returns `EINVAL` for a negative length and `EFAULT` for a first segment outside user space, and writes exactly that list.
   - The device-tree reader reads every property value through `read_value`, which never reads past the value's declared length.
 - **Checks:** the boot tests and manual checks of steps 0 to 3 still pass. As a control, making `mmap` also unmap an unrelated page makes Verus reject the code.

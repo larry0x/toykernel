@@ -32,6 +32,14 @@ pub const MMAP_LIMIT: u64 = STACK_BOTTOM - PAGE;
 /// of `mmap`'s search, which checks each page it passes against the list.
 pub const MAX_RESERVATIONS: usize = 256;
 
+/// What every reserved range keeps true: it is not empty, and lies in the
+/// area `mmap` uses.
+pub open spec fn range_ok(r: (u64, u64)) -> bool {
+    &&& r.1 > 0
+    &&& MMAP_BASE / PAGE <= r.0
+    &&& r.0 as int + r.1 as int <= MMAP_LIMIT / PAGE
+}
+
 /// The memory of the running process.
 pub struct Memory {
     tables: PageTables,
@@ -60,6 +68,16 @@ pub open spec fn heap_end(brk: u64) -> int {
     (brk as int + PAGE as int - 1) / PAGE as int
 }
 
+/// Whether the range of `r.1` pages from page `r.0` holds page `v`.
+pub open spec fn holds(r: (u64, u64), v: u64) -> bool {
+    r.0 <= v && (v as int) < r.0 as int + r.1 as int
+}
+
+/// Whether one of the first `n` ranges holds page `v`.
+pub open spec fn in_first(ranges: Seq<(u64, u64)>, n: int, v: u64) -> bool {
+    exists|k: int| 0 <= k < n && holds(#[trigger] ranges[k], v)
+}
+
 /// Whether the `count` pages from `first` lie inside the address space.
 pub open spec fn pages_ok(first: u64, count: u64) -> bool {
     first as int + count as int <= VPN_LIMIT as int
@@ -73,6 +91,7 @@ impl Memory {
         &&& self.brk_start % PAGE == 0
         &&& self.brk_start <= self.brk <= MMAP_BASE
         &&& self.reserved@.len() <= MAX_RESERVATIONS
+        &&& forall|i: int| 0 <= i < self.reserved@.len() ==> range_ok(#[trigger] self.reserved@[i])
         &&& self.owned()
     }
 
@@ -111,6 +130,12 @@ impl Memory {
     /// mapping and unmapping single pages leaves alone.
     pub closed spec fn layout(&self) -> (u64, u64, Seq<(u64, u64)>) {
         (self.brk_start, self.brk, self.reserved@)
+    }
+
+    /// Whether page `v` is reserved: an `mmap` without access holds it, and
+    /// no other `mmap` may take it.
+    pub closed spec fn is_reserved(&self, v: u64) -> bool {
+        in_first(self.reserved@, self.reserved@.len() as int, v)
     }
 
     /// The frames the kernel held when this memory was made.
@@ -481,6 +506,11 @@ impl Memory {
                 v < VPN_LIMIT && !(first <= v < first + count) ==> #[trigger] final(self).translate(v)
                     == old(self).translate(v),
             !r ==> forall|v: u64| #[trigger] final(self).translate(v) == old(self).translate(v),
+            // Exactly the range's pages stop being reserved; on failure,
+            // nothing does.
+            r ==> forall|v: u64| first <= v < first + count ==> !#[trigger] final(self).is_reserved(v),
+            r ==> forall|v: u64| !(first <= v < first + count) ==> #[trigger] final(self).is_reserved(v) == old(self).is_reserved(v),
+            !r ==> forall|v: u64| #[trigger] final(self).is_reserved(v) == old(self).is_reserved(v),
     {
         // Each reserved range loses the pages in the unmapped one: what is
         // left is a part before it, a part after it, or both.
@@ -489,20 +519,64 @@ impl Memory {
         let mut i: usize = 0;
         while i < self.reserved.len()
             invariant
+                self.wf(),
+                self == old(self),
                 i <= self.reserved@.len(),
                 end == first + count,
+                forall|k: int| 0 <= k < kept@.len() ==> range_ok(#[trigger] kept@[k]),
+                forall|v: u64|
+                    #[trigger] in_first(kept@, kept@.len() as int, v) <==> in_first(self.reserved@, i as int, v) && !(first <= v < end),
             decreases self.reserved@.len() - i,
         {
             let (start, len) = self.reserved[i];
-            if len <= u64::MAX - start {
-                let stop = start + len;
-                if start < first {
-                    let before = if stop < first { stop } else { first };
-                    kept.push((start, before - start));
+            assert(range_ok(self.reserved@[i as int]));
+            let ghost before = kept@;
+            let stop = start + len;
+            if start < first {
+                let low = if stop < first { stop } else { first };
+                kept.push((start, low - start));
+            }
+            let ghost middle = kept@;
+            if stop > end {
+                let high = if start > end { start } else { end };
+                kept.push((high, stop - high));
+            }
+            proof {
+                assert forall|k: int| 0 <= k < kept@.len() implies range_ok(#[trigger] kept@[k]) by {
+                    if k < before.len() {
+                        assert(kept@[k] == before[k]);
+                    } else if k < middle.len() {
+                        assert(kept@[k] == middle[k]);
+                    }
                 }
-                if stop > end {
-                    let after = if start > end { start } else { end };
-                    kept.push((after, stop - after));
+                assert forall|v: u64|
+                    #[trigger] in_first(kept@, kept@.len() as int, v) <==> in_first(self.reserved@, i + 1, v) && !(first <= v < end) by {
+                    // The new pieces hold exactly the pages of range i outside
+                    // the unmapped one; the earlier ones are unchanged.
+                    if in_first(kept@, kept@.len() as int, v) {
+                        let k = choose|k: int| 0 <= k < kept@.len() && holds(#[trigger] kept@[k], v);
+                        if k < before.len() {
+                            assert(kept@[k] == before[k]);
+                            assert(in_first(before, before.len() as int, v));
+                            let j = choose|j: int| 0 <= j < i && holds(#[trigger] self.reserved@[j], v);
+                            assert(holds(self.reserved@[j], v));
+                        } else {
+                            assert(holds(self.reserved@[i as int], v));
+                        }
+                    }
+                    if in_first(self.reserved@, i + 1, v) && !(first <= v < end) {
+                        let j = choose|j: int| 0 <= j < i + 1 && holds(#[trigger] self.reserved@[j], v);
+                        if j < i {
+                            assert(in_first(self.reserved@, i as int, v));
+                            assert(in_first(before, before.len() as int, v));
+                            let k = choose|k: int| 0 <= k < before.len() && holds(#[trigger] before[k], v);
+                            assert(kept@[k] == before[k]);
+                        } else if v < first {
+                            assert(holds(kept@[before.len() as int], v));
+                        } else {
+                            assert(holds(kept@[middle.len() as int], v));
+                        }
+                    }
                 }
             }
             i += 1;
@@ -514,6 +588,10 @@ impl Memory {
         let ghost mid = *self;
         self.reserved = kept;
         assert forall|v: u64| #[trigger] self.translate(v) == mid.translate(v) by {}
+        assert forall|v: u64| #[trigger] self.is_reserved(v) == (old(self).is_reserved(v) && !(first <= v < end)) by {
+            assert(in_first(kept@, kept@.len() as int, v) == (in_first(old(self).reserved@, old(self).reserved@.len() as int, v)
+                && !(first <= v < end)));
+        }
         true
     }
 
@@ -529,6 +607,7 @@ impl Memory {
         ensures
             final(self).wf(),
             r.0 == final(self).brk_value(),
+            forall|v: u64| #[trigger] final(self).is_reserved(v) == old(self).is_reserved(v),
             // Refused: nothing changes. Moved: the pages between the old and
             // the new end of the heap are mapped, each to its frame in r.1,
             // or unmapped; no other page changes.
@@ -607,8 +686,16 @@ impl Memory {
                         }
                     &&& forall|v: u64|
                         v < VPN_LIMIT && !(first <= v < first + pages) ==> #[trigger] final(self).translate(v) == old(self).translate(v)
+                    // No page it returns was reserved; for no access, it
+                    // reserves exactly them.
+                    &&& forall|v: u64| first <= v < first + pages ==> !#[trigger] old(self).is_reserved(v)
+                    &&& forall|v: u64|
+                        #[trigger] final(self).is_reserved(v) == (old(self).is_reserved(v) || (flags is None && first <= v < first + pages))
                 },
-                None => forall|v: u64| v < VPN_LIMIT ==> #[trigger] final(self).translate(v) == old(self).translate(v),
+                None => {
+                    &&& forall|v: u64| v < VPN_LIMIT ==> #[trigger] final(self).translate(v) == old(self).translate(v)
+                    &&& forall|v: u64| #[trigger] final(self).is_reserved(v) == old(self).is_reserved(v)
+                },
             },
     {
         let first = match self.find_free(pages) {
@@ -627,7 +714,29 @@ impl Memory {
                 }
                 let ghost before = *self;
                 self.reserved.push((first, pages));
-                assert forall|v: u64| #[trigger] self.translate(v) == before.translate(v) by {}
+                proof {
+                    assert forall|v: u64| #[trigger] self.translate(v) == before.translate(v) by {}
+                    assert forall|i: int| 0 <= i < self.reserved@.len() implies range_ok(#[trigger] self.reserved@[i]) by {
+                        if i < before.reserved@.len() {
+                            assert(self.reserved@[i] == before.reserved@[i]);
+                        }
+                    }
+                    assert forall|v: u64| #[trigger] self.is_reserved(v) == (before.is_reserved(v) || (first <= v < first + pages)) by {
+                        if before.is_reserved(v) {
+                            let j = choose|j: int| 0 <= j < before.reserved@.len() && holds(#[trigger] before.reserved@[j], v);
+                            assert(self.reserved@[j] == before.reserved@[j]);
+                        }
+                        if first <= v < first + pages {
+                            assert(holds(self.reserved@[before.reserved@.len() as int], v));
+                        }
+                        if self.is_reserved(v) {
+                            let j = choose|j: int| 0 <= j < self.reserved@.len() && holds(#[trigger] self.reserved@[j], v);
+                            if j < before.reserved@.len() {
+                                assert(self.reserved@[j] == before.reserved@[j]);
+                            }
+                        }
+                    }
+                }
                 Vec::new()
             },
         };
@@ -648,6 +757,7 @@ impl Memory {
                 &&& first + count <= MMAP_LIMIT / PAGE
                 &&& count > 0
                 &&& forall|v: u64| first <= v < first + count ==> #[trigger] self.translate(v) is None
+                &&& forall|v: u64| first <= v < first + count ==> !#[trigger] self.is_reserved(v)
             },
     {
         if count == 0 || count > (MMAP_LIMIT - MMAP_BASE) / PAGE {
@@ -663,6 +773,7 @@ impl Memory {
                 limit == MMAP_LIMIT / PAGE,
                 v - start <= count,
                 forall|u: u64| start <= u < v ==> #[trigger] self.translate(u) is None,
+                forall|u: u64| start <= u < v ==> !#[trigger] self.is_reserved(u),
             decreases limit - v,
         {
             match self.reserved_until(v) {
@@ -694,12 +805,14 @@ impl Memory {
             vpn < MMAP_LIMIT / PAGE,
         ensures
             r matches Some(end) ==> end > vpn,
+            r is None ==> !self.is_reserved(vpn),
     {
         let mut i: usize = 0;
         while i < self.reserved.len()
             invariant
                 i <= self.reserved@.len(),
                 vpn < MMAP_LIMIT / PAGE,
+                forall|j: int| 0 <= j < i ==> !holds(#[trigger] self.reserved@[j], vpn),
             decreases self.reserved@.len() - i,
         {
             let (start, len) = self.reserved[i];

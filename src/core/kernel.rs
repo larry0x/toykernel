@@ -485,9 +485,16 @@ pub open spec fn prot_flags(prot: u64) -> Option<Flags> {
     }
 }
 
-/// No page's translation changes from `a` to `b`.
+/// No page's translation, and no page's reservation, changes from `a` to
+/// `b`.
 pub open spec fn same_pages(a: Memory, b: Memory) -> bool {
-    forall|v: u64| v < VPN_LIMIT ==> #[trigger] b.translate(v) == a.translate(v)
+    &&& forall|v: u64| v < VPN_LIMIT ==> #[trigger] b.translate(v) == a.translate(v)
+    &&& same_reserved(a, b)
+}
+
+/// No page's reservation changes from `a` to `b`.
+pub open spec fn same_reserved(a: Memory, b: Memory) -> bool {
+    forall|v: u64| #[trigger] b.is_reserved(v) == a.is_reserved(v)
 }
 
 /// What the memory syscalls do: only the memory changes, and each ends
@@ -512,6 +519,7 @@ pub open spec fn memory_spec(a: KernelState, b: KernelState, number: u64, args: 
 pub open spec fn brk_spec(a: Memory, b: Memory, addr: u64, actions: Seq<Action>) -> bool {
     let (old_end, new_end) = (super::memory::heap_end(a.brk_value()), super::memory::heap_end(addr));
     &&& actions.last() == Action::Return(b.brk_value() as i64)
+    &&& same_reserved(a, b)
     &&& {
         ||| b.brk_value() == a.brk_value() && same_pages(a, b)
         ||| b.brk_value() == addr && forall|v: u64|
@@ -560,6 +568,11 @@ pub open spec fn mmap_spec(a: Memory, b: Memory, args: [u64; 6], actions: Seq<Ac
                         None => b.translate(v) is None,
                     }
                 &&& forall|v: u64| v < VPN_LIMIT && !(first <= v < first + pages) ==> #[trigger] b.translate(v) == a.translate(v)
+                // No page it returns was reserved; for no access, it
+                // reserves exactly them.
+                &&& forall|v: u64| first <= v < first + pages ==> !#[trigger] a.is_reserved(v)
+                &&& forall|v: u64|
+                    #[trigger] b.is_reserved(v) == (a.is_reserved(v) || (prot_flags(prot) is None && first <= v < first + pages))
             },
             _ => false,
         }
@@ -582,6 +595,8 @@ pub open spec fn munmap_spec(a: Memory, b: Memory, args: [u64; 6], actions: Seq<
             &&& actions.last() == Action::Return(0)
             &&& forall|v: u64| first <= v < first + pages ==> #[trigger] b.translate(v) is None
             &&& forall|v: u64| v < VPN_LIMIT && !(first <= v < first + pages) ==> #[trigger] b.translate(v) == a.translate(v)
+            &&& forall|v: u64| first <= v < first + pages ==> !#[trigger] b.is_reserved(v)
+            &&& forall|v: u64| !(first <= v < first + pages) ==> #[trigger] b.is_reserved(v) == a.is_reserved(v)
         }
     }
 }
