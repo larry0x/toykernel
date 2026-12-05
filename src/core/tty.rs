@@ -7,6 +7,7 @@
 //! taken followed by the bytes still held, so no byte is lost or
 //! duplicated.
 
+use super::meta::push_le;
 use alloc::vec::Vec;
 use vstd::prelude::*;
 
@@ -359,6 +360,152 @@ pub proof fn lemma_newline_delivers(t: Termios, lines: Seq<Seq<u8>>, bytes: Seq<
     assert(bytes.push(NL).drop_last() =~= bytes);
 }
 
+/// The size of aarch64's `struct termios`, and of `struct winsize`.
+pub const TERMIOS_SIZE: usize = 36;
+pub const WINSIZE_SIZE: usize = 8;
+
+/// The bytes of settings `t`, as aarch64 Linux's `struct termios` lays them
+/// out: the four flag words, the line discipline, and the 19 control
+/// characters.
+pub open spec fn termios_bytes(t: Termios) -> Seq<u8> {
+    super::meta::le(t.iflag as u64, 4) + super::meta::le(t.oflag as u64, 4) + super::meta::le(t.cflag as u64, 4) + super::meta::le(t.lflag as u64, 4) + seq![t.line] + t.cc@
+}
+
+/// The bytes of window size `w`, as `struct winsize` lays them out: rows,
+/// columns, width, and height.
+pub open spec fn winsize_bytes(w: (u16, u16, u16, u16)) -> Seq<u8> {
+    super::meta::le(w.0 as u64, 2) + super::meta::le(w.1 as u64, 2) + super::meta::le(w.2 as u64, 2) + super::meta::le(w.3 as u64, 2)
+}
+
+/// [`termios_bytes`], computed.
+pub fn termios_to_bytes(t: Termios) -> (r: Vec<u8>)
+    ensures
+        r@ == termios_bytes(t),
+{
+    let mut r = Vec::new();
+    push_le(&mut r, t.iflag as u64, 4);
+    push_le(&mut r, t.oflag as u64, 4);
+    push_le(&mut r, t.cflag as u64, 4);
+    push_le(&mut r, t.lflag as u64, 4);
+    r.push(t.line);
+    let ghost head = r@;
+    let mut i: usize = 0;
+    while i < NCCS
+        invariant
+            i <= NCCS,
+            r@ == head + t.cc@.take(i as int),
+        decreases NCCS - i,
+    {
+        r.push(t.cc[i]);
+        i += 1;
+        assert(r@ =~= head + t.cc@.take(i as int));
+    }
+    assert(t.cc@.take(NCCS as int) =~= t.cc@);
+    r
+}
+
+/// [`winsize_bytes`], computed.
+pub fn winsize_to_bytes(w: (u16, u16, u16, u16)) -> (r: Vec<u8>)
+    ensures
+        r@ == winsize_bytes(w),
+{
+    let mut r = Vec::new();
+    push_le(&mut r, w.0 as u64, 2);
+    push_le(&mut r, w.1 as u64, 2);
+    push_le(&mut r, w.2 as u64, 2);
+    push_le(&mut r, w.3 as u64, 2);
+    r
+}
+
+/// The 4 bytes of `b` at `at`, least significant first, as a value.
+fn u32_at(b: &[u8], at: usize) -> (r: u32)
+    requires
+        at + 4 <= b@.len(),
+    ensures
+        super::meta::le(r as u64, 4) == b@.subrange(at as int, at + 4),
+{
+    let (x0, x1, x2, x3) = (b[at] as u64, b[at + 1] as u64, b[at + 2] as u64, b[at + 3] as u64);
+    let v: u64 = x0 | (x1 << 8u64) | (x2 << 16u64) | (x3 << 24u64);
+    proof {
+        assert(v < 0x1_0000_0000 && v >> 0u64 & 0xff == x0 && v >> 8u64 & 0xff == x1 && v >> 16u64 & 0xff == x2 && v
+            >> 24u64 & 0xff == x3) by (bit_vector)
+            requires
+                x0 < 256 && x1 < 256 && x2 < 256 && x3 < 256,
+                v == x0 | (x1 << 8u64) | (x2 << 16u64) | (x3 << 24u64),
+        ;
+        assert(super::meta::le(v, 4) =~= b@.subrange(at as int, at + 4));
+    }
+    v as u32
+}
+
+/// The 2 bytes of `b` at `at`, least significant first, as a value.
+fn u16_at(b: &[u8], at: usize) -> (r: u16)
+    requires
+        at + 2 <= b@.len(),
+    ensures
+        super::meta::le(r as u64, 2) == b@.subrange(at as int, at + 2),
+{
+    let (x0, x1) = (b[at] as u64, b[at + 1] as u64);
+    let v: u64 = x0 | (x1 << 8u64);
+    proof {
+        assert(v < 0x1_0000 && v >> 0u64 & 0xff == x0 && v >> 8u64 & 0xff == x1) by (bit_vector)
+            requires
+                x0 < 256 && x1 < 256,
+                v == x0 | (x1 << 8u64),
+        ;
+        assert(super::meta::le(v, 2) =~= b@.subrange(at as int, at + 2));
+    }
+    v as u16
+}
+
+/// The settings whose bytes are the first 36 of `b`.
+pub fn termios_from_bytes(b: &[u8]) -> (r: Termios)
+    requires
+        b@.len() >= TERMIOS_SIZE,
+    ensures
+        termios_bytes(r) == b@.take(TERMIOS_SIZE as int),
+{
+    let mut cc = [0u8; NCCS];
+    let mut i: usize = 0;
+    while i < NCCS
+        invariant
+            i <= NCCS,
+            b@.len() >= TERMIOS_SIZE,
+            cc@.len() == NCCS,
+            forall|k: int| 0 <= k < i ==> cc@[k] == b@[17 + k],
+        decreases NCCS - i,
+    {
+        cc[i] = b[17 + i];
+        i += 1;
+    }
+    let r = Termios {
+        iflag: u32_at(b, 0),
+        oflag: u32_at(b, 4),
+        cflag: u32_at(b, 8),
+        lflag: u32_at(b, 12),
+        line: b[16],
+        cc,
+    };
+    proof {
+        assert(termios_bytes(r) =~= b@.take(TERMIOS_SIZE as int));
+    }
+    r
+}
+
+/// The window size whose bytes are the first 8 of `b`.
+pub fn winsize_from_bytes(b: &[u8]) -> (r: (u16, u16, u16, u16))
+    requires
+        b@.len() >= WINSIZE_SIZE,
+    ensures
+        winsize_bytes(r) == b@.take(WINSIZE_SIZE as int),
+{
+    let r = (u16_at(b, 0), u16_at(b, 2), u16_at(b, 4), u16_at(b, 6));
+    proof {
+        assert(winsize_bytes(r) =~= b@.take(WINSIZE_SIZE as int));
+    }
+    r
+}
+
 /// A terminal: its settings and window size, the line being edited, and
 /// the completed lines, oldest first.
 pub struct Tty {
@@ -413,6 +560,54 @@ impl Tty {
         &&& self.held + self.line@.len() <= N_TTY_BUF_SIZE
         &&& self.lines@.len() <= MAX_LINES
         &&& self.cooked@ == self.taken@ + flat(self.lines())
+    }
+
+    /// The settings.
+    pub fn get_termios(&self) -> (r: Termios)
+        ensures
+            r == self.settings(),
+    {
+        self.termios
+    }
+
+    /// The window size.
+    pub fn get_winsize(&self) -> (r: (u16, u16, u16, u16))
+        ensures
+            r == self.window(),
+    {
+        self.winsize
+    }
+
+    /// Changes the settings, and nothing else.
+    pub fn set_termios(&mut self, t: Termios)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self).settings() == t,
+            final(self).window() == old(self).window(),
+            final(self).line() == old(self).line(),
+            final(self).lines() == old(self).lines(),
+            final(self).cooked() == old(self).cooked(),
+            final(self).taken() == old(self).taken(),
+    {
+        self.termios = t;
+    }
+
+    /// Changes the window size, and nothing else.
+    pub fn set_winsize(&mut self, w: (u16, u16, u16, u16))
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self).window() == w,
+            final(self).settings() == old(self).settings(),
+            final(self).line() == old(self).line(),
+            final(self).lines() == old(self).lines(),
+            final(self).cooked() == old(self).cooked(),
+            final(self).taken() == old(self).taken(),
+    {
+        self.winsize = w;
     }
 
     /// A console with its default settings, an empty window size, and no

@@ -20,6 +20,7 @@ use super::{
     meta::{self, STAT_SIZE},
     paging::{Flags, PageTables, VPN_LIMIT},
     perm::Creds,
+    tty::{self, TERMIOS_SIZE, Tty, WINSIZE_SIZE},
 };
 use alloc::vec::Vec;
 use vstd::prelude::*;
@@ -84,8 +85,15 @@ pub const MAX_RW_COUNT: u64 = 0x7fff_f000;
 /// The most segments one `writev` takes: Linux's `UIO_MAXIOV`.
 pub const UIO_MAXIOV: u64 = 1024;
 
-/// The terminal `ioctl` that reads the window size.
+/// The terminal `ioctl`s: read and set the settings (setting them after
+/// output drains, or also flushing input), and read and set the window
+/// size.
+pub const TCGETS: u64 = 0x5401;
+pub const TCSETS: u64 = 0x5402;
+pub const TCSETSW: u64 = 0x5403;
+pub const TCSETSF: u64 = 0x5404;
 pub const TIOCGWINSZ: u64 = 0x5413;
+pub const TIOCSWINSZ: u64 = 0x5414;
 
 /// `rt_sigprocmask`'s ways to change the mask.
 pub const SIG_BLOCK: u64 = 0;
@@ -165,8 +173,13 @@ pub enum Pending {
     /// A `writev` writing its segments, which the state keeps: segment
     /// `next` is being copied, and `done` bytes are written.
     WritevData { next: usize, done: u64 },
-    /// An `ioctl` writing the window size.
-    Winsize,
+    /// An `ioctl` writing a terminal's settings or window size, `size`
+    /// bytes.
+    IoctlOut { size: u64 },
+    /// An `ioctl` reading new settings, which flush input if `flush`.
+    TermiosIn { flush: bool },
+    /// An `ioctl` reading a new window size.
+    WinsizeIn,
     /// An `rt_sigprocmask` that asked for the new mask, which changes the
     /// mask as `how` says, then writes the old one to `oset`, unless null.
     SigmaskNew { how: u64, oset: u64 },
@@ -222,6 +235,8 @@ pub struct KernelState {
     /// The process's descriptors, and its current directory.
     files: Files,
     cwd: usize,
+    /// The console's terminal.
+    tty: Tty,
 }
 
 /// Whether the `len` bytes from `address` all lie in user space: Linux's
@@ -383,6 +398,7 @@ impl KernelState {
         &&& self.pending matches Pending::Write { asked } ==> asked <= MAX_RW_COUNT
         &&& self.pending matches Pending::WritevSegments { count } ==> 1 <= count <= UIO_MAXIOV
         &&& self.pending matches Pending::WritevData { next, done } ==> writev_ok(self.segments@, next as int, done)
+        &&& self.tty.wf()
         &&& self.fs.wf()
         &&& self.fs.named_all()
         &&& self.fs.files_in(self.initramfs_len as int)
@@ -393,6 +409,11 @@ impl KernelState {
         &&& self.pending matches Pending::Read { offset, asked, .. } ==> offset + asked <= u64::MAX && asked <= MAX_RW_COUNT
         &&& self.pending matches Pending::Out { len } ==> len <= 0x7fff_ffff
         &&& self.pending matches Pending::PathFor { call: PathCall::Readlink { size, .. }, .. } ==> size <= 0x7fff_ffff
+    }
+
+    /// The console's terminal.
+    pub closed spec fn tty(&self) -> Tty {
+        self.tty
     }
 
     /// The file tree.
@@ -486,6 +507,7 @@ impl KernelState {
             initramfs_len,
             files,
             cwd: ROOT,
+            tty: Tty::new(),
         }
     }
 
@@ -725,18 +747,34 @@ pub open spec fn syscall_spec(a: KernelState, b: KernelState, number: u64, args:
     } else if number == SYS_IOCTL {
         let fd = args[0] & 0xffff_ffff;
         let (request, arg) = (args[1] & 0xffff_ffff, args[2]);
+        let size = if request == TCGETS || request == TCSETS || request == TCSETSW || request == TCSETSF {
+            TERMIOS_SIZE as u64
+        } else {
+            WINSIZE_SIZE as u64
+        };
         if !file::is_open(a.files(), fd) {
             actions == seq![Action::Return((-EBADF) as i64)] && unchanged
-        } else if !file::console(a.fs(), file::open_file(a.files(), fd).ino as int) || request != TIOCGWINSZ {
+        } else if !file::console(a.fs(), file::open_file(a.files(), fd).ino as int) || !(request == TCGETS || request
+            == TCSETS || request == TCSETSW || request == TCSETSF || request == TIOCGWINSZ || request == TIOCSWINSZ) {
             actions == seq![Action::Return((-ENOTTY) as i64)] && unchanged
-        } else if !user_range(arg, 8) {
+        } else if !user_range(arg, size) {
             actions == seq![Action::Return((-EFAULT) as i64)] && unchanged
-        } else {
-            // The serial console's window size: no rows and no columns, as
-            // Linux reports it.
+        } else if request == TCGETS || request == TIOCGWINSZ {
+            let out = if request == TCGETS {
+                tty::termios_bytes(a.tty().settings())
+            } else {
+                tty::winsize_bytes(a.tty().window())
+            };
             &&& actions.len() == 1
-            &&& actions[0] matches Action::CopyToUser { address, bytes } && address == arg && bytes@ == seq![0u8, 0, 0, 0, 0, 0, 0, 0]
-            &&& b.pending() == Pending::Winsize
+            &&& actions[0] matches Action::CopyToUser { address, bytes } && address == arg && bytes@ == out
+            &&& b.pending() == Pending::IoctlOut { size }
+        } else {
+            &&& actions == seq![Action::CopyFromUser { address: arg, len: size, to: Sink::Kernel }]
+            &&& b.pending() == if request == TIOCSWINSZ {
+                Pending::WinsizeIn
+            } else {
+                Pending::TermiosIn { flush: request == TCSETSF }
+            }
         }
     } else if number == SYS_EXIT || number == SYS_EXIT_GROUP {
         // The status is the low byte of the `int` argument.
@@ -1038,8 +1076,12 @@ pub open spec fn munmap_spec(a: Memory, b: Memory, args: [u64; 6], actions: Seq<
 pub open spec fn copied_spec(a: KernelState, b: KernelState, len: u64, actions: Seq<Action>) -> bool {
     match a.pending() {
         Pending::Write { asked } => actions == seq![Action::Return(write_result(asked, len))] && b.pending() == Pending::Nothing,
-        Pending::SigmaskOld | Pending::Winsize => {
+        Pending::SigmaskOld => {
             &&& actions == seq![Action::Return(if len < 8 { (-EFAULT) as i64 } else { 0 })]
+            &&& b.pending() == Pending::Nothing
+        },
+        Pending::IoctlOut { size } => {
+            &&& actions == seq![Action::Return(if len < size { (-EFAULT) as i64 } else { 0 })]
             &&& b.pending() == Pending::Nothing
         },
         Pending::WritevData { next, done } => {
@@ -1117,6 +1159,37 @@ pub open spec fn copied_in_spec(a: KernelState, b: KernelState, bytes: Seq<u8>, 
         Pending::OpenPath { dirfd, flags, .. } => open_done_spec(a, b, dirfd, flags, bytes, actions),
         Pending::StatPath { dirfd, flags, buf, .. } => stat_done_spec(a, b, dirfd, flags, buf, bytes, actions),
         Pending::PathFor { call, .. } => path_done_spec(a, b, call, bytes, actions),
+        Pending::TermiosIn { flush } => {
+            let t = a.tty();
+            let u = b.tty();
+            &&& b.pending() == Pending::Nothing
+            &&& if bytes.len() < TERMIOS_SIZE {
+                actions == seq![Action::Return((-EFAULT) as i64)] && u == t
+            } else {
+                &&& actions == seq![Action::Return(0)]
+                &&& tty::termios_bytes(u.settings()) == bytes.take(TERMIOS_SIZE as int)
+                &&& u.window() == t.window()
+                &&& u.cooked() == t.cooked()
+                &&& if flush {
+                    u.line().len() == 0 && u.lines().len() == 0 && u.taken() == t.taken() + tty::flat(t.lines())
+                } else {
+                    u.line() == t.line() && u.lines() == t.lines() && u.taken() == t.taken()
+                }
+            }
+        },
+        Pending::WinsizeIn => {
+            let t = a.tty();
+            let u = b.tty();
+            &&& b.pending() == Pending::Nothing
+            &&& if bytes.len() < WINSIZE_SIZE {
+                actions == seq![Action::Return((-EFAULT) as i64)] && u == t
+            } else {
+                &&& actions == seq![Action::Return(0)]
+                &&& tty::winsize_bytes(u.window()) == bytes.take(WINSIZE_SIZE as int)
+                &&& u.settings() == t.settings() && u.line() == t.line() && u.lines() == t.lines()
+                &&& u.cooked() == t.cooked() && u.taken() == t.taken()
+            }
+        },
         _ => actions == Seq::<Action>::empty() && b.pending() == a.pending() && b.blocked() == a.blocked(),
     }
 }
@@ -1144,6 +1217,12 @@ pub open spec fn same_fs(a: KernelState, b: KernelState) -> bool {
     b.fs() == a.fs() && b.initramfs_len() == a.initramfs_len()
 }
 
+/// Whether `event`, with `a` waiting on what it was, may change the
+/// terminal: new settings or a new window size arriving.
+pub open spec fn changes_tty(a: KernelState, event: Event) -> bool {
+    event is CopiedIn && (a.pending() is TermiosIn || a.pending() is WinsizeIn)
+}
+
 /// Whether `event`, with `a` waiting on what it was, may change the current
 /// directory: a `chdir` whose path arrives.
 pub open spec fn changes_cwd(a: KernelState, event: Event) -> bool {
@@ -1158,6 +1237,7 @@ pub fn step(state: &mut KernelState, event: Event) -> (actions: Vec<Action>)
     ensures
         final(state).wf(),
         same_fs(*old(state), *final(state)),
+        !changes_tty(*old(state), event) ==> final(state).tty() == old(state).tty(),
         !changes_cwd(*old(state), event) ==> final(state).cwd() == old(state).cwd(),
         !changes_files(*old(state), event) ==> final(state).files() == old(state).files(),
         match event {
@@ -1179,6 +1259,7 @@ fn syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> (actions: Ve
     ensures
         final(state).wf(),
         same_tree(*old(state), *final(state)),
+        final(state).tty() == old(state).tty(),
         !(number == SYS_CLOSE || number == SYS_DUP || number == SYS_DUP3 || number == SYS_FCNTL || number == SYS_LSEEK)
             ==> final(state).files() == old(state).files(),
         syscall_spec(*old(state), *final(state), number, args, actions@),
@@ -1229,28 +1310,30 @@ fn syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> (actions: Ve
             },
             None => false,
         };
+        let termios = request == TCGETS || request == TCSETS || request == TCSETSW || request == TCSETSF;
+        let known = termios || request == TIOCGWINSZ || request == TIOCSWINSZ;
+        let size = if termios { TERMIOS_SIZE as u64 } else { WINSIZE_SIZE as u64 };
         if open.is_none() {
             actions.push(Action::Return(-EBADF));
-        } else if !console || request != TIOCGWINSZ {
+        } else if !console || !known {
             actions.push(Action::Return(-ENOTTY));
-        } else if arg > USER_LIMIT - 8 {
+        } else if arg > USER_LIMIT - size {
             actions.push(Action::Return(-EFAULT));
+        } else if request == TCGETS || request == TIOCGWINSZ {
+            let bytes = if request == TCGETS {
+                tty::termios_to_bytes(state.tty.get_termios())
+            } else {
+                tty::winsize_to_bytes(state.tty.get_winsize())
+            };
+            state.pending = Pending::IoctlOut { size };
+            actions.push(Action::CopyToUser { address: arg, bytes });
         } else {
-            state.pending = Pending::Winsize;
-            let mut zeros = Vec::new();
-            let mut k = 0;
-            while k < 8
-                invariant
-                    k <= 8,
-                    zeros@.len() == k,
-                    forall|j: int| 0 <= j < k ==> zeros@[j] == 0,
-                decreases 8 - k,
-            {
-                zeros.push(0u8);
-                k += 1;
-            }
-            assert(zeros@ =~= seq![0u8, 0, 0, 0, 0, 0, 0, 0]);
-            actions.push(Action::CopyToUser { address: arg, bytes: zeros });
+            state.pending = if request == TIOCSWINSZ {
+                Pending::WinsizeIn
+            } else {
+                Pending::TermiosIn { flush: request == TCSETSF }
+            };
+            actions.push(Action::CopyFromUser { address: arg, len: size, to: Sink::Kernel });
         }
     } else if number == SYS_EXIT || number == SYS_EXIT_GROUP {
         proof {
@@ -1530,6 +1613,7 @@ fn memory_syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> (acti
     ensures
         final(state).wf(),
         same_tree(*old(state), *final(state)),
+        final(state).tty() == old(state).tty(),
         final(state).files() == old(state).files(),
         memory_spec(*old(state), *final(state), number, args, actions@),
 {
@@ -1721,6 +1805,7 @@ fn start_writev(state: &mut KernelState, bytes: &[u8], count: u64) -> (actions: 
     ensures
         final(state).wf(),
         same_tree(*old(state), *final(state)),
+        final(state).tty() == old(state).tty(),
         final(state).files() == old(state).files(),
         writev_started(*old(state), *final(state), bytes@, count as int, actions@),
 {
@@ -1844,6 +1929,7 @@ fn copied(state: &mut KernelState, len: u64) -> (actions: Vec<Action>)
     ensures
         final(state).wf(),
         same_tree(*old(state), *final(state)),
+        final(state).tty() == old(state).tty(),
         !(old(state).pending() is Read || old(state).pending() is Dents) ==> final(state).files() == old(state).files(),
         copied_spec(*old(state), *final(state), len, actions@),
 {
@@ -1860,9 +1946,13 @@ fn copied(state: &mut KernelState, len: u64) -> (actions: Vec<Action>)
             };
             actions.push(Action::Return(result));
         },
-        Pending::SigmaskOld | Pending::Winsize => {
+        Pending::SigmaskOld => {
             state.pending = Pending::Nothing;
             actions.push(Action::Return(if len < 8 { -EFAULT } else { 0 }));
+        },
+        Pending::IoctlOut { size } => {
+            state.pending = Pending::Nothing;
+            actions.push(Action::Return(if len < size { -EFAULT } else { 0 }));
         },
         Pending::WritevData { next, done } => {
             let asked = state.segments[next].1;
@@ -1928,6 +2018,7 @@ fn open_done(state: &mut KernelState, dirfd: u64, flags: u64, bytes: &[u8]) -> (
     ensures
         final(state).wf(),
         same_tree(*old(state), *final(state)),
+        final(state).tty() == old(state).tty(),
         open_done_spec(*old(state), *final(state), dirfd, flags, bytes@, actions@),
 {
     let mut actions = Vec::new();
@@ -1970,6 +2061,7 @@ fn stat_done(state: &mut KernelState, dirfd: u64, flags: u64, buf: u64, bytes: &
     ensures
         final(state).wf(),
         same_tree(*old(state), *final(state)),
+        final(state).tty() == old(state).tty(),
         final(state).files() == old(state).files(),
         stat_done_spec(*old(state), *final(state), dirfd, flags, buf, bytes@, actions@),
 {
@@ -2047,6 +2139,7 @@ fn path_done(state: &mut KernelState, call: PathCall, bytes: &[u8]) -> (actions:
     ensures
         final(state).wf(),
         same_fs(*old(state), *final(state)),
+        final(state).tty() == old(state).tty(),
         final(state).files() == old(state).files(),
         !(call is Chdir) ==> final(state).cwd() == old(state).cwd(),
         path_done_spec(*old(state), *final(state), call, bytes@, actions@),
@@ -2110,6 +2203,7 @@ fn found(state: &mut KernelState, call: PathCall, n: usize, ino: usize, creds: C
     ensures
         final(state).wf(),
         same_fs(*old(state), *final(state)),
+        final(state).tty() == old(state).tty(),
         final(state).files() == old(state).files(),
         !(call is Chdir) ==> final(state).cwd() == old(state).cwd(),
         path_found(*old(state), *final(state), call, n as int, ino as int, actions@),
@@ -2188,12 +2282,38 @@ fn copied_in(state: &mut KernelState, bytes: &[u8]) -> (actions: Vec<Action>)
             state,
         ).cwd(),
         !(old(state).pending() is OpenPath) ==> final(state).files() == old(state).files(),
+        !(old(state).pending() is TermiosIn || old(state).pending() is WinsizeIn) ==> final(state).tty() == old(
+            state,
+        ).tty(),
         copied_in_spec(*old(state), *final(state), bytes@, actions@),
 {
     let mut actions = Vec::new();
     if let Pending::OpenPath { dirfd, flags, .. } = state.pending {
         state.pending = Pending::Nothing;
         return open_done(state, dirfd, flags, bytes);
+    }
+    if let Pending::TermiosIn { flush } = state.pending {
+        state.pending = Pending::Nothing;
+        if bytes.len() < TERMIOS_SIZE {
+            actions.push(Action::Return(-EFAULT));
+        } else {
+            state.tty.set_termios(tty::termios_from_bytes(bytes));
+            if flush {
+                state.tty.flush();
+            }
+            actions.push(Action::Return(0));
+        }
+        return actions;
+    }
+    if let Pending::WinsizeIn = state.pending {
+        state.pending = Pending::Nothing;
+        if bytes.len() < WINSIZE_SIZE {
+            actions.push(Action::Return(-EFAULT));
+        } else {
+            state.tty.set_winsize(tty::winsize_from_bytes(bytes));
+            actions.push(Action::Return(0));
+        }
+        return actions;
     }
     if let Pending::PathFor { call, .. } = state.pending {
         state.pending = Pending::Nothing;
@@ -2756,8 +2876,9 @@ mod tests {
     }
 
     #[test]
-    fn ioctl_reports_an_empty_window_and_refuses_other_requests() {
+    fn ioctl_reads_and_sets_the_terminal() {
         let mut state = state();
+        // The window size starts empty, as Linux's serial console has it.
         assert_eq!(
             syscall(&mut state, SYS_IOCTL, [1, TIOCGWINSZ, 0x1000, 0, 0, 0]),
             [Action::CopyToUser {
@@ -2770,12 +2891,90 @@ mod tests {
             [Action::Return(0)]
         );
         assert_eq!(
-            syscall(&mut state, SYS_IOCTL, [1, 0x5401, 0x1000, 0, 0, 0]),
+            syscall(&mut state, SYS_IOCTL, [1, TIOCSWINSZ, 0x1000, 0, 0, 0]),
+            [Action::CopyFromUser {
+                address: 0x1000,
+                len: 8,
+                to: Sink::Kernel
+            }]
+        );
+        let size = vec![24, 0, 80, 0, 0, 0, 0, 0];
+        assert_eq!(
+            step(
+                &mut state,
+                Event::CopiedIn {
+                    bytes: size.clone()
+                }
+            ),
+            [Action::Return(0)]
+        );
+        assert_eq!(
+            syscall(&mut state, SYS_IOCTL, [0, TIOCGWINSZ, 0x1000, 0, 0, 0]),
+            [Action::CopyToUser {
+                address: 0x1000,
+                bytes: size
+            }]
+        );
+        step(&mut state, Event::Copied { len: 8 });
+        // TCGETS: the console's settings, 36 bytes; c_lflag at 12, with
+        // ICANON and ECHO; VERASE, DEL, at 17 + 2.
+        let Action::CopyToUser { bytes, .. } =
+            &syscall(&mut state, SYS_IOCTL, [1, TCGETS, 0x2000, 0, 0, 0])[0]
+        else {
+            panic!()
+        };
+        assert_eq!(bytes.len(), 36);
+        let lflag = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
+        assert_eq!(lflag & (tty::ICANON | tty::ECHO), tty::ICANON | tty::ECHO);
+        assert_eq!(bytes[19], tty::DEL);
+        assert_eq!(
+            step(&mut state, Event::Copied { len: 35 }),
+            [Action::Return(-EFAULT)]
+        );
+        // TCSETS with echo off, read back.
+        let mut quiet = bytes.clone();
+        quiet[12] &= !(tty::ECHO as u8);
+        syscall(&mut state, SYS_IOCTL, [1, TCSETS, 0x2000, 0, 0, 0]);
+        assert_eq!(
+            step(
+                &mut state,
+                Event::CopiedIn {
+                    bytes: quiet.clone()
+                }
+            ),
+            [Action::Return(0)]
+        );
+        assert_eq!(
+            syscall(&mut state, SYS_IOCTL, [1, TCGETS, 0x2000, 0, 0, 0]),
+            [Action::CopyToUser {
+                address: 0x2000,
+                bytes: quiet
+            }]
+        );
+        step(&mut state, Event::Copied { len: 36 });
+        // A short copy in changes nothing.
+        syscall(&mut state, SYS_IOCTL, [1, TCSETSF, 0x2000, 0, 0, 0]);
+        assert_eq!(
+            step(&mut state, Event::CopiedIn { bytes: vec![0; 35] }),
+            [Action::Return(-EFAULT)]
+        );
+        // Another request, another file, or no file.
+        assert_eq!(
+            syscall(&mut state, SYS_IOCTL, [1, 0x5409, 0x1000, 0, 0, 0]),
+            [Action::Return(-ENOTTY)]
+        );
+        let fd = open(&mut state, b"/etc/passwd", file::O_RDONLY) as u64;
+        assert_eq!(
+            syscall(&mut state, SYS_IOCTL, [fd, TCGETS, 0x1000, 0, 0, 0]),
             [Action::Return(-ENOTTY)]
         );
         assert_eq!(
-            syscall(&mut state, SYS_IOCTL, [4, TIOCGWINSZ, 0x1000, 0, 0, 0]),
+            syscall(&mut state, SYS_IOCTL, [9, TIOCGWINSZ, 0x1000, 0, 0, 0]),
             [Action::Return(-EBADF)]
+        );
+        assert_eq!(
+            syscall(&mut state, SYS_IOCTL, [1, TCGETS, USER_LIMIT - 35, 0, 0, 0]),
+            [Action::Return(-EFAULT)]
         );
     }
 
