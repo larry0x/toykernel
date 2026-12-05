@@ -107,6 +107,7 @@ fn runs_init_in_user_mode() {
          toykernel: memory: 256 MiB\n\
          toykernel: heap ok\n\
          toykernel: kernel page tables on: 133 tables\n\
+         toykernel: initramfs: 16 inodes\n\
          hello from EL0\n\
          ok\n\
          toykernel: unimplemented syscall 999\n\
@@ -173,4 +174,30 @@ fn runs_busybox_seq_through_stdio() {
         !output.contains("unimplemented syscall"),
         "the kernel printed:\n{output}"
     );
+}
+
+#[test]
+#[ignore = "needs the kernel image; run `just kernel-boot-test`"]
+fn runs_init_through_a_symlink() {
+    // `/bin/echo` is a symlink to `busybox`, which runs the applet its first
+    // argument names.
+    let output = boot("init=/bin/echo hello through a symlink");
+    assert!(
+        output.contains("hello through a symlink\ntoykernel: init exited with status 0\n"),
+        "the kernel printed:\n{output}"
+    );
+}
+
+#[test]
+#[ignore = "needs the kernel image; run `just kernel-boot-test`"]
+fn refuses_an_init_it_cannot_run() {
+    // ENOENT is 2; EACCES, for a file without an execute bit, 13.
+    for (init, error) in [("/bin/nope", 2), ("/etc/passwd", 13)] {
+        let output = boot_raw(&format!("init={init}"));
+        assert!(
+            output.contains("toykernel: panic")
+                && output.contains(&format!("cannot run init {init}: error {error}\n")),
+            "the kernel printed:\n{output}"
+        );
+    }
 }

@@ -1,0 +1,26 @@
+# The initramfs, in the format of Linux's usr/gen_init_cpio:
+#   dir <name> <mode> <uid> <gid>
+#   file <name> <location> <mode> <uid> <gid>
+#   slink <name> <target> <mode> <uid> <gid>
+#   nod <name> <mode> <uid> <gid> <type> <major> <minor>
+# A location is relative to this file's directory, or `$NAME` for the path
+# in environment variable NAME. build.rs writes the archive.
+
+dir /bin 0755 0 0
+file /bin/busybox $TOYKERNEL_BUSYBOX 0755 0 0
+slink /bin/sh busybox 0777 0 0
+slink /bin/cat busybox 0777 0 0
+slink /bin/echo busybox 0777 0 0
+slink /bin/ls busybox 0777 0 0
+slink /bin/pwd busybox 0777 0 0
+slink /bin/whoami busybox 0777 0 0
+
+dir /dev 0755 0 0
+nod /dev/console 0600 0 0 c 5 1
+
+dir /etc 0755 0 0
+file /etc/group etc/group 0644 0 0
+file /etc/passwd etc/passwd 0644 0 0
+
+dir /root 0700 0 0
+dir /tmp 01777 0 0
