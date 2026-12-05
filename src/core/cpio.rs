@@ -213,6 +213,20 @@ pub fn parse(archive: &[u8]) -> (r: Result<Vec<Entry>, Error>)
             }
             k += 1;
         }
+        // Every field, read or not, must be 8 hexadecimal digits.
+        let mut f: usize = 0;
+        while f < 13
+            invariant
+                f <= 13,
+                at + HEADER <= len,
+                len == archive@.len(),
+            decreases 13 - f,
+        {
+            if field(archive, at, f).is_none() {
+                return Err(Error::BadHeader);
+            }
+            f += 1;
+        }
         let mode = match field(archive, at, 1) {
             Some(v) => v,
             None => return Err(Error::BadHeader),
@@ -350,10 +364,14 @@ pub mod tests {
         let mut bad = a.clone();
         bad[5] = b'2';
         assert_eq!(parse(&bad), Err(Error::BadHeader));
-        // A digit of the mode field, bytes 14 to 21.
-        let mut not_hex = a.clone();
-        not_hex[15] = b'g';
-        assert_eq!(parse(&not_hex), Err(Error::BadHeader));
+        // A digit of the mode field, bytes 14 to 21, and of the inode and
+        // check fields, which the kernel does not use, bytes 6 to 13 and 102
+        // to 109.
+        for at in [15, 7, 109] {
+            let mut not_hex = a.clone();
+            not_hex[at] = b'g';
+            assert_eq!(parse(&not_hex), Err(Error::BadHeader), "byte {at}");
+        }
     }
 
     #[test]
