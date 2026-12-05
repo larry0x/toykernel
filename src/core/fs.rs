@@ -91,7 +91,8 @@ pub enum Error {
     /// A symlink's target is empty, or as long as [`PATH_MAX`] or longer.
     BadSymlink,
     /// An entry's type is not a directory, a regular file, a symlink, or a
-    /// character device.
+    /// character device; or it is not a directory and has more than one
+    /// name, a hard link, whose data the archive stores in one entry only.
     Unsupported,
     /// More inodes than [`MAX_INODES`].
     TooLarge,
@@ -678,6 +679,11 @@ impl Fs {
         } else {
             return Err(Error::Unsupported);
         };
+        // shortcut: hard links are refused; share the inode when an
+        // initramfs needs them.
+        if e.nlink > 1 && !matches!(kind, Kind::Directory) {
+            return Err(Error::Unsupported);
+        }
         let target = match kind {
             Kind::Symlink => {
                 if e.data_len == 0 || e.data_len >= PATH_MAX {
@@ -1021,6 +1027,14 @@ mod tests {
         );
         assert_eq!(build(&[("a/..", 0o040755, b"")]), Some(Error::BadName));
         assert_eq!(build(&[("p", 0o010644, b"")]), Some(Error::Unsupported));
+        // A file with two names, by its link count, bytes 38 to 45; a
+        // directory's count is its subdirectories plus 2.
+        let mut linked = archive(&[("f", 0o100644, b"data")]);
+        linked[45] = b'2';
+        assert_eq!(Fs::from_archive(&linked).err(), Some(Error::Unsupported));
+        let mut dir = archive(&[("d", 0o040755, b"")]);
+        dir[45] = b'2';
+        assert!(Fs::from_archive(&dir).is_ok());
         assert_eq!(build(&[("l", 0o120777, b"")]), Some(Error::BadSymlink));
         let long = vec![b'a'; PATH_MAX];
         assert_eq!(build(&[("l", 0o120777, &long)]), Some(Error::BadSymlink));

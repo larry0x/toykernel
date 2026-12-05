@@ -26,6 +26,8 @@ pub struct Entry {
     pub mode: u32,
     pub uid: u32,
     pub gid: u32,
+    /// The number of names the file has: more than 1 for a hard link.
+    pub nlink: u32,
     /// For a device file, its major and minor numbers.
     pub rdev_major: u32,
     pub rdev_minor: u32,
@@ -239,6 +241,10 @@ pub fn parse(archive: &[u8]) -> (r: Result<Vec<Entry>, Error>)
             Some(v) => v,
             None => return Err(Error::BadHeader),
         };
+        let nlink = match field(archive, at, 4) {
+            Some(v) => v,
+            None => return Err(Error::BadHeader),
+        };
         let size = match field(archive, at, 6) {
             Some(v) => v as usize,
             None => return Err(Error::BadHeader),
@@ -280,7 +286,7 @@ pub fn parse(archive: &[u8]) -> (r: Result<Vec<Entry>, Error>)
         if entries.len() >= MAX_ENTRIES {
             return Err(Error::TooLarge);
         }
-        entries.push(Entry { name_at, name_len, data_at, data_len: size, mode, uid, gid, rdev_major, rdev_minor });
+        entries.push(Entry { name_at, name_len, data_at, data_len: size, mode, uid, gid, nlink, rdev_major, rdev_minor });
         at = match align4(data_at + size) {
             Some(next) => next,
             None => return Err(Error::Truncated),
