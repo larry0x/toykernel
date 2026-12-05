@@ -2976,6 +2976,69 @@ mod tests {
     }
 
     #[test]
+    fn writev_copies_a_long_segment_in_chunks_then_the_next() {
+        let mut state = state();
+        syscall(&mut state, SYS_WRITEV, [1, 0x1000, 2, 0, 0, 0]);
+        assert_eq!(
+            step(
+                &mut state,
+                Event::CopiedIn {
+                    bytes: iovecs(&[(0x10000, 5000), (0x20000, 10)])
+                }
+            ),
+            [Action::CopyFromUser {
+                address: 0x10000,
+                len: CHUNK,
+                to: Sink::Kernel
+            }]
+        );
+        // The rest of the first segment, from offset 4096.
+        assert_eq!(
+            step(
+                &mut state,
+                Event::CopiedIn {
+                    bytes: vec![b'a'; 4096]
+                }
+            ),
+            [
+                Action::Console(vec![b'a'; 4096]),
+                Action::CopyFromUser {
+                    address: 0x10000 + 4096,
+                    len: 904,
+                    to: Sink::Kernel
+                }
+            ]
+        );
+        // Then the second segment, from its start.
+        assert_eq!(
+            step(
+                &mut state,
+                Event::CopiedIn {
+                    bytes: vec![b'b'; 904]
+                }
+            ),
+            [
+                Action::Console(vec![b'b'; 904]),
+                Action::CopyFromUser {
+                    address: 0x20000,
+                    len: 10,
+                    to: Sink::Kernel
+                }
+            ]
+        );
+        // A short copy there ends the call: 5,000 bytes, and 3 more.
+        assert_eq!(
+            step(
+                &mut state,
+                Event::CopiedIn {
+                    bytes: b"xyz".to_vec()
+                }
+            ),
+            [Action::Console(b"xyz".to_vec()), Action::Return(5003)]
+        );
+    }
+
+    #[test]
     fn writev_stops_at_a_short_copy() {
         let mut state = state();
         syscall(&mut state, SYS_WRITEV, [1, 0x1000, 2, 0, 0, 0]);
