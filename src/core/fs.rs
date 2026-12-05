@@ -460,7 +460,6 @@ impl Fs {
     /// root.
     /// shortcut: the archive's `.` entry does not set the root's mode and
     /// owner; read it when an initramfs needs another.
-    #[allow(clippy::vec_init_then_push, reason = "Verus has no specification for vec!")]
     pub fn new() -> (r: Fs)
         ensures
             r.wf(),
@@ -611,7 +610,6 @@ impl Fs {
     /// The inode `path` names, looked up from directory `cwd` if it is
     /// relative, for `creds`; following a symlink it ends in if
     /// `follow_last`, or if a `/` follows it.
-    #[allow(clippy::len_zero, reason = "Verus has no specification for is_empty")]
     pub fn resolve(&self, cwd: usize, path: &[u8], follow_last: bool, creds: Creds) -> (r: Result<usize, i64>)
         requires
             self.wf(),
@@ -778,7 +776,6 @@ impl Fs {
 
     /// The directory the `to - from` bytes of `buf` at `from` name, from the
     /// root, without following symlinks.
-    #[allow(clippy::question_mark, reason = "Verus has no specification for ? on Option")]
     fn find_dir(&self, buf: &[u8], from: usize, to: usize) -> (r: Option<usize>)
         requires
             self.wf(),

@@ -41,7 +41,6 @@ pub const STACK_BOTTOM: u64 = STACK_TOP - STACK_PAGES * PAGE;
 /// Maps the built-in test program's code page, executable by user code, and
 /// its stack page, writable by user code, into the empty `memory`. Returns
 /// their frames; afterwards nothing else is mapped.
-#[allow(clippy::question_mark, reason = "Verus has no specification for ? on Option")]
 pub fn load_test_program(memory: &mut Memory) -> (r: Option<(u64, u64)>)
     requires
         old(memory).wf(),
@@ -109,9 +108,7 @@ pub open spec fn fills_ok(memory: Memory, fills: Seq<PageFill>, file_len: u64) -
 /// [`STACK_PAGES`] pages of stack below [`STACK_TOP`], into `memory`. Returns
 /// how to fill each page: no copy runs past its frame or past the file,
 /// which is `file_len` bytes long.
-#[allow(clippy::manual_div_ceil, reason = "Verus has no specification for div_ceil")]
 #[allow(unused_variables, reason = "only the specification reads file_len")]
-#[allow(clippy::question_mark, reason = "Verus has no specification for ? on Option")]
 pub fn load(memory: &mut Memory, exe: &Executable, file_len: u64) -> (r: Option<Vec<PageFill>>)
     requires
         old(memory).wf(),

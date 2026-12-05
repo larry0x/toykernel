@@ -710,7 +710,6 @@ impl PageTables {
     }
 
     /// Tables with one level-0 table, in `frame`, which maps nothing.
-    #[allow(clippy::vec_init_then_push, reason = "Verus has no specification for vec!")]
     pub fn new(frame: u64) -> (r: Self)
         requires
             frame < FRAME_LIMIT,

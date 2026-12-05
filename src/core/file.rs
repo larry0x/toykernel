@@ -750,7 +750,6 @@ fn open_from(fs: &Fs, files: &mut Files, start: usize, path: &[u8], flags: u64, 
     }
 }
 
-#[allow(clippy::len_zero, reason = "Verus has no specification for is_empty")]
 pub fn open(fs: &Fs, files: &mut Files, cwd: usize, dirfd: u64, path: &[u8], flags: u64, creds: Creds) -> (r: i64)
     requires
         old(files).wf(),

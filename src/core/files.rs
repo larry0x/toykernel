@@ -483,7 +483,6 @@ impl Files {
     /// Makes descriptor `n` refer to the open file descriptor `d` refers
     /// to, as `dup3` does, first closing `n` if it is open. `EBADF` if `d`
     /// is not open, changing nothing.
-    #[allow(clippy::collapsible_if, reason = "Verus does not support let chains")]
     pub fn dup_to(&mut self, d: u64, n: usize, cloexec: bool) -> (r: Result<(), i64>)
         requires
             old(self).wf(),

@@ -60,7 +60,6 @@ fn read_u32(blob: &[u8], pos: usize) -> (r: Option<u32>)
 /// byte `at` of the property value of `len` bytes at `value`; or `None` if
 /// they run past the value's declared length. Every read of a property's
 /// value goes through here, so none reads past it, into what follows.
-#[allow(clippy::question_mark, clippy::manual_map, reason = "Verus has no specification for ? or map on Option")]
 fn read_value(blob: &[u8], value: usize, len: usize, at: usize, cells: u32) -> (r: Option<u64>)
     requires
         value + len <= blob@.len(),
@@ -130,7 +129,6 @@ fn skip_string(blob: &[u8], pos: usize) -> (r: Option<usize>)
 }
 
 /// `pos` rounded up to a multiple of 4, which tokens are aligned to.
-#[allow(clippy::manual_is_multiple_of, reason = "Verus has no specification for is_multiple_of")]
 fn align4(pos: usize) -> (r: Option<usize>)
     ensures
         r matches Some(aligned) ==> pos <= aligned <= pos + 3,

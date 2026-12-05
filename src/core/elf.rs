@@ -111,7 +111,6 @@ fn read_le(file: &[u8], pos: u64, n: u64) -> (r: Option<u64>)
 
 /// Reads the loadable segments, and where the program headers are, from the
 /// executable `file`.
-#[allow(clippy::manual_div_ceil, reason = "Verus has no specification for div_ceil")]
 pub fn parse(file: &[u8]) -> (r: Result<Executable, Error>)
     ensures
         r matches Ok(exe) ==> {

@@ -323,7 +323,6 @@ pub open spec fn new_mask(old: u64, how: u64, set: u64) -> Option<u64> {
     }
 }
 
-#[allow(clippy::vec_init_then_push, reason = "Verus has no specification for vec!")]
 fn le_bytes_of(v: u64) -> (r: Vec<u8>)
     ensures
         r@ == le_bytes(v),
@@ -1120,8 +1119,6 @@ fn zero_sync_return(frames: &[u64], value: i64) -> (actions: Vec<Action>)
     actions
 }
 
-#[allow(clippy::manual_div_ceil, reason = "Verus has no specification for div_ceil")]
-#[allow(clippy::manual_is_multiple_of, reason = "Verus has no specification for is_multiple_of")]
 fn memory_syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> (actions: Vec<Action>)
     requires
         old(state).wf(),
@@ -1311,7 +1308,6 @@ fn add_segment(segments: &mut Vec<(u64, u64)>, base: u64, len: u64)
 /// negative length is EINVAL; the first segment outside user space is
 /// EFAULT, and a later one ends the list; the total is cut to
 /// `MAX_RW_COUNT`; empty segments are skipped.
-#[allow(clippy::len_zero, reason = "Verus has no specification for is_empty")]
 fn start_writev(state: &mut KernelState, bytes: &[u8], count: u64) -> (actions: Vec<Action>)
     requires
         old(state).wf(),

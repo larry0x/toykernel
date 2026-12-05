@@ -186,8 +186,6 @@ impl Memory {
     /// An empty memory, with frames from `frames`, whose heap starts at
     /// `brk_start`. Every frame `frames` holds now is the kernel's: this
     /// memory never touches it.
-    #[allow(clippy::question_mark, reason = "Verus has no specification for ? on Option")]
-    #[allow(clippy::manual_is_multiple_of, reason = "Verus has no specification for is_multiple_of")]
     pub fn new(frames: FrameAllocator, brk_start: u64) -> (r: Option<Self>)
         requires
             frames.wf(),
@@ -230,7 +228,6 @@ impl Memory {
     /// frame; or, if `vpn` is mapped or no frame is left, maps nothing and
     /// returns `None`. The frame was unallocated: it is no other page's, no
     /// table's, and not the kernel's.
-    #[allow(clippy::question_mark, reason = "Verus has no specification for ? on Option")]
     pub fn map_page(&mut self, vpn: u64, flags: Flags) -> (r: Option<u64>)
         requires
             old(self).wf(),
@@ -600,7 +597,6 @@ impl Memory {
     /// heap's start, past the room for it, or no frame is left, changes
     /// nothing and returns the old break, as Linux does. Returns the frames
     /// it mapped, which the HAL must zero before user code runs.
-    #[allow(clippy::manual_div_ceil, reason = "Verus has no specification for div_ceil")]
     pub fn brk(&mut self, addr: u64) -> (r: (u64, Vec<u64>))
         requires
             old(self).wf(),
@@ -662,7 +658,6 @@ impl Memory {
     /// freed addresses keeps a loop of `mmap` and `munmap` from growing the
     /// page tables. Returns the address and the frames to zero; or `None` if
     /// no room or frame is left, changing nothing.
-    #[allow(clippy::question_mark, reason = "Verus has no specification for ? on Option")]
     pub fn mmap(&mut self, pages: u64, flags: Option<Flags>) -> (r: Option<(u64, Vec<u64>)>)
         requires
             old(self).wf(),

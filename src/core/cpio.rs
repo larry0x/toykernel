@@ -61,7 +61,6 @@ pub open spec fn entry_ok(e: Entry, len: int) -> bool {
 }
 
 /// The value of the hexadecimal digit `b`, or `None`.
-#[allow(clippy::manual_range_contains, reason = "Verus has no specification for RangeInclusive::contains")]
 fn hex_digit(b: u8) -> (r: Option<u32>)
     ensures
         r matches Some(d) ==> d < 16,
@@ -79,7 +78,6 @@ fn hex_digit(b: u8) -> (r: Option<u32>)
 
 /// Field `index` of the header at `at`: 8 hexadecimal digits after the
 /// 6-byte magic.
-#[allow(clippy::question_mark, reason = "Verus has no specification for ? on Option")]
 fn field(archive: &[u8], at: usize, index: usize) -> (r: Option<u32>)
     requires
         at + HEADER <= archive@.len(),
@@ -179,7 +177,6 @@ fn is_trailer(archive: &[u8], at: usize, len: usize) -> bool
 
 /// Reads the entries of the archive, up to its trailer. Every read stays
 /// inside the archive, and every entry's name and data lie in it.
-#[allow(clippy::manual_is_multiple_of, reason = "Verus has no specification for is_multiple_of")]
 pub fn parse(archive: &[u8]) -> (r: Result<Vec<Entry>, Error>)
     ensures
         r matches Ok(entries) ==> {
