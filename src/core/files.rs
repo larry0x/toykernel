@@ -31,13 +31,80 @@ pub struct Fd {
 pub struct OpenFile {
     pub ino: usize,
     pub offset: u64,
-    pub flags: u32,
+    pub flags: u64,
 }
 
 /// A process's descriptors and the open files they refer to.
 pub struct Files {
     fds: Vec<Option<Fd>>,
     files: Vec<Option<OpenFile>>,
+}
+
+/// Whether `b` is `a` with `file` opened on descriptor `d`, the lowest closed
+/// one, in a slot no open file used, and which `execve` closes if
+/// `cloexec`; with no other descriptor or open file changed.
+pub open spec fn opened(a: Files, b: Files, d: int, file: OpenFile, cloexec: bool) -> bool {
+    &&& a.lowest_closed(0, d)
+    &&& b.fd(d) matches Some(f) && f.cloexec == cloexec && a.file(f.file as int) is None
+    &&& b.open(d) == Some(file)
+    &&& forall|e: int| 0 <= e < MAX_FDS && e != d ==> #[trigger] b.fd(e) == a.fd(e)
+    &&& forall|i: int| 0 <= i < MAX_FDS && i != b.fd(d).unwrap().file ==> #[trigger] b.file(i) == a.file(i)
+}
+
+/// Whether `b` is `a` with open descriptor `d` closed, and its open file
+/// freed if no other descriptor referred to it.
+pub open spec fn closed(a: Files, b: Files, d: int) -> bool {
+    let f = a.fd(d).unwrap().file as int;
+    &&& !b.is_open(d)
+    &&& forall|e: int| 0 <= e < MAX_FDS && e != d ==> #[trigger] b.fd(e) == a.fd(e)
+    &&& forall|i: int| 0 <= i < MAX_FDS && i != f ==> #[trigger] b.file(i) == a.file(i)
+    &&& b.file(f) == if a.only(d, f) {
+        None
+    } else {
+        a.file(f)
+    }
+}
+
+/// Whether `b` is `a` with descriptor `n`, the lowest closed from `min`,
+/// referring to the open file open descriptor `d` refers to, and closed by
+/// `execve` if `cloexec`.
+pub open spec fn duped(a: Files, b: Files, d: int, min: int, n: int, cloexec: bool) -> bool {
+    &&& a.lowest_closed(min, n)
+    &&& b.fd(n) == Some(Fd { file: a.fd(d).unwrap().file, cloexec })
+    &&& forall|e: int| 0 <= e < MAX_FDS && e != n ==> #[trigger] b.fd(e) == a.fd(e)
+    &&& forall|i: int| 0 <= i < MAX_FDS ==> #[trigger] b.file(i) == a.file(i)
+}
+
+/// Whether `b` is `a` with descriptor `n` referring to the open file open
+/// descriptor `d` refers to, closed by `execve` if `cloexec`; and the open
+/// file `n` referred to freed if nothing else refers to it.
+pub open spec fn duped_to(a: Files, b: Files, d: int, n: int, cloexec: bool) -> bool {
+    let f = a.fd(d).unwrap().file as int;
+    &&& b.fd(n) == Some(Fd { file: f as usize, cloexec })
+    &&& forall|e: int| 0 <= e < MAX_FDS && e != n ==> #[trigger] b.fd(e) == a.fd(e)
+    &&& forall|i: int|
+        0 <= i < MAX_FDS ==> #[trigger] b.file(i) == if i != f && a.refers(n, i) && a.only(n, i) {
+            None
+        } else {
+            a.file(i)
+        }
+}
+
+/// Whether `b` is `a` with open descriptor `d` closed by `execve` if
+/// `cloexec`.
+pub open spec fn cloexec_set(a: Files, b: Files, d: int, cloexec: bool) -> bool {
+    &&& b.fd(d) == Some(Fd { file: a.fd(d).unwrap().file, cloexec })
+    &&& forall|e: int| 0 <= e < MAX_FDS && e != d ==> #[trigger] b.fd(e) == a.fd(e)
+    &&& forall|i: int| 0 <= i < MAX_FDS ==> #[trigger] b.file(i) == a.file(i)
+}
+
+/// Whether `b` is `a` with the open file open descriptor `d` refers to, and
+/// every descriptor sharing it, replaced by `file`.
+pub open spec fn file_set(a: Files, b: Files, d: int, file: OpenFile) -> bool {
+    let f = a.fd(d).unwrap().file as int;
+    &&& forall|e: int| 0 <= e < MAX_FDS ==> #[trigger] b.fd(e) == a.fd(e)
+    &&& b.file(f) == Some(file)
+    &&& forall|i: int| 0 <= i < MAX_FDS && i != f ==> #[trigger] b.file(i) == a.file(i)
 }
 
 impl Files {
@@ -136,11 +203,24 @@ impl Files {
             self.wf(),
         ensures
             r == if d < MAX_FDS { self.open(d as int) } else { None },
+            r is Some == (d < MAX_FDS && self.is_open(d as int)),
+            r matches Some(f) ==> self.fd(d as int).unwrap().file < MAX_FDS && self.file(self.fd(d as int).unwrap().file as int)
+                == Some(f),
     {
         match self.fd_of(d) {
             Some(f) => self.files[f.file],
             None => None,
         }
+    }
+
+    /// Whether every descriptor is open.
+    pub fn full(&self) -> (r: bool)
+        requires
+            self.wf(),
+        ensures
+            r == forall|d: int| 0 <= d < MAX_FDS ==> #[trigger] self.is_open(d),
+    {
+        self.lowest(0).is_none()
     }
 
     /// The lowest closed descriptor from `min`, if there is one.
@@ -199,17 +279,7 @@ impl Files {
         ensures
             final(self).wf(),
             match r {
-                Ok(d) => {
-                    &&& old(self).lowest_closed(0, d as int)
-                    &&& final(self).fd(d as int) matches Some(f) && f.cloexec == cloexec && old(self).file(
-                        f.file as int,
-                    ) is None
-                    &&& final(self).open(d as int) == Some(file)
-                    &&& forall|e: int| 0 <= e < MAX_FDS && e != d ==> #[trigger] final(self).fd(e) == old(self).fd(e)
-                    &&& forall|i: int|
-                        0 <= i < MAX_FDS && i != final(self).fd(d as int).unwrap().file ==> #[trigger] final(self).file(i)
-                            == old(self).file(i)
-                },
+                Ok(d) => opened(*old(self), *final(self), d as int, file, cloexec),
                 Err(e) => {
                     &&& e == EMFILE || e == ENFILE
                     &&& e == EMFILE <==> forall|d: int| 0 <= d < MAX_FDS ==> #[trigger] old(self).is_open(d)
@@ -344,17 +414,7 @@ impl Files {
             final(self).wf(),
             r == (d < MAX_FDS && old(self).is_open(d as int)),
             !r ==> *final(self) == *old(self),
-            r ==> {
-                let f = old(self).fd(d as int).unwrap().file as int;
-                &&& !final(self).is_open(d as int)
-                &&& forall|e: int| 0 <= e < MAX_FDS && e != d ==> #[trigger] final(self).fd(e) == old(self).fd(e)
-                &&& forall|i: int| 0 <= i < MAX_FDS && i != f ==> #[trigger] final(self).file(i) == old(self).file(i)
-                &&& final(self).file(f) == if old(self).only(d as int, f) {
-                    None
-                } else {
-                    old(self).file(f)
-                }
-            },
+            r ==> closed(*old(self), *final(self), d as int),
     {
         let f = match self.fd_of(d) {
             Some(f) => f,
@@ -394,13 +454,7 @@ impl Files {
         ensures
             final(self).wf(),
             match r {
-                Ok(n) => {
-                    &&& d < MAX_FDS && old(self).is_open(d as int)
-                    &&& old(self).lowest_closed(min as int, n as int)
-                    &&& final(self).fd(n as int) == Some(Fd { file: old(self).fd(d as int).unwrap().file, cloexec })
-                    &&& forall|e: int| 0 <= e < MAX_FDS && e != n ==> #[trigger] final(self).fd(e) == old(self).fd(e)
-                    &&& forall|i: int| 0 <= i < MAX_FDS ==> #[trigger] final(self).file(i) == old(self).file(i)
-                },
+                Ok(n) => d < MAX_FDS && old(self).is_open(d as int) && duped(*old(self), *final(self), d as int, min as int, n as int, cloexec),
                 Err(e) => {
                     &&& e == EBADF && !(d < MAX_FDS && old(self).is_open(d as int)) || e == EMFILE && d < MAX_FDS
                         && old(self).is_open(d as int) && forall|k: int| min <= k < MAX_FDS ==> #[trigger] old(self).is_open(k)
@@ -438,19 +492,7 @@ impl Files {
         ensures
             final(self).wf(),
             match r {
-                Ok(()) => {
-                    let f = old(self).fd(d as int).unwrap().file as int;
-                    &&& d < MAX_FDS && old(self).is_open(d as int)
-                    &&& final(self).fd(n as int) == Some(Fd { file: f as usize, cloexec })
-                    &&& forall|e: int| 0 <= e < MAX_FDS && e != n ==> #[trigger] final(self).fd(e) == old(self).fd(e)
-                    &&& forall|i: int|
-                        0 <= i < MAX_FDS ==> #[trigger] final(self).file(i) == if i != f && old(self).refers(n as int, i)
-                            && old(self).only(n as int, i) {
-                            None
-                        } else {
-                            old(self).file(i)
-                        }
-                },
+                Ok(()) => d < MAX_FDS && old(self).is_open(d as int) && duped_to(*old(self), *final(self), d as int, n as int, cloexec),
                 Err(e) => e == EBADF && !(d < MAX_FDS && old(self).is_open(d as int)) && *final(self) == *old(self),
             },
     {
@@ -505,9 +547,7 @@ impl Files {
             old(self).is_open(d as int),
         ensures
             final(self).wf(),
-            final(self).fd(d as int) == Some(Fd { file: old(self).fd(d as int).unwrap().file, cloexec }),
-            forall|e: int| 0 <= e < MAX_FDS && e != d ==> #[trigger] final(self).fd(e) == old(self).fd(e),
-            forall|i: int| 0 <= i < MAX_FDS ==> #[trigger] final(self).file(i) == old(self).file(i),
+            cloexec_set(*old(self), *final(self), d as int, cloexec),
     {
         let ghost before = *self;
         let f = self.fds[d].unwrap();
@@ -532,12 +572,7 @@ impl Files {
             old(self).is_open(d as int),
         ensures
             final(self).wf(),
-            forall|e: int| 0 <= e < MAX_FDS ==> #[trigger] final(self).fd(e) == old(self).fd(e),
-            final(self).file(old(self).fd(d as int).unwrap().file as int) == Some(file),
-            forall|i: int|
-                0 <= i < MAX_FDS && i != old(self).fd(d as int).unwrap().file ==> #[trigger] final(self).file(i) == old(
-                    self,
-                ).file(i),
+            file_set(*old(self), *final(self), d as int, file),
     {
         let ghost before = *self;
         let f = self.fds[d].unwrap();
