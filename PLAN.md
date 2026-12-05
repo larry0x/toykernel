@@ -187,11 +187,27 @@ Prove that the MMU's four-level walk over the descriptors the HAL writes to the 
 - **Boot tests:** with `init=/bin/busybox sleep 1`, the boot takes at least a second. `ls -l` shows a file of 1970 with its year, `Jan  1  1970`, as Linux shows it with a real clock.
 - **Checks:** unit tests read each clock, sleep with typed input and an early wake, and check invalid requests and absolute times. As controls, the monotonic clock reporting the time since 1970, or a sleep ending before its deadline, makes Verus reject the code. Running the boot tests repeatedly found a lost wake-up in step 5c's UART code, now fixed: the receive interrupts were cleared after draining the FIFO, so a byte arriving in between went unnoticed.
 
-### Step 6b: processes
+### Step 6b1: a shared frame allocator
 
-- **Delivers:** a process table; `clone` in its `fork` and `vfork` forms, copying the address space; exit to a zombie, `wait4`, and reaping; reparenting orphans to `init`; saving and restoring each process's registers, `TPIDR_EL0`, and floating-point registers; round-robin scheduling when a process blocks or exits; `getpid` and `getppid` per process.
+- **Delivers:** the frame allocator moves out of `Memory` into the kernel's state, and every operation on a memory borrows it, so that the memories of several processes can share one allocator.
+- **Proofs:**
+  - A memory's others' frames are those allocated in the allocator that it does not own: the kernel's, and other processes'. Every operation, including a failed one, leaves them as they were, and keeps step 3a's ownership (`Memory::fits`): every allocated frame is one of the others', one of the memory's page tables', or one user page's.
+  - Memories sharing one allocator: when an operation on one memory leaves its others' frames as they were, a second memory, which owns none of the first's frames, still fits the allocator, and owns none of the first's frames afterwards (`Memory::lemma_shared`).
+- **Checks:** the unit tests and boot tests of steps 0 to 6a still pass. As controls, leaking the frame a failed `map_page` took, or dropping `lemma_shared`'s requirement that the two memories own different frames, makes Verus reject the code.
+
+### Step 6b2: open files shared between descriptor tables
+
+- **Delivers:** a system-wide table of open files, which descriptor tables refer to, so that a forked process shares its parent's open files and their offsets.
+
+### Step 6b3: processes in the core
+
+- **Delivers:** a process table; `clone` in its `fork` and `vfork` forms, copying the address space; exit to a zombie, `wait4`, and reaping; reparenting orphans to `init`; `getpid` and `getppid` per process.
 - **Proofs:** every process except `init` has a living parent; reparenting on exit keeps this true; after `wait4` reaps a child, the child is gone. `wait4` encodes the exit status as Linux does. Every frame has exactly one owner, across processes.
-- **Boot test:** with `init=/bin/sh -c "echo parent; /bin/echo child; exit 3"`, once `execve` exists in step 6c; until then, a test program that forks and waits.
+
+### Step 6b4: context switching
+
+- **Delivers:** saving and restoring each process's registers, `TPIDR_EL0`, and floating-point registers; round-robin scheduling when a process blocks or exits.
+- **Boot test:** a test program that forks and waits; with `init=/bin/sh -c "echo parent; /bin/echo child; exit 3"` once `execve` exists in step 6c.
 
 ### Step 6c: `execve`
 
@@ -237,7 +253,10 @@ Prove that the MMU's four-level walk over the descriptors the HAL writes to the 
 | 5b: console output through the terminal | done |
 | 5c: terminal input | done |
 | 6a: time and identity | done |
-| 6b: processes | not started |
+| 6b1: a shared frame allocator | done |
+| 6b2: shared open files | not started |
+| 6b3: processes in the core | not started |
+| 6b4: context switching | not started |
 | 6c: `execve` | not started |
 | 6d: preemption and the rest | not started |
 | 7: interactive shell | not started |
