@@ -139,7 +139,8 @@ pub open spec fn cntrl(c: u8) -> bool {
 }
 
 /// The columns byte `c`'s echo takes, other than a tab's: two for a
-/// control character with `ECHOCTL`, none without, one for any other.
+/// control character with `ECHOCTL`, none without; none for a UTF-8
+/// continuation byte with `IUTF8`; one for any other.
 pub open spec fn width(t: Termios, c: u8) -> nat {
     if cntrl(c) {
         if t.lflag & ECHOCTL != 0 {
@@ -147,8 +148,39 @@ pub open spec fn width(t: Termios, c: u8) -> nat {
         } else {
             0
         }
+    } else if continuation(t, c) {
+        0
     } else {
         1
+    }
+}
+
+/// Whether `c` continues a UTF-8 character, which counts only with `IUTF8`.
+pub open spec fn continuation(t: Termios, c: u8) -> bool {
+    t.iflag & IUTF8 != 0 && c & 0xc0 == 0x80
+}
+
+/// How many continuation bytes `line` ends with.
+pub open spec fn trailing(t: Termios, line: Seq<u8>) -> nat
+    decreases line.len(),
+{
+    if line.len() == 0 || !continuation(t, line.last()) {
+        0
+    } else {
+        1 + trailing(t, line.drop_last())
+    }
+}
+
+/// How many bytes one erase takes back from `line`, as Linux's `eraser`
+/// does: its last character, which with `IUTF8` is a lead byte and its
+/// continuation bytes; none if the line holds only continuation bytes, or
+/// nothing.
+pub open spec fn erased(t: Termios, line: Seq<u8>) -> nat {
+    let k = trailing(t, line);
+    if k >= line.len() {
+        0
+    } else {
+        k + 1
     }
 }
 
@@ -346,7 +378,7 @@ proof fn lemma_flat_push(lines: Seq<Seq<u8>>, line: Seq<u8>)
 /// processing, and whether the echo starts the line, so that the line
 /// begins at the output column, as Linux's `echo_set_canon_col` records.
 /// With the input mapping applied first (`IGNCR`, `ICRNL`, `INLCR`):
-/// - The erase character takes the line's last byte back, if it has one.
+/// - The erase character takes the line's last character back ([`erased`]).
 /// - The kill character empties the line.
 /// - The end-of-file character completes the line as it is, without
 ///   itself, and echoes nothing.
@@ -378,17 +410,18 @@ pub open spec fn cook(t: Termios, canon: u32, line: Seq<u8>, lines: Seq<Seq<u8>>
     if c0 == CR && t.iflag & IGNCR != 0 {
         (line, lines, Seq::empty(), false)
     } else if is_cc(t, VERASE as int, c) {
-        if line.len() == 0 {
+        let n = erased(t, line);
+        if n == 0 {
             (line, lines, Seq::empty(), false)
         } else {
             let e = if !echo {
                 Seq::empty()
             } else if t.lflag & ECHOE != 0 {
-                rubout(t, canon, line)
+                rubout_down(t, canon, line, line.len() - n)
             } else {
                 echo_char(t, c)
             };
-            (line.drop_last(), lines, e, false)
+            (line.take(line.len() - n), lines, e, false)
         }
     } else if is_cc(t, VKILL as int, c) {
         // Linux erases the line on the screen only with all of ECHOK,
@@ -469,11 +502,13 @@ pub open spec fn typed(t: Termios, line: Seq<u8>, lines: Seq<Seq<u8>>, bytes: Se
 }
 
 /// Typing bytes that only edit, from an empty line and with room for them
-/// all, gives the line [`edited`] says, and completes no line.
+/// all, gives the line [`edited`] says, and completes no line; without
+/// `IUTF8`, where an erase takes back one byte.
 pub proof fn lemma_typed_is_edited(t: Termios, lines: Seq<Seq<u8>>, bytes: Seq<u8>)
     requires
         forall|i: int| 0 <= i < bytes.len() ==> edits(t, #[trigger] bytes[i]),
         flat(lines).len() + bytes.len() + 1 <= N_TTY_BUF_SIZE,
+        t.iflag & IUTF8 == 0,
     ensures
         typed(t, Seq::empty(), lines, bytes) == (edited(t, bytes), lines),
         edited(t, bytes).len() <= bytes.len(),
@@ -486,6 +521,11 @@ pub proof fn lemma_typed_is_edited(t: Termios, lines: Seq<Seq<u8>>, bytes: Seq<u
         }
         lemma_typed_is_edited(t, lines, init);
         assert(edits(t, bytes[bytes.len() - 1]));
+        let line = edited(t, init);
+        if line.len() > 0 {
+            assert(trailing(t, line) == 0);
+            assert(line.take(line.len() - 1) =~= line.drop_last());
+        }
     }
 }
 
@@ -499,6 +539,7 @@ pub proof fn lemma_newline_delivers(t: Termios, lines: Seq<Seq<u8>>, bytes: Seq<
         flat(lines).len() + bytes.len() + 1 <= N_TTY_BUF_SIZE,
         lines.len() < MAX_LINES,
         t.iflag & INLCR == 0,
+        t.iflag & IUTF8 == 0,
         !is_cc(t, VERASE as int, NL) && !is_cc(t, VKILL as int, NL) && !is_cc(t, VEOF as int, NL),
     ensures
         typed(t, Seq::empty(), lines, bytes.push(NL)) == (Seq::<u8>::empty(), lines.push(edited(t, bytes).push(NL))),
@@ -841,16 +882,42 @@ impl Tty {
         if typed == CR && t.iflag & IGNCR != 0 {
             // Ignored, before any mapping.
         } else if t.cc[VERASE] != 0 && t.cc[VERASE] == c {
-            if self.line.len() > 0 {
+            let n = erase_count(t, self.line.as_slice());
+            if n > 0 {
+                let len = self.line.len();
                 if echo && t.lflag & ECHOE != 0 {
-                    push_rubout(&mut out, t, self.canon_column, self.line.as_slice(), self.line.len());
+                    let mut k = len;
+                    while k > len - n
+                        invariant
+                            n <= len,
+                            len - n <= k <= len == self.line@.len() <= N_TTY_BUF_SIZE,
+                            out@ == rubout_down(t, self.canon_column, self.line@, k as int),
+                        decreases k,
+                    {
+                        push_rubout(&mut out, t, self.canon_column, self.line.as_slice(), k);
+                        proof {
+                            lemma_rubout_down(t, self.canon_column, self.line@, k as int);
+                        }
+                        k -= 1;
+                    }
                     proof {
-                        assert(self.line@.take(self.line@.len() as int) =~= self.line@);
+                        assert(rubout_down(t, self.canon_column, self.line@, len as int) =~= Seq::<u8>::empty());
                     }
                 } else if echo {
                     push_echo(&mut out, t, c);
                 }
-                self.line.pop();
+                let ghost before = self.line@;
+                let mut m: usize = 0;
+                while m < n
+                    invariant
+                        m <= n <= before.len(),
+                        self.line@ == before.take(before.len() - m),
+                    decreases n - m,
+                {
+                    self.line.pop();
+                    m += 1;
+                    assert(self.line@ =~= before.take(before.len() - m));
+                }
             }
         } else if t.cc[VKILL] != 0 && t.cc[VKILL] == c {
             if self.line.len() == 0 || !echo {
@@ -1089,6 +1156,46 @@ impl Tty {
     }
 }
 
+/// [`erased`] of `line`, computed.
+fn erase_count(t: Termios, line: &[u8]) -> (r: usize)
+    ensures
+        r == erased(t, line@),
+        r <= line@.len(),
+{
+    let len = line.len();
+    let utf8 = t.iflag & IUTF8 != 0;
+    let mut k: usize = 0;
+    assert(line@.take(len as int) =~= line@);
+    while k < len && utf8 && line[len - 1 - k] & 0xc0 == 0x80
+        invariant
+            k <= len == line@.len(),
+            utf8 == (t.iflag & IUTF8 != 0),
+            trailing(t, line@) == k + trailing(t, line@.take(len - k)),
+        decreases len - k,
+    {
+        proof {
+            let p = line@.take(len - k);
+            assert(p.last() == line@[len - 1 - k]);
+            assert(p.drop_last() =~= line@.take(len - k - 1));
+        }
+        k += 1;
+    }
+    proof {
+        let p = line@.take(len - k);
+        if k < len {
+            assert(p.last() == line@[len - 1 - k]);
+        } else {
+            assert(p =~= Seq::<u8>::empty());
+        }
+        assert(line@.take(len as int) =~= line@);
+    }
+    if k >= len {
+        0
+    } else {
+        k + 1
+    }
+}
+
 /// Appends [`echo_char`] of `c` to `out`.
 fn push_echo(out: &mut Vec<u8>, t: Termios, c: u8)
     ensures
@@ -1165,7 +1272,7 @@ fn push_rubout(out: &mut Vec<u8>, t: Termios, canon: u32, line: &[u8], n: usize)
                 if t.lflag & ECHOCTL != 0 {
                     cols += 2;
                 }
-            } else {
+            } else if !(t.iflag & IUTF8 != 0 && b & 0xc0 == 0x80) {
                 cols += 1;
             }
             i -= 1;
@@ -1183,7 +1290,7 @@ fn push_rubout(out: &mut Vec<u8>, t: Termios, canon: u32, line: &[u8], n: usize)
             k += 1;
             assert(out@ =~= start + Seq::new(k as nat, |j: int| BS));
         }
-    } else if ctl && t.lflag & ECHOCTL == 0 {
+    } else if (ctl && t.lflag & ECHOCTL == 0) || (!ctl && t.iflag & IUTF8 != 0 && c & 0xc0 == 0x80) {
     } else {
         out.push(BS);
         out.push(SPACE);
@@ -1362,6 +1469,27 @@ mod tests {
             type_in(&mut tty, b"\t\x7f"),
             b"\t\x08\x08\x08\x08\x08\x08\x08\x08"
         );
+    }
+
+    #[test]
+    fn with_iutf8_an_erase_takes_back_a_whole_character() {
+        let mut tty = Tty::new();
+        let mut t = tty.get_termios();
+        t.iflag |= IUTF8;
+        tty.set_termios(t);
+        tty.output(b"$ ");
+        // `é`, two bytes, takes one column: the tab starts at column 3 and
+        // takes five.
+        assert_eq!(
+            type_in(&mut tty, b"\xc3\xa9\t\x7f"),
+            b"\xc3\xa9\t\x08\x08\x08\x08\x08"
+        );
+        // One erase takes back both bytes of `é`, as one column.
+        assert_eq!(type_in(&mut tty, b"\x7fx\r"), b"\x08 \x08x\r\n");
+        assert_eq!(tty.read(100), Some(b"x\n".to_vec()));
+        // A line of only a continuation byte: nothing to erase.
+        assert_eq!(type_in(&mut tty, b"\xa9\x7f\r"), b"\xa9\r\n");
+        assert_eq!(tty.read(100), Some(b"\xa9\n".to_vec()));
     }
 
     #[test]
