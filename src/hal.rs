@@ -4,6 +4,7 @@
 
 mod arch;
 mod heap;
+mod rtc;
 mod uart;
 
 use crate::core::{
@@ -41,6 +42,8 @@ struct Kernel {
     state: KernelState,
     /// Kept for the steps to come, which switch between processes.
     _kernel_tables: PageTables,
+    /// The time since 1970 at boot, in nanoseconds.
+    epoch: u64,
 }
 
 /// The initramfs: a cpio archive build.rs writes from
@@ -129,6 +132,7 @@ extern "C" fn kmain() -> ! {
         text_end: physical(&raw const __rodata_start) / PAGE_SIZE,
         rodata_end: physical(&raw const __data_start) / PAGE_SIZE,
         uart: uart::PHYS_BASE / PAGE_SIZE,
+        rtc: rtc::PHYS_BASE / PAGE_SIZE,
         gic_start: arch::gic::PHYS_START / PAGE_SIZE,
         gic_end: arch::gic::PHYS_END / PAGE_SIZE,
     };
@@ -151,7 +155,10 @@ extern "C" fn kmain() -> ! {
     // while a syscall waits.
     arch::gic::init();
     arch::gic::enable(uart::INTID);
+    arch::gic::enable_private(arch::timer::INTID);
     uart::enable_receive();
+    // The time since 1970 at boot, from the real-time clock.
+    let epoch = (rtc::seconds() * 1_000_000_000).saturating_sub(arch::timer::now());
 
     // `read_user` must refuse what user code may not read: here, a mapped
     // byte of the kernel. The core rejects kernel addresses before asking
@@ -200,6 +207,7 @@ extern "C" fn kmain() -> ! {
         (&raw mut KERNEL).write(Some(Kernel {
             state: KernelState::new(memory, fs, INITRAMFS.len()),
             _kernel_tables: kernel_tables,
+            epoch,
         }));
     }
     // SAFETY: init's tables are written, map its code executable by user
@@ -371,6 +379,8 @@ fn run(first: Event) -> Option<u64> {
                         bytes: wait_for_input(),
                     })
                 },
+                Action::ReadClock => next = Some(time(kernel.epoch)),
+                Action::SleepUntil(deadline) => next = Some(sleep_until(deadline, kernel.epoch)),
                 Action::CopyFileToUser { address, at, len } => {
                     let bytes = &INITRAMFS[at..at + len as usize];
                     next = Some(Event::Copied {
@@ -398,6 +408,35 @@ fn run(first: Event) -> Option<u64> {
         }
     }
     value
+}
+
+/// The time, as the core takes it: since boot, and since 1970.
+fn time(epoch: u64) -> Event {
+    let monotonic = arch::timer::now();
+    Event::Time {
+        monotonic,
+        realtime: epoch.saturating_add(monotonic),
+    }
+}
+
+/// Waits until the time since boot reaches `deadline` nanoseconds, and
+/// returns the time; or until bytes are typed, and returns them, for the
+/// core to echo before the sleep goes on. The timer's interrupt wakes `wfi`
+/// as the UART's does.
+fn sleep_until(deadline: u64, epoch: u64) -> Event {
+    arch::timer::arm(deadline);
+    loop {
+        if arch::timer::now() >= deadline {
+            arch::timer::disarm();
+            return time(epoch);
+        }
+        let bytes = uart::take_input();
+        if !bytes.is_empty() {
+            arch::timer::disarm();
+            return Event::Input { bytes };
+        }
+        arch::gic::wait();
+    }
 }
 
 /// Waits until bytes are typed, and returns them. The UART's interrupt wakes

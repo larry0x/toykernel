@@ -8,7 +8,7 @@ use std::{
     process::{Command, Stdio},
     sync::mpsc,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// How long a boot may take, from starting QEMU to the kernel powering off.
@@ -299,18 +299,18 @@ fn runs_busybox_ls_long() {
     assert!(
         output.contains(
             "total 8\n\
-             -rw-r--r--    1 root     root            10 Jan  1 00:00 group\n\
-             -rw-r--r--    1 root     root            30 Jan  1 00:00 passwd\n"
+             -rw-r--r--    1 root     root            10 Jan  1  1970 group\n\
+             -rw-r--r--    1 root     root            30 Jan  1  1970 passwd\n"
         ),
         "the kernel printed:\n{output}"
     );
     let output = without_colors(&boot("init=/bin/ls -la /dev"));
     assert!(
-        output.contains("crw-------    1 root     root        5,   1 Jan  1 00:00 console\n"),
+        output.contains("crw-------    1 root     root        5,   1 Jan  1  1970 console\n"),
         "the kernel printed:\n{output}"
     );
     assert!(
-        output.contains("drwxr-xr-x    7 root     root           140 Jan  1 00:00 ..\n"),
+        output.contains("drwxr-xr-x    7 root     root           140 Jan  1  1970 ..\n"),
         "the kernel printed:\n{output}"
     );
 }
@@ -332,7 +332,7 @@ fn ls_long_shows_symlink_targets() {
     let output = without_colors(&boot("init=/bin/ls -l /bin"));
     for applet in ["cat", "echo", "ls", "pwd", "sh", "whoami"] {
         assert!(
-            output.contains(&format!(" 7 Jan  1 00:00 {applet} -> busybox\n")),
+            output.contains(&format!(" 7 Jan  1  1970 {applet} -> busybox\n")),
             "the kernel printed:\n{output}"
         );
     }
@@ -385,4 +385,21 @@ fn typed_erase_takes_back_a_byte() {
 /// tries first: it can fall between the echo of two typed bytes.
 fn without_sendfile(output: &str) -> String {
     output.replace("toykernel: unimplemented syscall 71\n", "")
+}
+
+#[test]
+#[ignore = "needs the kernel image; run `just kernel-boot-test`"]
+fn sleep_takes_its_time() {
+    // `nanosleep` waits on the timer: the boot takes at least the second.
+    let start = Instant::now();
+    let output = boot("init=/bin/busybox sleep 1");
+    assert!(
+        start.elapsed() >= Duration::from_secs(1),
+        "the boot took {:?}",
+        start.elapsed()
+    );
+    assert!(
+        output.contains("toykernel: init exited with status 0\n"),
+        "the kernel printed:\n{output}"
+    );
 }
