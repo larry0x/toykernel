@@ -43,7 +43,6 @@ pub open spec fn range_ok(r: (u64, u64)) -> bool {
 /// The memory of the running process.
 pub struct Memory {
     tables: PageTables,
-    frames: FrameAllocator,
     /// Where the heap starts, at the end of the executable's last segment,
     /// on a page boundary; and the program break, which `brk` sets.
     brk_start: u64,
@@ -52,10 +51,6 @@ pub struct Memory {
     /// page and a count: they map nothing, and no other `mmap` may take them
     /// until `munmap` frees them.
     reserved: Vec<(u64, u64)>,
-    /// The frames already allocated when this memory was made: the kernel's
-    /// image, its page tables, and the device tree. This memory never maps,
-    /// frees, or allocates them.
-    kernel: Ghost<ISet<u64>>,
     /// Each frame a user page maps, and that page.
     page_of: Ghost<Map<u64, u64>>,
 }
@@ -86,23 +81,41 @@ pub open spec fn pages_ok(first: u64, count: u64) -> bool {
 impl Memory {
     pub closed spec fn wf(&self) -> bool {
         &&& self.tables.wf()
-        &&& self.frames.wf()
-        &&& forall|f: u64| self.frames.frames().contains(f) ==> f < FRAME_LIMIT
         &&& self.brk_start % PAGE == 0
         &&& self.brk_start <= self.brk <= MMAP_BASE
         &&& self.reserved@.len() <= MAX_RESERVATIONS
         &&& forall|i: int| 0 <= i < self.reserved@.len() ==> range_ok(#[trigger] self.reserved@[i])
-        &&& self.owned()
     }
 
-    /// Who owns each frame: every allocated frame is the kernel's, a page
-    /// table's, or a user page's, and only one of these; and `page_of` and
-    /// the page tables agree on which page maps which frame.
-    spec fn owned(&self) -> bool {
-        let kernel = self.kernel@;
+    /// Whether this memory owns frame `f`: a page table's, or a user page's.
+    pub closed spec fn owns(&self, f: u64) -> bool {
+        self.tables.holds_frame(f) || self.page_of@.dom().contains(f)
+    }
+
+    /// The frames allocated in `frames` that this memory does not own: the
+    /// kernel's, and other processes'. Every operation leaves them as they
+    /// were, so memories sharing one allocator never touch each other's
+    /// frames.
+    pub closed spec fn others(&self, frames: FrameAllocator) -> ISet<u64> {
+        ISet::new(|f: u64| frames.allocated().contains(f) && !self.owns(f))
+    }
+
+    /// Whether this memory fits allocator `frames`: every frame it owns is
+    /// allocated there, and [`Memory::owned`] holds with the others' frames.
+    pub closed spec fn fits(&self, frames: FrameAllocator) -> bool {
+        &&& frames.wf()
+        &&& forall|f: u64| frames.frames().contains(f) ==> f < FRAME_LIMIT
+        &&& self.owned(frames, self.others(frames))
+    }
+
+    /// Who owns each frame of `frames`: every allocated frame is one of
+    /// `kernel`, a page table's, or a user page's, and only one of these;
+    /// and `page_of` and the page tables agree on which page maps which
+    /// frame.
+    spec fn owned(&self, frames: FrameAllocator, kernel: ISet<u64>) -> bool {
         let pages = self.page_of@;
         &&& forall|f: u64|
-            #[trigger] self.frames.allocated().contains(f) <==> kernel.contains(f) || self.tables.holds_frame(f)
+            #[trigger] frames.allocated().contains(f) <==> kernel.contains(f) || self.tables.holds_frame(f)
                 || pages.dom().contains(f)
         &&& forall|f: u64| #[trigger] kernel.contains(f) ==> !self.tables.holds_frame(f) && !pages.dom().contains(f)
         &&& forall|f: u64| #[trigger] self.tables.holds_frame(f) ==> !pages.dom().contains(f)
@@ -114,6 +127,21 @@ impl Memory {
             v < VPN_LIMIT && #[trigger] self.tables.translate(v) is Some ==> pages.dom().contains(
                 self.tables.translate(v).unwrap().frame,
             ) && pages[self.tables.translate(v).unwrap().frame] == v
+    }
+
+    /// With every allocated frame one of `kernel`, a table's, or a page's,
+    /// and only one, `kernel` is exactly the others' frames, and the memory
+    /// fits.
+    proof fn lemma_owned(&self, frames: FrameAllocator, kernel: ISet<u64>)
+        requires
+            self.owned(frames, kernel),
+            frames.wf(),
+            forall|f: u64| frames.frames().contains(f) ==> f < FRAME_LIMIT,
+        ensures
+            self.others(frames) == kernel,
+            self.fits(frames),
+    {
+        assert(self.others(frames) =~= kernel);
     }
 
     /// What virtual page `vpn` translates to.
@@ -138,34 +166,25 @@ impl Memory {
         in_first(self.reserved@, self.reserved@.len() as int, v)
     }
 
-    /// The frames the kernel held when this memory was made.
-    pub closed spec fn kernel_frames(&self) -> ISet<u64> {
-        self.kernel@
-    }
-
     /// Whether frame `f` holds one of the process's page tables.
     pub closed spec fn table_frame(&self, f: u64) -> bool {
         self.tables.holds_frame(f)
     }
 
-    /// Whether frame `f` is allocated.
-    pub closed spec fn allocated(&self, f: u64) -> bool {
-        self.frames.allocated().contains(f)
-    }
-
-    /// Isolation: a user page maps an allocated frame that is neither the
-    /// kernel's nor a page table's, and no other page maps the same frame.
-    pub proof fn lemma_isolation(&self, v: u64, w: u64)
+    /// Isolation: a user page maps an allocated frame that is neither another
+    /// owner's nor a page table's, and no other page maps the same frame.
+    pub proof fn lemma_isolation(&self, frames: FrameAllocator, v: u64, w: u64)
         requires
             self.wf(),
+            self.fits(frames),
             v < VPN_LIMIT,
             w < VPN_LIMIT,
             self.translate(v) is Some,
         ensures
             ({
                 let f = self.translate(v).unwrap().frame;
-                &&& self.allocated(f)
-                &&& !self.kernel_frames().contains(f)
+                &&& frames.allocated().contains(f)
+                &&& !self.others(frames).contains(f)
                 &&& !self.table_frame(f)
                 &&& w != v && self.translate(w) is Some ==> self.translate(w).unwrap().frame != f
             }),
@@ -183,43 +202,39 @@ impl Memory {
         &self.tables
     }
 
-    /// An empty memory, with frames from `frames`, whose heap starts at
-    /// `brk_start`. Every frame `frames` holds now is the kernel's: this
-    /// memory never touches it.
-    pub fn new(frames: FrameAllocator, brk_start: u64) -> (r: Option<Self>)
+    /// An empty memory, whose heap starts at `brk_start`, with its root
+    /// table from `frames`. Every frame allocated in `frames` before is
+    /// another's: this memory never touches it. On failure, `frames` is as
+    /// it was.
+    pub fn new(frames: &mut FrameAllocator, brk_start: u64) -> (r: Option<Self>)
         requires
-            frames.wf(),
-            forall|f: u64| frames.frames().contains(f) ==> f < FRAME_LIMIT,
+            old(frames).wf(),
+            forall|f: u64| old(frames).frames().contains(f) ==> f < FRAME_LIMIT,
         ensures
+            final(frames).frames() == old(frames).frames(),
+            r is None ==> final(frames).allocated() == old(frames).allocated(),
             r matches Some(m) ==> {
                 &&& m.wf()
+                &&& m.fits(*final(frames))
                 &&& m.brk_value() == brk_start
                 &&& forall|v: u64| #[trigger] m.translate(v) is None
-                &&& forall|f: u64| #[trigger] m.kernel_frames().contains(f) <==> frames.allocated().contains(f)
+                &&& m.others(*final(frames)) == old(frames).allocated()
             },
     {
         if brk_start % PAGE != 0 || brk_start > MMAP_BASE {
             return None;
         }
         let ghost kernel = frames.allocated();
-        let mut frames = frames;
         let root = match frames.alloc() {
             Some(root) => root,
             None => return None,
         };
         let tables = PageTables::new(root);
-        let m = Memory {
-            tables,
-            frames,
-            brk_start,
-            brk: brk_start,
-            reserved: Vec::new(),
-            kernel: Ghost(kernel),
-            page_of: Ghost(Map::empty()),
-        };
+        let m = Memory { tables, brk_start, brk: brk_start, reserved: Vec::new(), page_of: Ghost(Map::empty()) };
         proof {
-            assert forall|f: u64| #[trigger] m.frames.allocated().contains(f) <==> kernel.contains(f)
-                || m.tables.holds_frame(f) || m.page_of@.dom().contains(f) by {}
+            assert forall|f: u64| #[trigger] frames.allocated().contains(f) <==> kernel.contains(f) || m.tables.holds_frame(f)
+                || m.page_of@.dom().contains(f) by {}
+            m.lemma_owned(*frames, kernel);
         }
         Some(m)
     }
@@ -228,18 +243,21 @@ impl Memory {
     /// frame; or, if `vpn` is mapped or no frame is left, maps nothing and
     /// returns `None`. The frame was unallocated: it is no other page's, no
     /// table's, and not the kernel's.
-    pub fn map_page(&mut self, vpn: u64, flags: Flags) -> (r: Option<u64>)
+    pub fn map_page(&mut self, frames: &mut FrameAllocator, vpn: u64, flags: Flags) -> (r: Option<u64>)
         requires
             old(self).wf(),
+            old(self).fits(*old(frames)),
             vpn < VPN_LIMIT,
         ensures
             final(self).wf(),
+            final(self).fits(*final(frames)),
+            final(self).others(*final(frames)) == old(self).others(*old(frames)),
+            final(frames).frames() == old(frames).frames(),
             final(self).layout() == old(self).layout(),
             final(self).brk_value() == old(self).brk_value(),
-            final(self).kernel_frames() == old(self).kernel_frames(),
             match r {
                 Some(frame) => {
-                    &&& !old(self).allocated(frame)
+                    &&& !old(frames).allocated().contains(frame)
                     &&& old(self).translate(vpn) is None
                     &&& final(self).translate(vpn) == Some(Mapping { frame, flags })
                     &&& forall|v: u64| v < VPN_LIMIT && v != vpn ==> #[trigger] final(self).translate(v) == old(self).translate(v)
@@ -248,39 +266,40 @@ impl Memory {
             },
     {
         let ghost a = *self;
-        let frame = match self.frames.alloc() {
+        let ghost fa = *frames;
+        let ghost kernel = a.others(fa);
+        let frame = match frames.alloc() {
             Some(frame) => frame,
             None => return None,
         };
-        let ghost after_alloc = self.frames.allocated();
-        match self.tables.map(&mut self.frames, vpn, Mapping { frame, flags }) {
+        match self.tables.map(frames, vpn, Mapping { frame, flags }) {
             Ok(()) => {
                 self.page_of = Ghost(self.page_of@.insert(frame, vpn));
                 proof {
                     let pages = self.page_of@;
                     assert forall|f: u64|
-                        #[trigger] self.frames.allocated().contains(f) <==> self.kernel@.contains(f) || self.tables.holds_frame(f)
+                        #[trigger] frames.allocated().contains(f) <==> kernel.contains(f) || self.tables.holds_frame(f)
                             || pages.dom().contains(f) by {
-                        if a.frames.allocated().contains(f) {
-                            assert(a.kernel@.contains(f) || a.tables.holds_frame(f) || a.page_of@.dom().contains(f));
+                        if fa.allocated().contains(f) {
+                            assert(kernel.contains(f) || a.tables.holds_frame(f) || a.page_of@.dom().contains(f));
                         }
-                        if self.kernel@.contains(f) {
-                            assert(a.frames.allocated().contains(f));
+                        if kernel.contains(f) {
+                            assert(fa.allocated().contains(f));
                         }
                         if a.page_of@.dom().contains(f) {
-                            assert(a.frames.allocated().contains(f));
+                            assert(fa.allocated().contains(f));
                         }
                     }
-                    assert forall|f: u64| #[trigger] self.kernel@.contains(f) implies !self.tables.holds_frame(f)
+                    assert forall|f: u64| #[trigger] kernel.contains(f) implies !self.tables.holds_frame(f)
                         && !pages.dom().contains(f) by {
-                        assert(a.frames.allocated().contains(f));
+                        assert(fa.allocated().contains(f));
                     }
                     assert forall|f: u64| #[trigger] self.tables.holds_frame(f) implies !pages.dom().contains(f) by {
                         if a.tables.holds_frame(f) {
-                            assert(a.frames.allocated().contains(f));
+                            assert(fa.allocated().contains(f));
                         }
                         if a.page_of@.dom().contains(f) {
-                            assert(a.frames.allocated().contains(f));
+                            assert(fa.allocated().contains(f));
                         }
                     }
                     assert forall|f: u64| #[trigger] pages.dom().contains(f) implies pages[f] < VPN_LIMIT && (
@@ -296,9 +315,10 @@ impl Memory {
                         if v != vpn {
                             let g = a.tables.translate(v).unwrap().frame;
                             assert(a.page_of@.dom().contains(g));
-                            assert(a.frames.allocated().contains(g));
+                            assert(fa.allocated().contains(g));
                         }
                     }
+                    self.lemma_owned(*frames, kernel);
                 }
                 Some(frame)
             },
@@ -308,32 +328,33 @@ impl Memory {
                 proof {
                     assert(!self.tables.holds_frame(frame)) by {
                         if a.tables.holds_frame(frame) {
-                            assert(a.frames.allocated().contains(frame));
+                            assert(fa.allocated().contains(frame));
                         }
                     }
                 }
-                let _ = self.frames.free(frame);
+                let _ = frames.free(frame);
                 proof {
                     let pages = self.page_of@;
                     assert forall|f: u64|
-                        #[trigger] self.frames.allocated().contains(f) <==> self.kernel@.contains(f) || self.tables.holds_frame(f)
+                        #[trigger] frames.allocated().contains(f) <==> kernel.contains(f) || self.tables.holds_frame(f)
                             || pages.dom().contains(f) by {
-                        if a.frames.allocated().contains(f) {
-                            assert(a.kernel@.contains(f) || a.tables.holds_frame(f) || a.page_of@.dom().contains(f));
+                        if fa.allocated().contains(f) {
+                            assert(kernel.contains(f) || a.tables.holds_frame(f) || a.page_of@.dom().contains(f));
                         }
-                        if self.kernel@.contains(f) || pages.dom().contains(f) {
-                            assert(a.frames.allocated().contains(f));
+                        if kernel.contains(f) || pages.dom().contains(f) {
+                            assert(fa.allocated().contains(f));
                         }
                     }
-                    assert forall|f: u64| #[trigger] self.kernel@.contains(f) implies !self.tables.holds_frame(f)
+                    assert forall|f: u64| #[trigger] kernel.contains(f) implies !self.tables.holds_frame(f)
                         && !pages.dom().contains(f) by {
-                        assert(a.frames.allocated().contains(f));
+                        assert(fa.allocated().contains(f));
                     }
                     assert forall|f: u64| #[trigger] self.tables.holds_frame(f) implies !pages.dom().contains(f) by {
                         if pages.dom().contains(f) {
-                            assert(a.frames.allocated().contains(f));
+                            assert(fa.allocated().contains(f));
                         }
                     }
+                    self.lemma_owned(*frames, kernel);
                 }
                 None
             },
@@ -341,33 +362,41 @@ impl Memory {
     }
 
     /// Unmaps virtual page `vpn` and frees its frame, if it maps one.
-    fn unmap_page(&mut self, vpn: u64)
+    fn unmap_page(&mut self, frames: &mut FrameAllocator, vpn: u64)
         requires
             old(self).wf(),
+            old(self).fits(*old(frames)),
             vpn < VPN_LIMIT,
         ensures
             final(self).wf(),
+            final(self).fits(*final(frames)),
+            final(self).others(*final(frames)) == old(self).others(*old(frames)),
+            final(frames).frames() == old(frames).frames(),
             final(self).layout() == old(self).layout(),
-            final(self).kernel_frames() == old(self).kernel_frames(),
             final(self).translate(vpn) is None,
             forall|v: u64| v < VPN_LIMIT && v != vpn ==> #[trigger] final(self).translate(v) == old(self).translate(v),
     {
         let ghost a = *self;
+        let ghost fa = *frames;
+        let ghost kernel = a.others(fa);
+        proof {
+            assert(a.owned(fa, kernel));
+        }
         if let Some(m) = self.tables.unmap(vpn) {
             let f = m.frame;
             proof {
                 assert(a.page_of@.dom().contains(f));
-                assert(a.frames.allocated().contains(f));
+                assert(fa.allocated().contains(f));
             }
-            let _ = self.frames.free(f);
+            let _ = frames.free(f);
             self.page_of = Ghost(self.page_of@.remove(f));
             proof {
                 let pages = self.page_of@;
                 assert forall|g: u64|
-                    #[trigger] self.frames.allocated().contains(g) <==> self.kernel@.contains(g) || self.tables.holds_frame(g)
+                    #[trigger] frames.allocated().contains(g) <==> kernel.contains(g) || self.tables.holds_frame(g)
                         || pages.dom().contains(g) by {
-                    if a.frames.allocated().contains(g) {
-                        assert(a.kernel@.contains(g) || a.tables.holds_frame(g) || a.page_of@.dom().contains(g));
+                    if fa.allocated().contains(g) {
+                        assert(kernel.contains(g) || a.tables.holds_frame(g) || a.page_of@.dom().contains(g));
                     }
                 }
                 assert forall|g: u64| #[trigger] pages.dom().contains(g) implies pages[g] < VPN_LIMIT && (
@@ -383,17 +412,24 @@ impl Memory {
                 }
             }
         }
+        proof {
+            self.lemma_owned(*frames, kernel);
+        }
     }
 
     /// Maps the `count` pages from `first`, which must be unmapped, to new
     /// frames, with `flags`, and returns the frames, in order. On failure,
     /// maps nothing.
-    fn map_range(&mut self, first: u64, count: u64, flags: Flags) -> (r: Option<Vec<u64>>)
+    fn map_range(&mut self, frames: &mut FrameAllocator, first: u64, count: u64, flags: Flags) -> (r: Option<Vec<u64>>)
         requires
             old(self).wf(),
+            old(self).fits(*old(frames)),
             pages_ok(first, count),
         ensures
             final(self).wf(),
+            final(self).fits(*final(frames)),
+            final(self).others(*final(frames)) == old(self).others(*old(frames)),
+            final(frames).frames() == old(frames).frames(),
             final(self).layout() == old(self).layout(),
             match r {
                 Some(frames) => {
@@ -409,12 +445,17 @@ impl Memory {
             },
     {
         let ghost a = *self;
+        let ghost fa = *frames;
         let mut taken: Vec<u64> = Vec::new();
         let mut i: u64 = 0;
         while i < count
             invariant
                 self.wf(),
+                self.fits(*frames),
+                self.others(*frames) == a.others(fa),
+                frames.frames() == fa.frames(),
                 a == *old(self),
+                fa == *old(frames),
                 self.layout() == a.layout(),
                 pages_ok(first, count),
                 i <= count,
@@ -428,7 +469,7 @@ impl Memory {
         {
             let vpn = first + i;
             let ghost before = *self;
-            match self.map_page(vpn, flags) {
+            match self.map_page(frames, vpn, flags) {
                 Some(frame) => {
                     proof {
                         assert forall|v: u64| first <= v < first + i + 1 implies a.translate(v) is None
@@ -442,7 +483,7 @@ impl Memory {
                 },
                 None => {
                     // Undo the pages this call mapped: they were unmapped.
-                    self.unmap_range(first, i);
+                    self.unmap_range(frames, first, i);
                     return None;
                 },
             }
@@ -454,12 +495,16 @@ impl Memory {
     /// Unmaps the `count` pages from `first`, freeing the frames of those
     /// that were mapped. Afterwards none of them translates to anything, and
     /// no other page's translation changes.
-    fn unmap_range(&mut self, first: u64, count: u64)
+    fn unmap_range(&mut self, frames: &mut FrameAllocator, first: u64, count: u64)
         requires
             old(self).wf(),
+            old(self).fits(*old(frames)),
             pages_ok(first, count),
         ensures
             final(self).wf(),
+            final(self).fits(*final(frames)),
+            final(self).others(*final(frames)) == old(self).others(*old(frames)),
+            final(frames).frames() == old(frames).frames(),
             final(self).layout() == old(self).layout(),
             forall|v: u64| first <= v < first + count ==> #[trigger] final(self).translate(v) is None,
             forall|v: u64|
@@ -467,11 +512,16 @@ impl Memory {
                     == old(self).translate(v),
     {
         let ghost a = *self;
+        let ghost fa = *frames;
         let mut i: u64 = 0;
         while i < count
             invariant
                 self.wf(),
+                self.fits(*frames),
+                self.others(*frames) == a.others(fa),
+                frames.frames() == fa.frames(),
                 a == *old(self),
+                fa == *old(frames),
                 self.layout() == a.layout(),
                 pages_ok(first, count),
                 i <= count,
@@ -480,7 +530,7 @@ impl Memory {
                     v < VPN_LIMIT && !(first <= v < first + i) ==> #[trigger] self.translate(v) == a.translate(v),
             decreases count - i,
         {
-            self.unmap_page(first + i);
+            self.unmap_page(frames, first + i);
             i += 1;
         }
     }
@@ -491,12 +541,16 @@ impl Memory {
     /// translation changes. Splitting a reservation in two adds a range: if
     /// that would pass [`MAX_RESERVATIONS`], it changes nothing and returns
     /// false, as Linux's `munmap` fails with ENOMEM past its map count.
-    pub fn munmap(&mut self, first: u64, count: u64) -> (r: bool)
+    pub fn munmap(&mut self, frames: &mut FrameAllocator, first: u64, count: u64) -> (r: bool)
         requires
             old(self).wf(),
+            old(self).fits(*old(frames)),
             pages_ok(first, count),
         ensures
             final(self).wf(),
+            final(self).fits(*final(frames)),
+            final(self).others(*final(frames)) == old(self).others(*old(frames)),
+            final(frames).frames() == old(frames).frames(),
             final(self).brk_value() == old(self).brk_value(),
             r ==> forall|v: u64| first <= v < first + count ==> #[trigger] final(self).translate(v) is None,
             r ==> forall|v: u64|
@@ -581,7 +635,7 @@ impl Memory {
         if kept.len() > MAX_RESERVATIONS {
             return false;
         }
-        self.unmap_range(first, count);
+        self.unmap_range(frames, first, count);
         let ghost mid = *self;
         self.reserved = kept;
         assert forall|v: u64| #[trigger] self.translate(v) == mid.translate(v) by {}
@@ -597,11 +651,15 @@ impl Memory {
     /// heap's start, past the room for it, or no frame is left, changes
     /// nothing and returns the old break, as Linux does. Returns the frames
     /// it mapped, which the HAL must zero before user code runs.
-    pub fn brk(&mut self, addr: u64) -> (r: (u64, Vec<u64>))
+    pub fn brk(&mut self, frames: &mut FrameAllocator, addr: u64) -> (r: (u64, Vec<u64>))
         requires
             old(self).wf(),
+            old(self).fits(*old(frames)),
         ensures
             final(self).wf(),
+            final(self).fits(*final(frames)),
+            final(self).others(*final(frames)) == old(self).others(*old(frames)),
+            final(frames).frames() == old(frames).frames(),
             r.0 == final(self).brk_value(),
             forall|v: u64| #[trigger] final(self).is_reserved(v) == old(self).is_reserved(v),
             // Refused: nothing changes. Moved: the pages between the old and
@@ -630,7 +688,7 @@ impl Memory {
         let old_end = (self.brk + (PAGE - 1)) / PAGE;
         let new_end = (addr + (PAGE - 1)) / PAGE;
         if new_end > old_end {
-            match self.map_range(old_end, new_end - old_end, HEAP) {
+            match self.map_range(frames, old_end, new_end - old_end, HEAP) {
                 Some(frames) => {
                     let ghost mid = *self;
                     self.brk = addr;
@@ -643,7 +701,7 @@ impl Memory {
             }
         } else {
             if new_end < old_end {
-                self.unmap_range(new_end, old_end - new_end);
+                self.unmap_range(frames, new_end, old_end - new_end);
             }
             let ghost mid = *self;
             self.brk = addr;
@@ -658,11 +716,15 @@ impl Memory {
     /// freed addresses keeps a loop of `mmap` and `munmap` from growing the
     /// page tables. Returns the address and the frames to zero; or `None` if
     /// no room or frame is left, changing nothing.
-    pub fn mmap(&mut self, pages: u64, flags: Option<Flags>) -> (r: Option<(u64, Vec<u64>)>)
+    pub fn mmap(&mut self, frames: &mut FrameAllocator, pages: u64, flags: Option<Flags>) -> (r: Option<(u64, Vec<u64>)>)
         requires
             old(self).wf(),
+            old(self).fits(*old(frames)),
         ensures
             final(self).wf(),
+            final(self).fits(*final(frames)),
+            final(self).others(*final(frames)) == old(self).others(*old(frames)),
+            final(frames).frames() == old(frames).frames(),
             final(self).brk_value() == old(self).brk_value(),
             match r {
                 Some((address, zero)) => {
@@ -699,7 +761,7 @@ impl Memory {
         };
         let address = first * PAGE;
         let zero = match flags {
-            Some(flags) => match self.map_range(first, pages, flags) {
+            Some(flags) => match self.map_range(frames, first, pages, flags) {
                 Some(frames) => frames,
                 None => return None,
             },
