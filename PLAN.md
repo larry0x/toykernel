@@ -142,10 +142,22 @@ Prove that the MMU's four-level walk over the descriptors the HAL writes to the 
 - **Checks:** unit tests change directory and read the path back, read a symlink into a buffer too small, check each error, and check `faccessat` after `setuid`. As controls, writing `getcwd`'s names in reverse, skipping `chdir`'s permission check, checking `faccessat` with the effective IDs, or ignoring `readlinkat`'s size, makes Verus reject the code.
 - **Manual check:** run `just kernel-run init=/bin/ls -l /bin`. It lists `busybox` and its symlinks, each `-> busybox`, then the exit line.
 
-### Step 5: terminal input: interrupts, line discipline, blocking
+### Step 5a: the terminal's core: line discipline and termios
 
-- **Delivers:** the GICv3 driver; PL011 receive interrupts; the TTY line discipline in canonical mode (echo, erase with `0x7f` and `0x08`, `^U`, `^D`); termios `ioctl`s (`TCGETS`, `TCSETS`, `TCSETSW`, `TCSETSF`, `TIOCGWINSZ`, `TIOCSWINSZ`); blocking `read`, using the block and wake actions; an idle loop that waits with `wfi`.
-- **Proofs:** the line delivered equals the typed input with each erase applied, as defined by a reference function. In canonical mode, `read` returns at most one line. No typed byte is lost or duplicated. A blocked process does not run until woken.
+- **Delivers:** `Tty`, the line discipline in canonical mode, as Linux's `n_tty`: carriage return read as newline, echo (control characters as `^X`), erase with the erase character (DEL by default), kill (`^U`), end of file (`^D`), newline, and output processing of the echo (newline written as carriage return and newline); within Linux's 4,096-byte buffer. The console's `Tty` in the kernel's state, with the termios `ioctl`s: `TCGETS`, `TCSETS`, `TCSETSW`, `TCSETSF` (which also flushes input), `TIOCGWINSZ`, and `TIOCSWINSZ`. No interrupt delivers input yet: step 5b does.
+- **Linux's behaviour, where the earlier plan differed:** only the erase character erases. `0x08` erases only if a program sets it as the erase character; by default it is an ordinary byte, echoed `^H`.
+- **Proofs:**
+  - `cook` specifies exactly what each typed byte does to the line being edited and the completed lines, and what it echoes; `Tty::input` follows it, and `Tty::read` takes the start of the oldest completed line, up to the bytes asked: at most one line. An empty completed line is an end of file: it gives no byte.
+  - A ghost record of every byte that entered a completed line equals the bytes `read` took, or a flush discarded, followed by the bytes still held: no byte is lost or duplicated.
+  - `edited`, the reference for editing: the typed bytes with each erase applied. Typing bytes that only edit gives the line `edited` says, and a newline then delivers it, with the newline.
+  - The buffer holds at most 4,096 bytes and 4,096 lines; a byte with no room is dropped, and an ordinary byte leaves room for the line's end.
+  - `TCGETS` and `TIOCGWINSZ` write aarch64's `struct termios` and `struct winsize`; the setting `ioctl`s decode them, proven to give back the bytes decoded. Any other request, or another file, is `ENOTTY`. Only these `ioctl`s change the terminal.
+- **Checks:** unit tests type lines, erase and kill them (a control character's two columns erased as two), end a file, read a line in pieces, fill the buffer, and set the settings and window size through `ioctl`. As controls, a partial read that keeps the whole line, an erase that takes nothing back, a newline that completes the line without itself, decoding `c_lflag` from the wrong offset, or `TCSETSF` not flushing, makes Verus reject the code. The specification also caught a bug before any test ran: `IGNCR` was checked after the carriage return had been mapped to a newline.
+
+### Step 5b: terminal input: interrupts and blocking
+
+- **Delivers:** the GICv3 driver; PL011 receive interrupts; an input event that feeds typed bytes to the console's `Tty`, echoing them; blocking `read` on the console, using the block and wake actions; an idle loop that waits with `wfi`; the boot-test harness typing into QEMU.
+- **Proofs:** a blocked process does not run until woken. A read of the console returns what `Tty::read` gives, once a line is complete.
 - **Boot test:** with `init=/bin/busybox cat`, typing `abc` then Enter shows `abc` twice: once as echo, once from `cat`. Typing `^D` makes `cat` exit, then `toykernel: init exited with status 0`.
 - **Manual check:** run `just kernel-run init=/bin/busybox cat`. Type `hello`, press Enter, and check that `hello` appears twice. Press `Ctrl-D`, and check for the exit line.
 
@@ -185,7 +197,8 @@ Prove that the MMU's four-level walk over the descriptors the HAL writes to the 
 | 4c: file descriptors, `open`, `read` | done |
 | 4d: metadata and directories | done |
 | 4e: the current directory and symlinks | done |
-| 5: terminal input | not started |
+| 5a: the terminal's core | done |
+| 5b: terminal input | not started |
 | 6: processes | not started |
 | 7: interactive shell | not started |
 | 8: target utilities and differential testing | not started |
