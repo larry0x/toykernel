@@ -1186,9 +1186,10 @@ pub open spec fn syscall_spec(a: KernelState, b: KernelState, number: u64, args:
             (args[0] & 0xffff_ffff, args[1] & 0xffff_ffff, args[2])
         };
         let kind = clock_kind(clock);
-        if !(kind matches Some(_)) || clock == 2 || clock == 3 || clock == 4 || clock == 5 || clock == 6 || clock == 11 {
-            // Linux sleeps on the realtime, monotonic, and boot-time clocks
-            // (and their alarm forms) only.
+        if !(kind matches Some(_)) || clock == 2 || clock == 3 || clock == 4 || clock == 5 || clock == 6 {
+            // Linux sleeps on the realtime, monotonic, boot-time, and TAI
+            // clocks (and the alarm forms) only, not the raw, coarse, or
+            // thread CPU-time ones.
             // shortcut: no sleeping on CLOCK_PROCESS_CPUTIME_ID.
             actions == seq![Action::Return((-EINVAL) as i64)] && unchanged
         } else if req >= USER_LIMIT {
@@ -1878,7 +1879,7 @@ fn syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> (actions: Ve
             (args[0] & 0xffff_ffff, args[1] & 0xffff_ffff, args[2])
         };
         let kind = clock_kind_of(clock);
-        if kind.is_none() || clock == 2 || clock == 3 || clock == 4 || clock == 5 || clock == 6 || clock == 11 {
+        if kind.is_none() || clock == 2 || clock == 3 || clock == 4 || clock == 5 || clock == 6 {
             actions.push(Action::Return(-EINVAL));
         } else if req >= USER_LIMIT {
             actions.push(Action::Return(-EFAULT));
@@ -4987,5 +4988,17 @@ mod tests {
             syscall(&mut state, SYS_CLOCK_NANOSLEEP, [3, 0, 0x9000, 0, 0, 0]),
             [Action::Return(-EINVAL)]
         );
+        // CLOCK_TAI, with Linux's offset 0 from the time since 1970.
+        syscall(&mut state, SYS_CLOCK_NANOSLEEP, [11, 0, 0x9000, 0, 0, 0]);
+        assert_eq!(
+            step(
+                &mut state,
+                Event::CopiedIn {
+                    bytes: timespec(0, 5)
+                }
+            ),
+            [Action::ReadClock]
+        );
+        assert_eq!(step(&mut state, at(10)), [Action::SleepUntil(15)]);
     }
 }
