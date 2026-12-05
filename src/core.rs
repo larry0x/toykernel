@@ -13,6 +13,7 @@ pub mod cpio;
 pub mod dtb;
 pub mod elf;
 pub mod frames;
+pub mod fs;
 pub mod kernel;
 pub mod memory;
 pub mod paging;
