@@ -426,8 +426,9 @@ fn is_console(n: &super::fs::Inode) -> (r: bool)
 pub enum ReadStart {
     Return(i64),
     Copy { fd: usize, offset: u64, at: usize, len: u64 },
-    /// A read of the console: the terminal decides.
-    Console,
+    /// A read of the console: the terminal decides; without waiting if
+    /// `nonblock`.
+    Console { nonblock: bool },
 }
 
 /// `read(fd, buf, count)`: a regular file's bytes from the open file's
@@ -447,7 +448,7 @@ pub open spec fn read_spec(fs: Fs, files: Files, fd: u64, buf: u64, count: u64, 
         if n.kind == Kind::Directory {
             r == ReadStart::Return((-EISDIR) as i64)
         } else if console(fs, f.ino as int) {
-            r == ReadStart::Console
+            r == ReadStart::Console { nonblock: f.flags & O_NONBLOCK != 0 }
         } else if n.kind != Kind::Regular || len == 0 {
             r == ReadStart::Return(0)
         } else {
@@ -497,7 +498,7 @@ pub fn read(fs: &Fs, files: &Files, fd: u64, buf: u64, count: u64, initramfs_len
             ReadStart::Copy { fd: fd as usize, offset: f.offset, at: n.data_at + f.offset as usize, len }
         },
         _ => if is_console(n) {
-            ReadStart::Console
+            ReadStart::Console { nonblock: f.flags & O_NONBLOCK != 0 }
         } else {
             ReadStart::Return(0)
         },

@@ -68,6 +68,7 @@ pub const ENODEV: i64 = 19;
 pub const EINVAL: i64 = 22;
 pub const ENOTTY: i64 = 25;
 pub const ENOSYS: i64 = 38;
+pub const EAGAIN: i64 = 11;
 pub const ENOENT: i64 = 2;
 pub const ENAMETOOLONG: i64 = 36;
 pub const EACCES: i64 = 13;
@@ -799,11 +800,22 @@ pub open spec fn gave(b: KernelState, buf: u64, out: Seq<u8>, actions: Seq<Actio
 
 /// A `read` of the console, of up to `count` bytes into `buf`: 0 for no
 /// byte; with a completed line, the bytes the terminal takes from it, at
-/// most `count`, at most `MAX_RW_COUNT`; without one, the process blocks.
-pub open spec fn console_read_spec(a: KernelState, b: KernelState, buf: u64, count: u64, actions: Seq<Action>) -> bool {
+/// most `count`, at most `MAX_RW_COUNT`; without one, `EAGAIN` if
+/// `nonblock`, as Linux's `n_tty_read` returns, and otherwise the process
+/// blocks.
+pub open spec fn console_read_spec(
+    a: KernelState,
+    b: KernelState,
+    buf: u64,
+    count: u64,
+    nonblock: bool,
+    actions: Seq<Action>,
+) -> bool {
     let count = if count <= MAX_RW_COUNT { count } else { MAX_RW_COUNT };
     if count == 0 {
         actions == seq![Action::Return(0)] && b.pending() == a.pending() && b.tty() == a.tty()
+    } else if a.tty().lines().len() == 0 && nonblock {
+        actions == seq![Action::Return((-EAGAIN) as i64)] && b.pending() == a.pending() && b.tty() == a.tty()
     } else if a.tty().lines().len() == 0 {
         actions == seq![Action::Block] && b.pending() == Pending::ConsoleRead { buf, count } && b.tty() == a.tty()
     } else {
@@ -980,7 +992,7 @@ pub open spec fn syscall_spec(a: KernelState, b: KernelState, number: u64, args:
                     &&& actions == seq![Action::CopyFileToUser { address: args[1], at, len }]
                     &&& b.pending() == Pending::Read { fd, offset, asked: len }
                 },
-                ReadStart::Console => console_read_spec(a, b, args[1], args[2], actions),
+                ReadStart::Console { nonblock } => console_read_spec(a, b, args[1], args[2], nonblock, actions),
             }
     } else if number == SYS_GETCWD {
         let (buf, size) = (args[0], args[1]);
@@ -1597,8 +1609,8 @@ fn syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> (actions: Ve
                 state.pending = Pending::Read { fd, offset, asked: len };
                 actions.push(Action::CopyFileToUser { address: args[1], at, len });
             },
-            ReadStart::Console => {
-                return console_read(state, args[1], args[2]);
+            ReadStart::Console { nonblock } => {
+                return console_read(state, args[1], args[2], nonblock);
             },
         }
         proof {
@@ -2165,19 +2177,21 @@ fn copied(state: &mut KernelState, len: u64) -> (actions: Vec<Action>)
 }
 
 /// A `read` of the console, of up to `count` bytes into `buf`.
-fn console_read(state: &mut KernelState, buf: u64, count: u64) -> (actions: Vec<Action>)
+fn console_read(state: &mut KernelState, buf: u64, count: u64, nonblock: bool) -> (actions: Vec<Action>)
     requires
         old(state).wf(),
     ensures
         final(state).wf(),
         same_tree(*old(state), *final(state)),
         final(state).files() == old(state).files(),
-        console_read_spec(*old(state), *final(state), buf, count, actions@),
+        console_read_spec(*old(state), *final(state), buf, count, nonblock, actions@),
 {
     let count = if count <= MAX_RW_COUNT { count } else { MAX_RW_COUNT };
     let mut actions = Vec::new();
     if count == 0 {
         actions.push(Action::Return(0));
+    } else if !state.tty.has_line() && nonblock {
+        actions.push(Action::Return(-EAGAIN));
     } else if !state.tty.has_line() {
         state.pending = Pending::ConsoleRead { buf, count };
         actions.push(Action::Block);
@@ -4251,6 +4265,32 @@ mod tests {
         assert_eq!(
             syscall(&mut state, SYS_READ, [0, 0x7000, 0, 0, 0, 0]),
             [Action::Return(0)]
+        );
+    }
+
+    #[test]
+    fn a_nonblocking_console_read_returns_eagain_without_a_line() {
+        let mut state = state();
+        syscall(
+            &mut state,
+            SYS_FCNTL,
+            [0, file::F_SETFL, file::O_NONBLOCK, 0, 0, 0],
+        );
+        assert_eq!(
+            syscall(&mut state, SYS_READ, [0, 0x7000, 100, 0, 0, 0]),
+            [Action::Return(-EAGAIN)]
+        );
+        assert_eq!(
+            syscall(&mut state, SYS_READ, [0, 0x7000, 0, 0, 0, 0]),
+            [Action::Return(0)]
+        );
+        typed(&mut state, b"ok\r");
+        assert_eq!(
+            syscall(&mut state, SYS_READ, [0, 0x7000, 100, 0, 0, 0]),
+            [Action::CopyToUser {
+                address: 0x7000,
+                bytes: b"ok\n".to_vec()
+            }]
         );
     }
 }
