@@ -1115,7 +1115,7 @@ impl PageTables {
             vpn < VPN_LIMIT,
             m.frame < FRAME_LIMIT,
             forall|f: u64| old(frames).frames().contains(f) ==> f < FRAME_LIMIT,
-            forall|f: u64| old(self).holds_frame(f) ==> old(frames).allocated().contains(f),
+            forall|f: u64| #[trigger] old(self).holds_frame(f) ==> old(frames).allocated().contains(f),
         ensures
             final(self).wf(),
             final(frames).wf(),

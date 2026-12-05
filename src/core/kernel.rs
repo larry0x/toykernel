@@ -5,10 +5,14 @@
 //! user memory takes more than one step: the core asks for a copy, the HAL
 //! attempts it and reports how far it got, and the core decides the result.
 
+#[allow(
+    unused_imports,
+    reason = "the specifications use them, and the normal build erases those"
+)]
 use super::{
     elf::PAGE,
-    memory::Memory,
-    paging::{Flags, PageTables},
+    memory::{HEAP, Memory},
+    paging::{Flags, PageTables, VPN_LIMIT},
 };
 use alloc::vec::Vec;
 use vstd::prelude::*;
@@ -471,20 +475,114 @@ pub open spec fn syscall_spec(a: KernelState, b: KernelState, number: u64, args:
     }
 }
 
-/// What the memory syscalls guarantee: they end with a return; every page
-/// they newly map was unmapped, and its frame is zeroed before the return;
-/// and an `mmap` that succeeds returns pages no mapping used.
+/// The flags an `mmap` with protection `prot` maps its pages with: `None`
+/// for no access, which reserves the addresses only.
+pub open spec fn prot_flags(prot: u64) -> Option<Flags> {
+    if prot & (PROT_READ | PROT_WRITE | PROT_EXEC) == 0 {
+        None
+    } else {
+        Some(Flags { writable: prot & PROT_WRITE != 0, executable: prot & PROT_EXEC != 0, user: true, device: false })
+    }
+}
+
+/// No page's translation changes from `a` to `b`.
+pub open spec fn same_pages(a: Memory, b: Memory) -> bool {
+    forall|v: u64| v < VPN_LIMIT ==> #[trigger] b.translate(v) == a.translate(v)
+}
+
+/// What the memory syscalls do: only the memory changes, and each ends
+/// with a return.
 pub open spec fn memory_spec(a: KernelState, b: KernelState, number: u64, args: [u64; 6], actions: Seq<Action>) -> bool {
     &&& actions.len() >= 1
-    &&& actions.last() is Return
     &&& b.pending() == a.pending()
-    &&& forall|v: u64|
-        v < super::paging::VPN_LIMIT && a.memory().translate(v) is None && #[trigger] b.memory().translate(v) is Some
-            ==> actions.contains(Action::ZeroFrame(b.memory().translate(v).unwrap().frame))
-    &&& number == SYS_MMAP ==> match actions.last() {
-        Action::Return(address) => address >= 0 ==> forall|v: u64|
-            address as int / PAGE as int <= v < (address as int + args[1] + PAGE - 1) / PAGE as int ==> #[trigger] a.memory().translate(v) is None,
-        _ => true,
+    &&& b.ids() == a.ids()
+    &&& b.blocked() == a.blocked()
+    &&& if number == SYS_BRK {
+        brk_spec(a.memory(), b.memory(), args[0], actions)
+    } else if number == SYS_MMAP {
+        mmap_spec(a.memory(), b.memory(), args, actions)
+    } else {
+        munmap_spec(a.memory(), b.memory(), args, actions)
+    }
+}
+
+/// `brk(addr)`: returns the new break. Refused, nothing changes; moved, the
+/// pages between the old and the new end of the heap are mapped, each to a
+/// zeroed frame as heap, or unmapped, and no other page changes.
+pub open spec fn brk_spec(a: Memory, b: Memory, addr: u64, actions: Seq<Action>) -> bool {
+    let (old_end, new_end) = (super::memory::heap_end(a.brk_value()), super::memory::heap_end(addr));
+    &&& actions.last() == Action::Return(b.brk_value() as i64)
+    &&& {
+        ||| b.brk_value() == a.brk_value() && same_pages(a, b)
+        ||| b.brk_value() == addr && forall|v: u64|
+            v < VPN_LIMIT ==> if old_end <= v < new_end {
+                a.translate(v) is None && (#[trigger] b.translate(v) matches Some(m) && m.flags == HEAP && actions.contains(
+                    Action::ZeroFrame(m.frame),
+                ))
+            } else if new_end <= v < old_end {
+                b.translate(v) is None
+            } else {
+                b.translate(v) == a.translate(v)
+            }
+    }
+}
+
+/// `mmap(addr, len, prot, flags, fd, offset)`, anonymous only: Linux's
+/// errors, in Linux's order, changing nothing; on success, the pages from
+/// the returned address, for `len` bytes, were unmapped, and each now maps a
+/// zeroed frame with the flags `prot` asks for, or, for no access, stays
+/// unmapped; no other page changes.
+pub open spec fn mmap_spec(a: Memory, b: Memory, args: [u64; 6], actions: Seq<Action>) -> bool {
+    let (len, prot, flags, fd, offset) = (args[1], args[2], args[3], args[4] & 0xffff_ffff, args[5]);
+    let map_type = flags & 3;
+    if offset % PAGE != 0 || len == 0 || (map_type != MAP_SHARED && map_type != MAP_PRIVATE) {
+        actions == seq![Action::Return((-EINVAL) as i64)] && same_pages(a, b)
+    } else if len > USER_LIMIT {
+        actions == seq![Action::Return((-ENOMEM) as i64)] && same_pages(a, b)
+    } else if flags & MAP_ANONYMOUS == 0 {
+        // The only open files, the terminal, cannot be mapped.
+        actions == seq![Action::Return(if fd <= 2 { (-ENODEV) as i64 } else { (-EBADF) as i64 })] && same_pages(a, b)
+    } else if flags & MAP_FIXED != 0 {
+        actions == seq![Action::Return((-EINVAL) as i64)] && same_pages(a, b)
+    } else {
+        let pages = (len as int + PAGE as int - 1) / PAGE as int;
+        match actions.last() {
+            Action::Return(address) => if address < 0 {
+                address == (-ENOMEM) as i64 && same_pages(a, b)
+            } else {
+                let first = address as int / PAGE as int;
+                &&& address as int % PAGE as int == 0
+                &&& forall|v: u64|
+                    first <= v < first + pages ==> a.translate(v) is None && match prot_flags(prot) {
+                        Some(flags) => #[trigger] b.translate(v) matches Some(m) && m.flags == flags && actions.contains(
+                            Action::ZeroFrame(m.frame),
+                        ),
+                        None => b.translate(v) is None,
+                    }
+                &&& forall|v: u64| v < VPN_LIMIT && !(first <= v < first + pages) ==> #[trigger] b.translate(v) == a.translate(v)
+            },
+            _ => false,
+        }
+    }
+}
+
+/// `munmap(addr, len)`: EINVAL for an unaligned address, a zero length, or a
+/// range outside user space, changing nothing; ENOMEM if splitting a
+/// reservation would pass the most ranges allowed, changing nothing; on
+/// success, exactly the range's pages are unmapped.
+pub open spec fn munmap_spec(a: Memory, b: Memory, args: [u64; 6], actions: Seq<Action>) -> bool {
+    let (addr, len) = (args[0], args[1]);
+    let first = addr as int / PAGE as int;
+    let pages = (len as int + PAGE as int - 1) / PAGE as int;
+    if addr % PAGE != 0 || len == 0 || !user_range(addr, len) {
+        actions == seq![Action::Return((-EINVAL) as i64)] && same_pages(a, b)
+    } else {
+        ||| actions == seq![Action::Return((-ENOMEM) as i64)] && same_pages(a, b)
+        ||| {
+            &&& actions.last() == Action::Return(0)
+            &&& forall|v: u64| first <= v < first + pages ==> #[trigger] b.translate(v) is None
+            &&& forall|v: u64| v < VPN_LIMIT && !(first <= v < first + pages) ==> #[trigger] b.translate(v) == a.translate(v)
+        }
     }
 }
 
@@ -753,8 +851,21 @@ fn memory_syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> (acti
 {
     let mut actions = Vec::new();
     if number == SYS_BRK {
+        let ghost before = state.memory;
         let (value, frames) = state.memory.brk(args[0]);
-        return zero_sync_return(&frames, value as i64);
+        let actions = zero_sync_return(&frames, value as i64);
+        proof {
+            let (old_end, new_end) = (super::memory::heap_end(before.brk_value()), super::memory::heap_end(args[0]));
+            if state.memory.brk_value() == args[0] && !(state.memory.brk_value() == before.brk_value() && same_pages(before, state.memory)) {
+                assert forall|v: u64| v < VPN_LIMIT && old_end <= v < new_end implies (#[trigger] state.memory.translate(v) matches Some(m)
+                    && m.flags == HEAP && actions@.contains(Action::ZeroFrame(m.frame))) by {
+                    let k = v - old_end;
+                    assert(0 <= k < frames@.len());
+                    assert(frames@.contains(frames@[k]));
+                }
+            }
+        }
+        return actions;
     }
     let address = args[0];
     let len = args[1];
@@ -766,6 +877,7 @@ fn memory_syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> (acti
         if !state.memory.munmap(address / PAGE, (len + PAGE - 1) / PAGE) {
             // Splitting a reservation would pass the most ranges allowed.
             actions.push(Action::Return(-ENOMEM));
+            assert(actions@ =~= seq![Action::Return((-ENOMEM) as i64)]);
             return actions;
         }
         actions.push(Action::SyncTables);
@@ -801,14 +913,17 @@ fn memory_syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> (acti
         };
         match state.memory.mmap(pages, mapping) {
             Some((address, frames)) => {
+                let actions = zero_sync_return(&frames, address as i64);
                 proof {
-                    assert((address + len + PAGE - 1) / (PAGE as int) <= (address as int) / (PAGE as int) + pages) by (nonlinear_arith)
-                        requires
-                            address % PAGE == 0,
-                            pages as int == (len + PAGE - 1) / (PAGE as int),
-                    ;
+                    assert(mapping == prot_flags(prot));
+                    assert forall|v: u64| address / PAGE <= v < address / PAGE + pages && mapping is Some implies (#[trigger] state.memory.translate(v)
+                        matches Some(m) && m.flags == mapping.unwrap() && actions@.contains(Action::ZeroFrame(m.frame))) by {
+                        let k = v - address / PAGE;
+                        assert(0 <= k < frames@.len());
+                        assert(frames@.contains(frames@[k]));
+                    }
                 }
-                return zero_sync_return(&frames, address as i64);
+                return actions;
             },
             None => actions.push(Action::Return(-ENOMEM)),
         }

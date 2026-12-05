@@ -52,6 +52,14 @@ pub struct Memory {
     page_of: Ghost<Map<u64, u64>>,
 }
 
+/// The heap's pages: readable and writable by user code, never executable.
+pub const HEAP: Flags = Flags { writable: true, executable: false, user: true, device: false };
+
+/// One more than the last page a heap ending at `brk` covers.
+pub open spec fn heap_end(brk: u64) -> int {
+    (brk as int + PAGE as int - 1) / PAGE as int
+}
+
 /// Whether the `count` pages from `first` lie inside the address space.
 pub open spec fn pages_ok(first: u64, count: u64) -> bool {
     first as int + count as int <= VPN_LIMIT as int
@@ -521,13 +529,25 @@ impl Memory {
         ensures
             final(self).wf(),
             r.0 == final(self).brk_value(),
-            r.0 == addr || final(self).brk_value() == old(self).brk_value(),
-            // A page it changes is unmapped now, or was unmapped and now maps
-            // a frame that is to be zeroed.
-            forall|v: u64|
-                v < VPN_LIMIT && old(self).translate(v) != #[trigger] final(self).translate(v)
-                    ==> final(self).translate(v) is None || (old(self).translate(v) is None
-                    && (final(self).translate(v) matches Some(m) && r.1@.contains(m.frame))),
+            // Refused: nothing changes. Moved: the pages between the old and
+            // the new end of the heap are mapped, each to its frame in r.1,
+            // or unmapped; no other page changes.
+            ({
+                let (old_end, new_end) = (heap_end(old(self).brk_value()), heap_end(addr));
+                ||| final(self).brk_value() == old(self).brk_value() && r.1@.len() == 0 && forall|v: u64|
+                    v < VPN_LIMIT ==> #[trigger] final(self).translate(v) == old(self).translate(v)
+                ||| final(self).brk_value() == addr && (new_end > old_end ==> r.1@.len() == new_end - old_end)
+                    && forall|v: u64|
+                    v < VPN_LIMIT ==> if old_end <= v < new_end {
+                        old(self).translate(v) is None && #[trigger] final(self).translate(v) == Some(
+                            Mapping { frame: r.1@[v - old_end], flags: HEAP },
+                        )
+                    } else if new_end <= v < old_end {
+                        final(self).translate(v) is None
+                    } else {
+                        final(self).translate(v) == old(self).translate(v)
+                    }
+            }),
     {
         if addr < self.brk_start || addr > MMAP_BASE {
             return (self.brk, Vec::new());
@@ -535,21 +555,12 @@ impl Memory {
         let old_end = (self.brk + (PAGE - 1)) / PAGE;
         let new_end = (addr + (PAGE - 1)) / PAGE;
         if new_end > old_end {
-            let flags = Flags { writable: true, executable: false, user: true, device: false };
-            match self.map_range(old_end, new_end - old_end, flags) {
+            match self.map_range(old_end, new_end - old_end, HEAP) {
                 Some(frames) => {
                     let ghost mid = *self;
                     self.brk = addr;
                     proof {
                         assert forall|v: u64| #[trigger] self.translate(v) == mid.translate(v) by {}
-                        assert forall|v: u64|
-                            v < VPN_LIMIT && old(self).translate(v) != #[trigger] self.translate(v)
-                                implies self.translate(v) is None || (old(self).translate(v) is None
-                            && (self.translate(v) matches Some(m) && frames@.contains(m.frame))) by {
-                            if old_end <= v < new_end {
-                                assert(frames@[v - old_end] == frames@[(v - old_end) as int]);
-                            }
-                        }
                     }
                     (addr, frames)
                 },
@@ -581,17 +592,23 @@ impl Memory {
             final(self).brk_value() == old(self).brk_value(),
             match r {
                 Some((address, zero)) => {
+                    let first = address / PAGE;
                     &&& address % PAGE == 0
-                    &&& address as int + pages * PAGE <= super::kernel::USER_LIMIT
-                    // Disjoint from every existing mapping.
+                    &&& first + pages <= VPN_LIMIT
+                    &&& flags is Some ==> zero@.len() == pages
+                    // Exactly these pages change: each was unmapped, and maps
+                    // its own frame in `zero` with `flags`, or, for no
+                    // access, stays unmapped.
                     &&& forall|v: u64|
-                        address / PAGE <= v < address / PAGE + pages ==> #[trigger] old(self).translate(v) is None
+                        first <= v < first + pages ==> old(self).translate(v) is None && #[trigger] final(self).translate(v)
+                            == match flags {
+                            Some(flags) => Some(Mapping { frame: zero@[v - first], flags }),
+                            None => None,
+                        }
                     &&& forall|v: u64|
-                        v < VPN_LIMIT && old(self).translate(v) != #[trigger] final(self).translate(v)
-                            ==> (final(self).translate(v) matches Some(m) && zero@.contains(m.frame))
+                        v < VPN_LIMIT && !(first <= v < first + pages) ==> #[trigger] final(self).translate(v) == old(self).translate(v)
                 },
-                None => forall|v: u64| v < VPN_LIMIT ==> #[trigger] final(self).translate(v)
-                    == old(self).translate(v),
+                None => forall|v: u64| v < VPN_LIMIT ==> #[trigger] final(self).translate(v) == old(self).translate(v),
             },
     {
         let first = match self.find_free(pages) {
@@ -601,23 +618,16 @@ impl Memory {
         let address = first * PAGE;
         let zero = match flags {
             Some(flags) => match self.map_range(first, pages, flags) {
-                Some(frames) => {
-                    proof {
-                        assert forall|v: u64|
-                            v < VPN_LIMIT && old(self).translate(v) != #[trigger] self.translate(v)
-                                implies (self.translate(v) matches Some(m) && frames@.contains(m.frame)) by {
-                            assert(frames@[v - first] == frames@[(v - first) as int]);
-                        }
-                    }
-                    frames
-                },
+                Some(frames) => frames,
                 None => return None,
             },
             None => {
                 if self.reserved.len() >= MAX_RESERVATIONS {
                     return None;
                 }
+                let ghost before = *self;
                 self.reserved.push((first, pages));
+                assert forall|v: u64| #[trigger] self.translate(v) == before.translate(v) by {}
                 Vec::new()
             },
         };
