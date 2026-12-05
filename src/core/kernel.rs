@@ -36,6 +36,10 @@ pub const SYS_CLOSE: u64 = 57;
 pub const SYS_LSEEK: u64 = 62;
 pub const SYS_READ: u64 = 63;
 pub const SYS_GETDENTS64: u64 = 61;
+pub const SYS_GETCWD: u64 = 17;
+pub const SYS_FACCESSAT: u64 = 48;
+pub const SYS_CHDIR: u64 = 49;
+pub const SYS_READLINKAT: u64 = 78;
 pub const SYS_NEWFSTATAT: u64 = 79;
 pub const SYS_FSTAT: u64 = 80;
 pub const SYS_WRITE: u64 = 64;
@@ -65,6 +69,9 @@ pub const ENOTTY: i64 = 25;
 pub const ENOSYS: i64 = 38;
 pub const ENOENT: i64 = 2;
 pub const ENAMETOOLONG: i64 = 36;
+pub const EACCES: i64 = 13;
+pub const ERANGE: i64 = 34;
+pub const EROFS: i64 = 30;
 
 /// One more than the highest user address: TTBR0 translates the addresses
 /// whose bits 63 to 48 are zero.
@@ -178,6 +185,21 @@ pub enum Pending {
     /// A `getdents64` writing `total` bytes of records, after which open
     /// descriptor `fd` is at position `pos`.
     Dents { fd: usize, pos: u64, total: u64 },
+    /// A `chdir`, `faccessat`, or `readlinkat` that asked for up to `asked`
+    /// bytes of its path.
+    PathFor { call: PathCall, asked: u64 },
+    /// A `getcwd` or `readlinkat` writing `len` bytes, which it returns.
+    Out { len: u64 },
+}
+
+/// What a path copied in is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathCall {
+    Chdir,
+    /// `faccessat` with `mode`'s bits `R_OK`, `W_OK`, and `X_OK`.
+    Access { dirfd: u64, mode: u64 },
+    /// `readlinkat`, writing at most `size` bytes to `buf`.
+    Readlink { dirfd: u64, buf: u64, size: u64 },
 }
 
 /// What the core remembers between events: the running process.
@@ -362,12 +384,15 @@ impl KernelState {
         &&& self.pending matches Pending::WritevSegments { count } ==> 1 <= count <= UIO_MAXIOV
         &&& self.pending matches Pending::WritevData { next, done } ==> writev_ok(self.segments@, next as int, done)
         &&& self.fs.wf()
+        &&& self.fs.named_all()
         &&& self.fs.files_in(self.initramfs_len as int)
         &&& self.fs.is_dir(self.cwd as int)
         &&& self.files.wf()
         &&& file::files_ok(self.fs, self.files)
         &&& self.pending matches Pending::OpenPath { asked, .. } ==> asked <= PATH_MAX
         &&& self.pending matches Pending::Read { offset, asked, .. } ==> offset + asked <= u64::MAX && asked <= MAX_RW_COUNT
+        &&& self.pending matches Pending::Out { len } ==> len <= 0x7fff_ffff
+        &&& self.pending matches Pending::PathFor { call: PathCall::Readlink { size, .. }, .. } ==> size <= 0x7fff_ffff
     }
 
     /// The file tree.
@@ -429,6 +454,7 @@ impl KernelState {
         requires
             memory.wf(),
             fs.wf(),
+            fs.named_all(),
             fs.files_in(initramfs_len as int),
         ensures
             r.wf(),
@@ -505,6 +531,105 @@ pub open spec fn open_done_spec(a: KernelState, b: KernelState, dirfd: u64, flag
                     a.creds(),
                     r,
                 )
+            }
+    }
+}
+
+/// The position of the first zero byte of `bytes`, if it has one.
+pub open spec fn nul(bytes: Seq<u8>) -> int {
+    choose|n: int| first_nul(bytes, n)
+}
+
+/// The first zero byte is the only first one.
+proof fn lemma_nul(bytes: Seq<u8>, n: int)
+    requires
+        first_nul(bytes, n),
+    ensures
+        nul(bytes) == n,
+{
+    let m = nul(bytes);
+    assert(first_nul(bytes, m));
+    if m < n {
+        assert(bytes[m] != 0);
+    } else if n < m {
+        assert(bytes[n] != 0);
+    }
+}
+
+/// The credentials `faccessat` checks with: the real IDs.
+pub open spec fn real_creds(a: KernelState) -> Creds {
+    Creds { uid: a.ids().0, gid: a.ids().2 }
+}
+
+/// The directory, whether to follow a final symlink, and the credentials a
+/// path copied in for `call` is looked up with.
+pub open spec fn path_lookup(a: KernelState, call: PathCall) -> (u64, bool, Creds) {
+    match call {
+        PathCall::Chdir => (AT_FDCWD, true, a.creds()),
+        PathCall::Access { dirfd, .. } => (dirfd, true, real_creds(a)),
+        PathCall::Readlink { dirfd, .. } => (dirfd, false, a.creds()),
+    }
+}
+
+/// What `call` does with inode `ino`, which its path, `n` bytes long,
+/// named:
+/// - `chdir`: `ENOTDIR` for a file, `EACCES` without search permission;
+///   otherwise the current directory becomes `ino`.
+/// - `faccessat`: 0 for `F_OK`; `EROFS` to write anything but a device, as
+///   the tree is read-only; `EACCES` unless the real IDs may; 0 otherwise.
+/// - `readlinkat`: for a symlink, its target, cut to `size` bytes;
+///   otherwise `ENOENT` for an empty path and `EINVAL` for another.
+pub open spec fn path_found(a: KernelState, b: KernelState, call: PathCall, n: int, ino: int, actions: Seq<Action>) -> bool {
+    let fs = a.fs();
+    let node = fs.inode(ino);
+    let creds = path_lookup(a, call).2;
+    let stay = b.pending() == Pending::Nothing && b.cwd() == a.cwd();
+    match call {
+        PathCall::Chdir => if !fs.is_dir(ino) {
+            actions == seq![Action::Return((-ENOTDIR) as i64)] && stay
+        } else if !super::perm::permitted(node.mode, node.uid, node.gid, creds, super::perm::MAY_EXEC) {
+            actions == seq![Action::Return((-EACCES) as i64)] && stay
+        } else {
+            actions == seq![Action::Return(0)] && b.pending() == Pending::Nothing && b.cwd() == ino
+        },
+        PathCall::Access { mode, .. } => if mode != 0 && mode & 2 != 0 && node.kind != super::fs::Kind::CharDevice {
+            actions == seq![Action::Return((-EROFS) as i64)] && stay
+        } else if mode != 0 && !super::perm::permitted(node.mode, node.uid, node.gid, creds, mode as u32) {
+            actions == seq![Action::Return((-EACCES) as i64)] && stay
+        } else {
+            actions == seq![Action::Return(0)] && stay
+        },
+        PathCall::Readlink { buf, size, .. } => if node.kind != super::fs::Kind::Symlink {
+            actions == seq![Action::Return((-(if n == 0 { ENOENT } else { EINVAL })) as i64)] && stay
+        } else {
+            let target = node.target@;
+            let out = if target.len() <= size { target } else { target.take(size as int) };
+            &&& actions.len() == 1
+            &&& actions[0] matches Action::CopyToUser { address, bytes } && address == buf && bytes@ == out
+            &&& b.pending() == Pending::Out { len: out.len() as u64 }
+            &&& b.cwd() == a.cwd()
+        },
+    }
+}
+
+/// Whether `actions` and `b` complete a `chdir`, `faccessat`, or
+/// `readlinkat` of `a`, now that its path is copied in as `bytes`: the path
+/// fails as `openat`'s does, but an empty one is `readlinkat`'s to judge;
+/// then [`file::lookup_spec`], and [`path_found`] with what it found.
+pub open spec fn path_done_spec(a: KernelState, b: KernelState, call: PathCall, bytes: Seq<u8>, actions: Seq<Action>) -> bool {
+    let stay = b.pending() == Pending::Nothing && b.cwd() == a.cwd();
+    let n = nul(bytes);
+    let (dirfd, follow, creds) = path_lookup(a, call);
+    if forall|k: int| 0 <= k < bytes.len() ==> bytes[k] != 0 {
+        let error = if bytes.len() >= PATH_MAX { ENAMETOOLONG } else { EFAULT };
+        actions == seq![Action::Return((-error) as i64)] && stay
+    } else if n == 0 && !(call is Readlink) {
+        actions == seq![Action::Return((-ENOENT) as i64)] && stay
+    } else {
+        exists|r: Result<usize, i64>|
+            #[trigger] file::lookup_spec(a.fs(), a.files(), a.cwd(), dirfd, bytes.take(n), follow, creds, r) && match r {
+                Err(e) => actions == seq![Action::Return((-e) as i64)] && stay,
+                Ok(ino) => path_found(a, b, call, n, ino as int, actions),
             }
     }
 }
@@ -686,6 +811,43 @@ pub open spec fn syscall_spec(a: KernelState, b: KernelState, number: u64, args:
                     &&& b.pending() == Pending::Read { fd, offset, asked: len }
                 },
             }
+    } else if number == SYS_GETCWD {
+        let (buf, size) = (args[0], args[1]);
+        exists|names: Seq<Seq<u8>>|
+            #[trigger] a.fs().leads(ROOT as int, names, a.cwd()) && {
+                let path = super::fs::cwd_path(names) + seq![0u8];
+                if path.len() > PATH_MAX {
+                    actions == seq![Action::Return((-ENAMETOOLONG) as i64)] && unchanged
+                } else if path.len() > size {
+                    actions == seq![Action::Return((-ERANGE) as i64)] && unchanged
+                } else {
+                    &&& actions.len() == 1
+                    &&& actions[0] matches Action::CopyToUser { address, bytes } && address == buf && bytes@ == path
+                    &&& b.pending() == Pending::Out { len: path.len() as u64 }
+                }
+            }
+    } else if number == SYS_CHDIR || number == SYS_FACCESSAT || number == SYS_READLINKAT {
+        let path = if number == SYS_CHDIR { args[0] } else { args[1] };
+        let call = if number == SYS_CHDIR {
+            PathCall::Chdir
+        } else if number == SYS_FACCESSAT {
+            PathCall::Access { dirfd: args[0] & 0xffff_ffff, mode: args[2] & 0xffff_ffff }
+        } else {
+            PathCall::Readlink { dirfd: args[0] & 0xffff_ffff, buf: args[2], size: args[3] & 0xffff_ffff }
+        };
+        if number == SYS_FACCESSAT && args[2] & 0xffff_ffff & !7 != 0 {
+            // A mode bit other than R_OK, W_OK, and X_OK.
+            actions == seq![Action::Return((-EINVAL) as i64)] && unchanged
+        } else if number == SYS_READLINKAT && (args[3] & 0xffff_ffff == 0 || args[3] & 0x8000_0000 != 0) {
+            // A size of 0, or a negative `int`.
+            actions == seq![Action::Return((-EINVAL) as i64)] && unchanged
+        } else if path >= USER_LIMIT {
+            actions == seq![Action::Return((-EFAULT) as i64)] && unchanged
+        } else {
+            let asked = if USER_LIMIT - path < PATH_MAX { (USER_LIMIT - path) as u64 } else { PATH_MAX as u64 };
+            &&& actions == seq![Action::CopyFromUser { address: path, len: asked, to: Sink::Kernel }]
+            &&& b.pending() == Pending::PathFor { call, asked }
+        }
     } else if number == SYS_NEWFSTATAT {
         let path = args[1];
         if path >= USER_LIMIT {
@@ -900,6 +1062,10 @@ pub open spec fn copied_spec(a: KernelState, b: KernelState, len: u64, actions: 
             &&& actions == seq![Action::Return(if len < STAT_SIZE { (-EFAULT) as i64 } else { 0 })]
             &&& b.pending() == Pending::Nothing
         },
+        Pending::Out { len: total } => {
+            &&& actions == seq![Action::Return(if len < total { (-EFAULT) as i64 } else { total as i64 })]
+            &&& b.pending() == Pending::Nothing
+        },
         Pending::Dents { fd, pos, total } => {
             let f = a.files().open(fd as int).unwrap();
             &&& b.pending() == Pending::Nothing
@@ -950,6 +1116,7 @@ pub open spec fn copied_in_spec(a: KernelState, b: KernelState, bytes: Seq<u8>, 
         },
         Pending::OpenPath { dirfd, flags, .. } => open_done_spec(a, b, dirfd, flags, bytes, actions),
         Pending::StatPath { dirfd, flags, buf, .. } => stat_done_spec(a, b, dirfd, flags, buf, bytes, actions),
+        Pending::PathFor { call, .. } => path_done_spec(a, b, call, bytes, actions),
         _ => actions == Seq::<Action>::empty() && b.pending() == a.pending() && b.blocked() == a.blocked(),
     }
 }
@@ -968,7 +1135,19 @@ pub open spec fn changes_files(a: KernelState, event: Event) -> bool {
 /// Whether `b` has `a`'s file tree, initramfs length, and current
 /// directory, which no event changes yet.
 pub open spec fn same_tree(a: KernelState, b: KernelState) -> bool {
-    b.fs() == a.fs() && b.initramfs_len() == a.initramfs_len() && b.cwd() == a.cwd()
+    same_fs(a, b) && b.cwd() == a.cwd()
+}
+
+/// Whether `b` has `a`'s file tree and initramfs length, which no event
+/// changes yet.
+pub open spec fn same_fs(a: KernelState, b: KernelState) -> bool {
+    b.fs() == a.fs() && b.initramfs_len() == a.initramfs_len()
+}
+
+/// Whether `event`, with `a` waiting on what it was, may change the current
+/// directory: a `chdir` whose path arrives.
+pub open spec fn changes_cwd(a: KernelState, event: Event) -> bool {
+    event is CopiedIn && a.pending() matches Pending::PathFor { call: PathCall::Chdir, .. }
 }
 
 /// Carries out `event`. Every event leads somewhere: the function is total
@@ -978,7 +1157,8 @@ pub fn step(state: &mut KernelState, event: Event) -> (actions: Vec<Action>)
         old(state).wf(),
     ensures
         final(state).wf(),
-        same_tree(*old(state), *final(state)),
+        same_fs(*old(state), *final(state)),
+        !changes_cwd(*old(state), event) ==> final(state).cwd() == old(state).cwd(),
         !changes_files(*old(state), event) ==> final(state).files() == old(state).files(),
         match event {
             Event::Syscall { number, args } => syscall_spec(*old(state), *final(state), number, args, actions@),
@@ -1159,6 +1339,56 @@ fn syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> (actions: Ve
         }
         proof {
             assert(file::read_spec(old(state).fs(), old(state).files(), fd, args[1], args[2], start));
+        }
+    } else if number == SYS_GETCWD {
+        let mut path = state.fs.path_of(state.cwd);
+        let ghost names = choose|names: Seq<Seq<u8>>|
+            #[trigger] state.fs.leads(ROOT as int, names, state.cwd as int) && path@ == super::fs::cwd_path(names) && super::fs::components(path@) == names;
+        let ghost before = path@;
+        path.push(0);
+        proof {
+            assert(path@ == super::fs::cwd_path(names) + seq![0u8]);
+        }
+        if path.len() > PATH_MAX {
+            actions.push(Action::Return(-ENAMETOOLONG));
+        } else if path.len() as u64 > args[1] {
+            actions.push(Action::Return(-ERANGE));
+        } else {
+            state.pending = Pending::Out { len: path.len() as u64 };
+            actions.push(Action::CopyToUser { address: args[0], bytes: path });
+        }
+        proof {
+            let a = *old(state);
+            let p = super::fs::cwd_path(names) + seq![0u8];
+            assert(a.fs().leads(ROOT as int, names, a.cwd()));
+            assert(p.len() > PATH_MAX ==> actions@ == seq![Action::Return((-ENAMETOOLONG) as i64)]);
+            assert(p.len() <= PATH_MAX && p.len() > args[1] ==> actions@ == seq![Action::Return((-ERANGE) as i64)]);
+        }
+    } else if number == SYS_CHDIR || number == SYS_FACCESSAT || number == SYS_READLINKAT {
+        let path = if number == SYS_CHDIR { args[0] } else { args[1] };
+        let call = if number == SYS_CHDIR {
+            PathCall::Chdir
+        } else if number == SYS_FACCESSAT {
+            PathCall::Access { dirfd: args[0] & 0xffff_ffff, mode: args[2] & 0xffff_ffff }
+        } else {
+            PathCall::Readlink { dirfd: args[0] & 0xffff_ffff, buf: args[2], size: args[3] & 0xffff_ffff }
+        };
+        // A mode bit other than R_OK, W_OK, and X_OK; or a size of 0, or a
+        // negative `int`.
+        let bad_mode = number == SYS_FACCESSAT && args[2] & 0xffff_ffff & !7 != 0;
+        let bad_size = number == SYS_READLINKAT && (args[3] & 0xffff_ffff == 0 || args[3] & 0x8000_0000 != 0);
+        if bad_mode || bad_size {
+            actions.push(Action::Return(-EINVAL));
+        } else if path >= USER_LIMIT {
+            actions.push(Action::Return(-EFAULT));
+        } else {
+            proof {
+                let x = args[3];
+                assert(x & 0x8000_0000u64 == 0 ==> x & 0xffff_ffffu64 <= 0x7fff_ffffu64) by (bit_vector);
+            }
+            let asked = if USER_LIMIT - path < PATH_MAX as u64 { USER_LIMIT - path } else { PATH_MAX as u64 };
+            state.pending = Pending::PathFor { call, asked };
+            actions.push(Action::CopyFromUser { address: path, len: asked, to: Sink::Kernel });
         }
     } else if number == SYS_NEWFSTATAT {
         let path = args[1];
@@ -1655,6 +1885,10 @@ fn copied(state: &mut KernelState, len: u64) -> (actions: Vec<Action>)
             state.pending = Pending::Nothing;
             actions.push(Action::Return(if len < STAT_SIZE as u64 { -EFAULT } else { 0 }));
         },
+        Pending::Out { len: total } => {
+            state.pending = Pending::Nothing;
+            actions.push(Action::Return(if len < total { -EFAULT } else { total as i64 }));
+        },
         Pending::Dents { fd, pos, total } => {
             state.pending = Pending::Nothing;
             if len < total {
@@ -1803,6 +2037,125 @@ fn stat_done(state: &mut KernelState, dirfd: u64, flags: u64, buf: u64, bytes: &
     actions
 }
 
+/// Completes a `chdir`, `faccessat`, or `readlinkat` whose path was copied
+/// in as `bytes`.
+fn path_done(state: &mut KernelState, call: PathCall, bytes: &[u8]) -> (actions: Vec<Action>)
+    requires
+        old(state).wf(),
+        old(state).pending() == Pending::Nothing,
+        call matches PathCall::Readlink { size, .. } ==> size <= 0x7fff_ffff,
+    ensures
+        final(state).wf(),
+        same_fs(*old(state), *final(state)),
+        final(state).files() == old(state).files(),
+        !(call is Chdir) ==> final(state).cwd() == old(state).cwd(),
+        path_done_spec(*old(state), *final(state), call, bytes@, actions@),
+{
+    let mut actions = Vec::new();
+    let mut n: usize = 0;
+    while n < bytes.len() && bytes[n] != 0
+        invariant
+            n <= bytes@.len(),
+            forall|k: int| 0 <= k < n ==> bytes@[k] != 0,
+        decreases bytes@.len() - n,
+    {
+        n += 1;
+    }
+    if n == bytes.len() {
+        let error = if bytes.len() >= PATH_MAX { ENAMETOOLONG } else { EFAULT };
+        actions.push(Action::Return(-error));
+        return actions;
+    }
+    proof {
+        lemma_nul(bytes@, n as int);
+    }
+    let readlink = matches!(call, PathCall::Readlink { .. });
+    if n == 0 && !readlink {
+        actions.push(Action::Return(-ENOENT));
+        return actions;
+    }
+    let (dirfd, follow, creds) = match call {
+        PathCall::Chdir => (AT_FDCWD, true, Creds { uid: state.euid, gid: state.egid }),
+        PathCall::Access { dirfd, .. } => (dirfd, true, Creds { uid: state.uid, gid: state.gid }),
+        PathCall::Readlink { dirfd, .. } => (dirfd, false, Creds { uid: state.euid, gid: state.egid }),
+    };
+    let path = slice_prefix(bytes, n);
+    let r = file::lookup(&state.fs, &state.files, state.cwd, dirfd, path.as_slice(), follow, creds);
+    let ghost a = *old(state);
+    proof {
+        assert(path@ == bytes@.take(n as int));
+        assert((dirfd, follow, creds) == path_lookup(a, call));
+        assert(file::lookup_spec(a.fs(), a.files(), a.cwd(), dirfd, bytes@.take(n as int), follow, creds, r));
+    }
+    match r {
+        Err(e) => {
+            actions.push(Action::Return(-e));
+            proof {
+                assert(actions@ =~= seq![Action::Return((-e) as i64)]);
+            }
+            actions
+        },
+        Ok(ino) => found(state, call, n, ino, creds),
+    }
+}
+
+/// [`path_found`], carried out.
+fn found(state: &mut KernelState, call: PathCall, n: usize, ino: usize, creds: Creds) -> (actions: Vec<Action>)
+    requires
+        old(state).wf(),
+        old(state).pending() == Pending::Nothing,
+        ino < old(state).fs().len(),
+        creds == path_lookup(*old(state), call).2,
+        call matches PathCall::Readlink { size, .. } ==> size <= 0x7fff_ffff,
+    ensures
+        final(state).wf(),
+        same_fs(*old(state), *final(state)),
+        final(state).files() == old(state).files(),
+        !(call is Chdir) ==> final(state).cwd() == old(state).cwd(),
+        path_found(*old(state), *final(state), call, n as int, ino as int, actions@),
+{
+    let mut actions = Vec::new();
+    let node = state.fs.get(ino);
+    match call {
+        PathCall::Chdir => {
+            if !matches!(node.kind, super::fs::Kind::Directory) {
+                actions.push(Action::Return(-ENOTDIR));
+            } else if !super::perm::permission(node.mode, node.uid, node.gid, creds, super::perm::MAY_EXEC) {
+                actions.push(Action::Return(-EACCES));
+            } else {
+                state.cwd = ino;
+                actions.push(Action::Return(0));
+            }
+        },
+        PathCall::Access { mode, .. } => {
+            if mode != 0 && mode & 2 != 0 && !matches!(node.kind, super::fs::Kind::CharDevice) {
+                actions.push(Action::Return(-EROFS));
+            } else if mode != 0 && !super::perm::permission(node.mode, node.uid, node.gid, creds, mode as u32) {
+                actions.push(Action::Return(-EACCES));
+            } else {
+                actions.push(Action::Return(0));
+            }
+        },
+        PathCall::Readlink { buf, size, .. } => {
+            if !matches!(node.kind, super::fs::Kind::Symlink) {
+                actions.push(Action::Return(if n == 0 { -ENOENT } else { -EINVAL }));
+            } else {
+                let target = node.target.as_slice();
+                let len = if target.len() as u64 <= size { target.len() } else { size as usize };
+                let out = slice_prefix(target, len);
+                proof {
+                    if target@.len() <= size {
+                        assert(target@.take(len as int) =~= target@);
+                    }
+                }
+                state.pending = Pending::Out { len: len as u64 };
+                actions.push(Action::CopyToUser { address: buf, bytes: out });
+            }
+        },
+    }
+    actions
+}
+
 /// The first `n` bytes of `bytes`.
 fn slice_prefix(bytes: &[u8], n: usize) -> (r: Vec<u8>)
     requires
@@ -1830,7 +2183,10 @@ fn copied_in(state: &mut KernelState, bytes: &[u8]) -> (actions: Vec<Action>)
         old(state).wf(),
     ensures
         final(state).wf(),
-        same_tree(*old(state), *final(state)),
+        same_fs(*old(state), *final(state)),
+        !(old(state).pending() matches Pending::PathFor { call: PathCall::Chdir, .. }) ==> final(state).cwd() == old(
+            state,
+        ).cwd(),
         !(old(state).pending() is OpenPath) ==> final(state).files() == old(state).files(),
         copied_in_spec(*old(state), *final(state), bytes@, actions@),
 {
@@ -1838,6 +2194,31 @@ fn copied_in(state: &mut KernelState, bytes: &[u8]) -> (actions: Vec<Action>)
     if let Pending::OpenPath { dirfd, flags, .. } = state.pending {
         state.pending = Pending::Nothing;
         return open_done(state, dirfd, flags, bytes);
+    }
+    if let Pending::PathFor { call, .. } = state.pending {
+        state.pending = Pending::Nothing;
+        let ghost mid = *state;
+        let actions = path_done(state, call, bytes);
+        proof {
+            let a = *old(state);
+            assert(mid.fs() == a.fs() && mid.files() == a.files() && mid.cwd() == a.cwd() && mid.creds() == a.creds()
+                && mid.ids() == a.ids());
+            assert(path_lookup(mid, call) == path_lookup(a, call));
+            assert(path_done_spec(a, *state, call, bytes@, actions@)) by {
+                if !(forall|k: int| 0 <= k < bytes@.len() ==> bytes@[k] != 0) && !(nul(bytes@) == 0 && !(call is Readlink)) {
+                    let (dirfd, follow, creds) = path_lookup(a, call);
+                    let r = choose|r: Result<usize, i64>|
+                        #[trigger] file::lookup_spec(mid.fs(), mid.files(), mid.cwd(), dirfd, bytes@.take(nul(bytes@)), follow, creds, r)
+                        && match r {
+                        Err(e) => actions@ == seq![Action::Return((-e) as i64)] && state.pending() == Pending::Nothing
+                            && state.cwd() == mid.cwd(),
+                        Ok(ino) => path_found(mid, *state, call, nul(bytes@), ino as int, actions@),
+                    };
+                    assert(file::lookup_spec(a.fs(), a.files(), a.cwd(), dirfd, bytes@.take(nul(bytes@)), follow, creds, r));
+                }
+            }
+        }
+        return actions;
     }
     if let Pending::StatPath { dirfd, flags, buf, .. } = state.pending {
         state.pending = Pending::Nothing;
@@ -1932,6 +2313,8 @@ mod tests {
             ("dev/console", 0o020600, b""),
             ("etc", 0o040755, b""),
             ("etc/passwd", 0o100644, b"root:x:0:0:root:/root:/bin/sh\n"),
+            ("etc/shell", 0o120777, b"/bin/sh"),
+            ("secret", 0o100040, b""),
         ]);
         let fs = Fs::from_archive(&archive).unwrap();
         let memory = Memory::new(frames, 0x56_2000).unwrap();
@@ -2918,10 +3301,11 @@ mod tests {
             step(&mut state, Event::Copied { len: 8 }),
             [Action::Return(-EFAULT)]
         );
+        // `passwd` and `shell`, 32 bytes each.
         syscall(&mut state, SYS_GETDENTS64, [etc, 0x4000, 4096, 0, 0, 0]);
         assert_eq!(
-            step(&mut state, Event::Copied { len: 32 }),
-            [Action::Return(32)]
+            step(&mut state, Event::Copied { len: 64 }),
+            [Action::Return(64)]
         );
         assert_eq!(
             syscall(&mut state, SYS_GETDENTS64, [etc, 0x4000, 4096, 0, 0, 0]),
@@ -2934,6 +3318,180 @@ mod tests {
         assert_eq!(
             syscall(&mut state, SYS_GETDENTS64, [9, 0x4000, 4096, 0, 0, 0]),
             [Action::Return(-EBADF)]
+        );
+    }
+
+    /// Runs `number` with `args`, whose path is copied in as `path`, and
+    /// returns its actions.
+    fn with_path(state: &mut KernelState, number: u64, args: [u64; 6], path: &[u8]) -> Vec<Action> {
+        assert!(matches!(
+            syscall(state, number, args).as_slice(),
+            [Action::CopyFromUser { .. }]
+        ));
+        let mut bytes = path.to_vec();
+        bytes.push(0);
+        step(state, Event::CopiedIn { bytes })
+    }
+
+    /// The bytes `actions` write to user memory.
+    fn written(actions: &[Action]) -> Vec<u8> {
+        match actions {
+            [Action::CopyToUser { bytes, .. }] => bytes.clone(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn chdir_moves_the_current_directory_and_getcwd_reports_it() {
+        let mut state = state();
+        assert_eq!(
+            written(&syscall(&mut state, SYS_GETCWD, [0x5000, 4096, 0, 0, 0, 0])),
+            b"/\0"
+        );
+        assert_eq!(
+            step(&mut state, Event::Copied { len: 2 }),
+            [Action::Return(2)]
+        );
+        assert_eq!(
+            with_path(&mut state, SYS_CHDIR, [0x1000, 0, 0, 0, 0, 0], b"/etc"),
+            [Action::Return(0)]
+        );
+        assert_eq!(
+            written(&syscall(&mut state, SYS_GETCWD, [0x5000, 4096, 0, 0, 0, 0])),
+            b"/etc\0"
+        );
+        assert_eq!(
+            step(&mut state, Event::Copied { len: 1 }),
+            [Action::Return(-EFAULT)]
+        );
+        assert_eq!(
+            syscall(&mut state, SYS_GETCWD, [0x5000, 4, 0, 0, 0, 0]),
+            [Action::Return(-ERANGE)]
+        );
+        // Relative paths now start at /etc.
+        assert_eq!(open(&mut state, b"passwd", file::O_RDONLY), 3);
+        assert_eq!(
+            with_path(&mut state, SYS_CHDIR, [0x1000, 0, 0, 0, 0, 0], b"passwd"),
+            [Action::Return(-ENOTDIR)]
+        );
+        assert_eq!(
+            with_path(&mut state, SYS_CHDIR, [0x1000, 0, 0, 0, 0, 0], b""),
+            [Action::Return(-ENOENT)]
+        );
+        assert_eq!(
+            with_path(&mut state, SYS_CHDIR, [0x1000, 0, 0, 0, 0, 0], b".."),
+            [Action::Return(0)]
+        );
+        assert_eq!(
+            written(&syscall(&mut state, SYS_GETCWD, [0x5000, 4096, 0, 0, 0, 0])),
+            b"/\0"
+        );
+    }
+
+    #[test]
+    fn readlinkat_returns_the_target_cut_to_the_buffer() {
+        let mut state = state();
+        let args = |size| [AT_FDCWD, 0x1000, 0x6000, size, 0, 0];
+        assert_eq!(
+            written(&with_path(
+                &mut state,
+                SYS_READLINKAT,
+                args(100),
+                b"/etc/shell"
+            )),
+            b"/bin/sh"
+        );
+        assert_eq!(
+            step(&mut state, Event::Copied { len: 7 }),
+            [Action::Return(7)]
+        );
+        assert_eq!(
+            written(&with_path(
+                &mut state,
+                SYS_READLINKAT,
+                args(4),
+                b"/etc/shell"
+            )),
+            b"/bin"
+        );
+        assert_eq!(
+            with_path(&mut state, SYS_READLINKAT, args(100), b"/etc/passwd"),
+            [Action::Return(-EINVAL)]
+        );
+        assert_eq!(
+            with_path(&mut state, SYS_READLINKAT, args(100), b""),
+            [Action::Return(-ENOENT)]
+        );
+        assert_eq!(
+            syscall(&mut state, SYS_READLINKAT, args(0)),
+            [Action::Return(-EINVAL)]
+        );
+        assert_eq!(
+            syscall(&mut state, SYS_READLINKAT, args(0xffff_ffff)),
+            [Action::Return(-EINVAL)]
+        );
+    }
+
+    #[test]
+    fn faccessat_checks_with_the_real_ids() {
+        let mut state = state();
+        let args = |mode| [AT_FDCWD, 0x1000, mode, 0, 0, 0];
+        assert_eq!(
+            with_path(&mut state, SYS_FACCESSAT, args(0), b"/etc/passwd"),
+            [Action::Return(0)]
+        );
+        assert_eq!(
+            with_path(&mut state, SYS_FACCESSAT, args(4), b"/etc/passwd"),
+            [Action::Return(0)]
+        );
+        // No execute bit, even for root; nothing to write, but the console.
+        assert_eq!(
+            with_path(&mut state, SYS_FACCESSAT, args(1), b"/etc/passwd"),
+            [Action::Return(-EACCES)]
+        );
+        assert_eq!(
+            with_path(&mut state, SYS_FACCESSAT, args(2), b"/etc/passwd"),
+            [Action::Return(-EROFS)]
+        );
+        assert_eq!(
+            with_path(&mut state, SYS_FACCESSAT, args(6), b"/dev/console"),
+            [Action::Return(0)]
+        );
+        assert_eq!(
+            with_path(&mut state, SYS_FACCESSAT, args(0), b"/nope"),
+            [Action::Return(-ENOENT)]
+        );
+        assert_eq!(
+            syscall(&mut state, SYS_FACCESSAT, args(8)),
+            [Action::Return(-EINVAL)]
+        );
+        // The real IDs decide, not the effective ones. No syscall yet sets
+        // them apart, so the test sets the state's fields. The console is
+        // mode 0600, owned by root.
+        state.uid = 0;
+        state.euid = 1000;
+        assert_eq!(
+            with_path(&mut state, SYS_FACCESSAT, args(4), b"/dev/console"),
+            [Action::Return(0)]
+        );
+        state.uid = 1000;
+        state.euid = 0;
+        assert_eq!(
+            with_path(&mut state, SYS_FACCESSAT, args(4), b"/dev/console"),
+            [Action::Return(-EACCES)]
+        );
+        // /secret is mode 0040, owned by group 0: only the group may read.
+        state.gid = 0;
+        state.egid = 1000;
+        assert_eq!(
+            with_path(&mut state, SYS_FACCESSAT, args(4), b"/secret"),
+            [Action::Return(0)]
+        );
+        state.gid = 1000;
+        state.egid = 0;
+        assert_eq!(
+            with_path(&mut state, SYS_FACCESSAT, args(4), b"/secret"),
+            [Action::Return(-EACCES)]
         );
     }
 }

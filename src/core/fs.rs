@@ -250,6 +250,60 @@ proof fn lemma_components_split(buf: Seq<u8>, from: int, end: int)
     assert(s.skip(end - from) =~= buf.skip(end));
 }
 
+/// `/` and each of `names`, one after another.
+pub open spec fn path_bytes(names: Seq<Seq<u8>>) -> Seq<u8>
+    decreases names.len(),
+{
+    if names.len() == 0 {
+        Seq::empty()
+    } else {
+        path_bytes(names.drop_last()) + seq![SLASH] + names.last()
+    }
+}
+
+/// The path `getcwd` reports for the directory `names` lead to from the
+/// root: `/` for the root itself.
+pub open spec fn cwd_path(names: Seq<Seq<u8>>) -> Seq<u8> {
+    if names.len() == 0 {
+        seq![SLASH]
+    } else {
+        path_bytes(names)
+    }
+}
+
+/// Valid names, each after a `/`, are the components of the path they
+/// make.
+proof fn lemma_components_path(names: Seq<Seq<u8>>)
+    requires
+        forall|j: int| 0 <= j < names.len() ==> name_ok(#[trigger] names[j]),
+    ensures
+        components(path_bytes(names)) == names,
+    decreases names.len(),
+{
+    if names.len() > 0 {
+        let init = names.drop_last();
+        let last = names.last();
+        assert forall|j: int| 0 <= j < init.len() implies name_ok(#[trigger] init[j]) by {
+            assert(init[j] == names[j]);
+        }
+        lemma_components_path(init);
+        assert(name_ok(names[names.len() - 1]));
+        let tail = seq![SLASH] + last;
+        assert(path_bytes(names) =~= path_bytes(init) + tail);
+        lemma_components_concat(path_bytes(init), tail);
+        assert(tail.drop_first() =~= last);
+        lemma_component_len_is(last, last.len() as int);
+        assert(last.take(last.len() as int) =~= last);
+        assert(last.skip(last.len() as int) =~= Seq::<u8>::empty());
+        assert(last.len() > 0 && last[0] != SLASH);
+        assert(component_len(last) == last.len());
+        assert(components(Seq::<u8>::empty()) == Seq::<Seq<u8>>::empty());
+        assert(components(last) == seq![last.take(last.len() as int)] + components(last.skip(last.len() as int)));
+        assert(components(last) =~= seq![last]);
+        assert(init + seq![last] =~= names);
+    }
+}
+
 /// A path followed by a path that is empty or starts with `/` has the
 /// components of the first, then those of the second.
 proof fn lemma_components_concat(a: Seq<u8>, b: Seq<u8>)
@@ -329,6 +383,18 @@ impl Fs {
         &&& 0 < e.ino < self.inodes@.len()
         &&& name_ok(e.name@)
         &&& self.inodes@[e.ino as int].kind == Kind::Directory ==> self.inodes@[e.ino as int].parent == e.dir
+    }
+
+    /// Whether a directory entry names inode `i`.
+    spec fn named(&self, i: int) -> bool {
+        exists|d: int| 0 <= d < self.dirents@.len() && #[trigger] self.dirents@[d].ino == i
+    }
+
+    /// Whether a directory entry names every inode but the root, so that
+    /// each directory's path can be found. Apart from [`Fs::wf`], whose
+    /// every use it would slow down.
+    pub closed spec fn named_all(&self) -> bool {
+        forall|i: int| 0 < i < self.inodes@.len() ==> #[trigger] self.named(i)
     }
 
     pub closed spec fn wf(&self) -> bool {
@@ -556,6 +622,158 @@ impl Fs {
         assert(self.inode_ok(dir));
     }
 
+    /// Whether `names`, looked up one after another from directory `from`,
+    /// each in the directory the one before found, lead to inode `to`.
+    pub open spec fn leads(&self, from: int, names: Seq<Seq<u8>>, to: int) -> bool
+        decreases names.len(),
+    {
+        if names.len() == 0 {
+            from == to
+        } else {
+            exists|mid: int|
+                self.is_dir(mid) && #[trigger] self.has_entry(mid, names.last(), to) && self.leads(from, names.drop_last(), mid)
+        }
+    }
+
+    /// A name that leads from `from` to `mid`, followed by names that lead
+    /// from `mid` to `to`, lead from `from` to `to`.
+    proof fn lemma_leads_prepend(&self, from: int, name: Seq<u8>, mid: int, names: Seq<Seq<u8>>, to: int)
+        requires
+            self.is_dir(from),
+            self.has_entry(from, name, mid),
+            self.leads(mid, names, to),
+        ensures
+            self.leads(from, seq![name] + names, to),
+        decreases names.len(),
+    {
+        let all = seq![name] + names;
+        if names.len() == 0 {
+            assert(all.drop_last() =~= Seq::<Seq<u8>>::empty());
+            assert(all.last() == name);
+            assert(self.leads(from, all.drop_last(), from));
+        } else {
+            let m = choose|m: int|
+                self.is_dir(m) && #[trigger] self.has_entry(m, names.last(), to) && self.leads(mid, names.drop_last(), m);
+            self.lemma_leads_prepend(from, name, mid, names.drop_last(), m);
+            assert(all.drop_last() =~= seq![name] + names.drop_last());
+            assert(all.last() == names.last());
+        }
+    }
+
+    /// The directory entry naming inode `ino`, which is not the root.
+    fn entry_of(&self, ino: usize) -> (r: usize)
+        requires
+            self.wf(),
+            self.named_all(),
+            0 < ino < self.len(),
+        ensures
+            r < self.dirents@.len() && self.dirents@[r as int].ino == ino,
+    {
+        let mut d: usize = 0;
+        while d < self.dirents.len()
+            invariant
+                self.wf(),
+                self.named_all(),
+                0 < ino < self.len(),
+                d <= self.dirents@.len(),
+                forall|k: int| 0 <= k < d ==> #[trigger] self.dirents@[k].ino != ino,
+            decreases self.dirents@.len() - d,
+        {
+            if self.dirents[d].ino == ino {
+                return d;
+            }
+            d += 1;
+        }
+        proof {
+            assert(self.named(ino as int));
+        }
+        0
+    }
+
+    /// The path of directory `dir`, as `getcwd` reports it: `/`, then the
+    /// names that lead from the root to it, separated by `/`. Its
+    /// components are those names.
+    pub fn path_of(&self, dir: usize) -> (r: Vec<u8>)
+        requires
+            self.wf(),
+            self.named_all(),
+            self.is_dir(dir as int),
+        ensures
+            exists|names: Seq<Seq<u8>>|
+                {
+                    &&& #[trigger] self.leads(ROOT as int, names, dir as int)
+                    &&& r@ == cwd_path(names)
+                    &&& components(r@) == names
+                },
+    {
+        let mut rev: Vec<usize> = Vec::new();
+        let mut cur = dir;
+        let ghost mut names: Seq<Seq<u8>> = Seq::empty();
+        while cur != ROOT
+            invariant
+                self.wf(),
+                self.named_all(),
+                self.is_dir(cur as int),
+                self.is_dir(dir as int),
+                self.leads(cur as int, names, dir as int),
+                rev@.len() == names.len(),
+                forall|k: int|
+                    0 <= k < rev@.len() ==> #[trigger] rev@[k] < self.dirents@.len() && self.dirents@[rev@[k] as int].name@
+                        == names[names.len() - 1 - k],
+                forall|j: int| 0 <= j < names.len() ==> name_ok(#[trigger] names[j]),
+            decreases self.inode(cur as int).depth,
+        {
+            let d = self.entry_of(cur);
+            let e = &self.dirents[d];
+            proof {
+                assert(self.dirent_ok(d as int));
+                assert(self.inode_ok(cur as int));
+                assert(self.has_entry(e.dir as int, e.name@, cur as int));
+                self.lemma_leads_prepend(e.dir as int, e.name@, cur as int, names, dir as int);
+                let next = seq![e.name@] + names;
+                names = next;
+            }
+            rev.push(d);
+            cur = e.dir;
+        }
+        let mut out: Vec<u8> = Vec::new();
+        let mut k = rev.len();
+        while k > 0
+            invariant
+                self.wf(),
+                k <= rev@.len() == names.len(),
+                forall|i: int|
+                    0 <= i < rev@.len() ==> #[trigger] rev@[i] < self.dirents@.len() && self.dirents@[rev@[i] as int].name@
+                        == names[names.len() - 1 - i],
+                out@ == path_bytes(names.take(names.len() - k)),
+            decreases k,
+        {
+            k -= 1;
+            let e = &self.dirents[rev[k]];
+            let ghost m = names.len() - 1 - k;
+            out.push(SLASH);
+            out = append(out, e.name.as_slice(), 0, e.name.len());
+            proof {
+                assert(e.name@.subrange(0, e.name@.len() as int) =~= e.name@);
+                assert(names.take(m + 1).drop_last() =~= names.take(m));
+                assert(names.take(m + 1).last() == names[m]);
+            }
+        }
+        proof {
+            assert(names.take(names.len() as int) =~= names);
+            lemma_components_path(names);
+        }
+        if out.len() == 0 {
+            out.push(SLASH);
+            proof {
+                assert(out@ =~= seq![SLASH]);
+                assert(components(out@) == components(out@.drop_first()));
+                assert(out@.drop_first() =~= Seq::<u8>::empty());
+            }
+        }
+        out
+    }
+
     /// `..` at the root is the root.
     pub proof fn lemma_root_is_its_own_parent(&self)
         requires
@@ -574,6 +792,7 @@ impl Fs {
     pub fn new() -> (r: Fs)
         ensures
             r.wf(),
+            r.named_all(),
             r.files_in(0),
     {
         let root = Inode {
@@ -932,8 +1151,10 @@ impl Fs {
             inode.mode & S_IFMT == kind_bits(inode.kind),
             inode.kind == Kind::Directory ==> inode.parent == dir && inode.depth == old(self).inodes@[dir as int].depth + 1,
             inode.kind == Kind::Symlink ==> 1 <= inode.target@.len() < PATH_MAX,
+            old(self).named_all(),
         ensures
             final(self).wf(),
+            final(self).named_all(),
             final(self).inodes@ == old(self).inodes@.push(inode),
     {
         let ino = self.inodes.len();
@@ -950,6 +1171,15 @@ impl Fs {
             assert forall|d: int| 0 <= d < self.dirents@.len() implies #[trigger] self.dirent_ok(d) by {
                 if d < dirents.len() {
                     assert(old(self).dirent_ok(d));
+                }
+            }
+            assert forall|i: int| 0 < i < self.inodes@.len() implies #[trigger] self.named(i) by {
+                if i < ino {
+                    assert(old(self).named(i));
+                    let d = choose|d: int| 0 <= d < dirents.len() && #[trigger] dirents[d].ino == i;
+                    assert(self.dirents@[d].ino == i);
+                } else {
+                    assert(self.dirents@[dirents.len() as int].ino == i);
                 }
             }
             assert forall|d1: int, d2: int|
@@ -971,10 +1201,12 @@ impl Fs {
     fn add(&mut self, archive: &[u8], e: Entry) -> (r: Result<(), Error>)
         requires
             old(self).wf(),
+            old(self).named_all(),
             old(self).files_in(archive@.len() as int),
             cpio::entry_ok(e, archive@.len() as int),
         ensures
             final(self).wf(),
+            final(self).named_all(),
             final(self).files_in(archive@.len() as int),
     {
         let _ = archive.len();
@@ -1080,7 +1312,7 @@ impl Fs {
     /// The tree the archive holds. Every regular file's data lies in it.
     pub fn from_archive(archive: &[u8]) -> (r: Result<Fs, Error>)
         ensures
-            r matches Ok(fs) ==> fs.wf() && fs.files_in(archive@.len() as int),
+            r matches Ok(fs) ==> fs.wf() && fs.named_all() && fs.files_in(archive@.len() as int),
     {
         let entries = match cpio::parse(archive) {
             Ok(entries) => entries,
@@ -1091,6 +1323,7 @@ impl Fs {
         while k < entries.len()
             invariant
                 fs.wf(),
+                fs.named_all(),
                 fs.files_in(archive@.len() as int),
                 forall|i: int| 0 <= i < entries@.len() ==> cpio::entry_ok(#[trigger] entries@[i], archive@.len() as int),
             decreases entries@.len() - k,
@@ -1388,6 +1621,16 @@ mod tests {
         assert!(fs.open_exec(ROOT, b"/bin/mine", ROOT_USER).is_ok());
         assert_eq!(fs.open_exec(ROOT, b"/bin/mine", ALICE), Err(EACCES));
         assert_eq!(fs.open_exec(ROOT, b"/bin/nope", ROOT_USER), Err(ENOENT));
+    }
+
+    #[test]
+    fn finds_each_directorys_path() {
+        let fs = tree();
+        assert_eq!(fs.path_of(ROOT), b"/");
+        assert_eq!(fs.path_of(at(&fs, "/etc")), b"/etc");
+        assert_eq!(fs.path_of(at(&fs, "/usr/lib")), b"/usr/lib");
+        // Through a symlink, the path is the directory's own.
+        assert_eq!(fs.path_of(at(&fs, "/lib")), b"/usr/lib");
     }
 
     #[test]
