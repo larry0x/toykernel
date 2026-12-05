@@ -287,3 +287,30 @@ fn runs_busybox_ls_long() {
         "the kernel printed:\n{output}"
     );
 }
+
+#[test]
+#[ignore = "needs the kernel image; run `just kernel-boot-test`"]
+fn runs_busybox_pwd() {
+    let output = boot("init=/bin/pwd");
+    assert!(
+        output.contains("\n/\ntoykernel: init exited with status 0\n"),
+        "the kernel printed:\n{output}"
+    );
+}
+
+#[test]
+#[ignore = "needs the kernel image; run `just kernel-boot-test`"]
+fn ls_long_shows_symlink_targets() {
+    // ls -l reads each symlink's target with `readlinkat`.
+    let output = without_colors(&boot("init=/bin/ls -l /bin"));
+    for applet in ["cat", "echo", "ls", "pwd", "sh", "whoami"] {
+        assert!(
+            output.contains(&format!(" 7 Jan  1 00:00 {applet} -> busybox\n")),
+            "the kernel printed:\n{output}"
+        );
+    }
+    assert!(
+        !output.contains("cannot read link"),
+        "the kernel printed:\n{output}"
+    );
+}
