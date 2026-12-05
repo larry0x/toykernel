@@ -48,6 +48,19 @@ pub const SYS_WRITEV: u64 = 66;
 pub const SYS_EXIT: u64 = 93;
 pub const SYS_EXIT_GROUP: u64 = 94;
 pub const SYS_SET_TID_ADDRESS: u64 = 96;
+pub const SYS_UNAME: u64 = 160;
+pub const SYS_NANOSLEEP: u64 = 101;
+pub const SYS_CLOCK_GETTIME: u64 = 113;
+pub const SYS_CLOCK_NANOSLEEP: u64 = 115;
+pub const SYS_GETTIMEOFDAY: u64 = 169;
+
+/// Nanoseconds in a second, and `clock_nanosleep`'s flag for an absolute
+/// time.
+pub const NSEC_PER_SEC: u64 = 1_000_000_000;
+pub const TIMER_ABSTIME: u64 = 1;
+pub const SYS_GETPID: u64 = 172;
+pub const SYS_GETPPID: u64 = 173;
+pub const SYS_GETTID: u64 = 178;
 pub const SYS_RT_SIGPROCMASK: u64 = 135;
 pub const SYS_SETGID: u64 = 144;
 pub const SYS_SETUID: u64 = 146;
@@ -128,6 +141,9 @@ pub enum Event {
     CopiedIn { bytes: Vec<u8> },
     /// These bytes were typed on the console.
     Input { bytes: Vec<u8> },
+    /// The time, after an [`Action::ReadClock`] or [`Action::SleepUntil`]:
+    /// nanoseconds since boot, and since 1970, as the clocks keep them.
+    Time { monotonic: u64, realtime: u64 },
 }
 
 /// Where the bytes of an [`Action::CopyFromUser`] go: back to the core,
@@ -156,6 +172,11 @@ pub enum Action {
     /// The process waits: do not return to it, but report typed bytes with
     /// [`Event::Input`], until an action returns from the syscall.
     Block,
+    /// Report the time with [`Event::Time`].
+    ReadClock,
+    /// The process sleeps until the time since boot reaches this many
+    /// nanoseconds: report typed bytes meanwhile, then the time.
+    SleepUntil(u64),
     /// Copy the `len` bytes of the initramfs from `at` into user memory at
     /// `address`, the same way.
     CopyFileToUser { address: u64, at: usize, len: u64 },
@@ -185,9 +206,9 @@ pub enum Pending {
     /// `next` is being copied from offset `off`, and the segments before it
     /// were written, `done` bytes.
     WritevData { next: usize, off: u64, done: u64 },
-    /// An `ioctl` writing a terminal's settings or window size, `size`
-    /// bytes.
-    IoctlOut { size: u64 },
+    /// An `ioctl` writing a terminal's settings or window size, or a
+    /// `uname` writing its record: `size` bytes, after which it returns 0.
+    Fill { size: u64 },
     /// An `ioctl` reading new settings, which flush input if `flush`.
     TermiosIn { flush: bool },
     /// An `ioctl` reading a new window size.
@@ -222,6 +243,23 @@ pub enum Pending {
     /// A `read` of the console copying the start of the oldest line, up to
     /// `count` bytes, which it takes from the terminal once copied.
     ConsoleOut { count: u64 },
+    /// A `clock_gettime` waiting for the time, to write it to `buf`: the
+    /// time since 1970 if `wall`, since boot otherwise.
+    ClockRead { wall: bool, buf: u64 },
+    /// A `gettimeofday` waiting for the time, to write it to `tv`, then a
+    /// zero timezone to `tz` unless null.
+    TodRead { tv: u64, tz: u64 },
+    /// A `gettimeofday` writing the time, then a zero timezone to `tz`
+    /// unless null.
+    TodOut { tz: u64 },
+    /// A `nanosleep` or `clock_nanosleep` waiting for its request: a time
+    /// on the clock since 1970 if `wall`, absolute if `abs`.
+    SleepRequest { wall: bool, abs: bool },
+    /// A sleep waiting for the time, to set its deadline from its request
+    /// of `ns` nanoseconds.
+    SleepClock { ns: u64, wall: bool, abs: bool },
+    /// A sleep until the time since boot reaches `deadline` nanoseconds.
+    Sleeping { deadline: u64 },
 }
 
 /// What a path copied in is for.
@@ -835,7 +873,7 @@ pub open spec fn console_read_spec(
 /// What typed `bytes` do: the terminal takes them, as
 /// [`tty::type_bytes`] says, and the console gets their echo. A `read` of
 /// the console waiting for a line then takes it, if one is complete;
-/// otherwise the process stays blocked.
+/// otherwise the process stays blocked. A sleep goes on.
 pub open spec fn input_spec(a: KernelState, b: KernelState, bytes: Seq<u8>, actions: Seq<Action>) -> bool {
     let t = a.tty();
     let (typed, echo) = tty::type_bytes(t.settings(), t.typing(), bytes);
@@ -866,11 +904,188 @@ pub open spec fn input_spec(a: KernelState, b: KernelState, bytes: Seq<u8>, acti
                 &&& b.pending() == Pending::ConsoleOut { count }
             }
         },
+        Pending::Sleeping { deadline } => {
+            // The sleep goes on.
+            &&& actions == seq![actions[0], Action::SleepUntil(deadline)]
+            &&& b.pending() == a.pending()
+            &&& b.tty().typing() == typed && b.tty().taken() == t.taken()
+        },
         _ => {
             &&& actions == seq![actions[0]]
             &&& b.pending() == a.pending()
             &&& b.tty().typing() == typed && b.tty().taken() == t.taken()
         },
+    }
+}
+
+/// The length of each field of `struct utsname`, and their number.
+pub const UTS_FIELD: usize = 65;
+pub const UTS_FIELDS: usize = 6;
+
+/// A field of `struct utsname`: `text`, then zero bytes to its length.
+pub open spec fn uts_field(text: Seq<u8>) -> Seq<u8> {
+    text + Seq::new((UTS_FIELD - text.len()) as nat, |i: int| 0u8)
+}
+
+/// What `uname` reports, as `struct utsname`: the system `Linux`, so that
+/// programs take the kernel for one; node name `(none)`, Linux's default
+/// before one is set; release `6.12.0-toykernel`; version `#1`; machine
+/// `aarch64`; and domain name `(none)`.
+pub open spec fn utsname_bytes() -> Seq<u8> {
+    uts_field(seq![0x4cu8, 0x69, 0x6e, 0x75, 0x78]) + uts_field(seq![0x28u8, 0x6e, 0x6f, 0x6e, 0x65, 0x29]) + uts_field(
+        seq![0x36u8, 0x2e, 0x31, 0x32, 0x2e, 0x30, 0x2d, 0x74, 0x6f, 0x79, 0x6b, 0x65, 0x72, 0x6e, 0x65, 0x6c],
+    ) + uts_field(seq![0x23u8, 0x31]) + uts_field(seq![0x61u8, 0x61, 0x72, 0x63, 0x68, 0x36, 0x34]) + uts_field(
+        seq![0x28u8, 0x6e, 0x6f, 0x6e, 0x65, 0x29],
+    )
+}
+
+/// Appends [`uts_field`] of `text` to `out`.
+fn push_uts_field(out: &mut Vec<u8>, text: &[u8])
+    requires
+        text@.len() <= UTS_FIELD,
+    ensures
+        final(out)@ == old(out)@ + uts_field(text@),
+{
+    let ghost start = out@;
+    let mut i: usize = 0;
+    while i < UTS_FIELD
+        invariant
+            i <= UTS_FIELD,
+            text@.len() <= UTS_FIELD,
+            out@ == start + uts_field(text@).take(i as int),
+        decreases UTS_FIELD - i,
+    {
+        out.push(if i < text.len() { text[i] } else { 0 });
+        i += 1;
+        assert(out@ =~= start + uts_field(text@).take(i as int));
+    }
+    assert(uts_field(text@).take(UTS_FIELD as int) =~= uts_field(text@));
+}
+
+/// [`utsname_bytes`], computed.
+fn utsname() -> (r: Vec<u8>)
+    ensures
+        r@ == utsname_bytes(),
+        r@.len() == UTS_FIELD * UTS_FIELDS,
+{
+    // `Linux`, `(none)`, `6.12.0-toykernel`, `#1`, and `aarch64`, as arrays,
+    // whose bytes Verus sees.
+    let linux = [0x4cu8, 0x69, 0x6e, 0x75, 0x78];
+    let none = [0x28u8, 0x6e, 0x6f, 0x6e, 0x65, 0x29];
+    let release = [0x36u8, 0x2e, 0x31, 0x32, 0x2e, 0x30, 0x2d, 0x74, 0x6f, 0x79, 0x6b, 0x65, 0x72, 0x6e, 0x65, 0x6c];
+    let version = [0x23u8, 0x31];
+    let machine = [0x61u8, 0x61, 0x72, 0x63, 0x68, 0x36, 0x34];
+    let mut r = Vec::new();
+    push_uts_field(&mut r, &linux);
+    push_uts_field(&mut r, &none);
+    push_uts_field(&mut r, &release);
+    push_uts_field(&mut r, &version);
+    push_uts_field(&mut r, &machine);
+    push_uts_field(&mut r, &none);
+    proof {
+        assert(linux@ =~= seq![0x4cu8, 0x69, 0x6e, 0x75, 0x78]);
+        assert(none@ =~= seq![0x28u8, 0x6e, 0x6f, 0x6e, 0x65, 0x29]);
+        assert(release@ =~= seq![0x36u8, 0x2e, 0x31, 0x32, 0x2e, 0x30, 0x2d, 0x74, 0x6f, 0x79, 0x6b, 0x65, 0x72, 0x6e, 0x65, 0x6c]);
+        assert(version@ =~= seq![0x23u8, 0x31]);
+        assert(machine@ =~= seq![0x61u8, 0x61, 0x72, 0x63, 0x68, 0x36, 0x34]);
+        assert(r@ =~= utsname_bytes());
+    }
+    r
+}
+
+/// Whether clock `id` is one the kernel keeps: `Some(true)` for the clocks
+/// of the time since 1970 (`CLOCK_REALTIME`, `_COARSE`, `_ALARM`, and
+/// `CLOCK_TAI`, whose offset Linux starts at 0), `Some(false)` for those of
+/// the time since boot (`CLOCK_MONOTONIC`, `_RAW`, `_COARSE`,
+/// `CLOCK_BOOTTIME`, `_ALARM`, and the CPU-time clocks), `None` for others.
+/// shortcut: the CPU-time clocks count the time since boot, as if the one
+/// process never waited; count each process's own time with step 6's
+/// scheduler.
+pub open spec fn clock_kind(id: u64) -> Option<bool> {
+    if id == 0 || id == 5 || id == 8 || id == 11 {
+        Some(true)
+    } else if id == 1 || id == 2 || id == 3 || id == 4 || id == 6 || id == 7 || id == 9 {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// The bytes of a `struct timespec` for `ns` nanoseconds: seconds, then
+/// nanoseconds.
+pub open spec fn timespec_bytes(ns: u64) -> Seq<u8> {
+    meta::le(ns / NSEC_PER_SEC, 8) + meta::le(ns % NSEC_PER_SEC, 8)
+}
+
+/// The bytes of a `struct timeval` for `ns` nanoseconds: seconds, then
+/// microseconds.
+pub open spec fn timeval_bytes(ns: u64) -> Seq<u8> {
+    meta::le(ns / NSEC_PER_SEC, 8) + meta::le(ns % NSEC_PER_SEC / 1000, 8)
+}
+
+/// The nanoseconds a `struct timespec` of `sec` and `nsec` holds, held at
+/// `u64::MAX`; `None` if invalid: a negative field, or `nsec` of a second
+/// or more, as Linux's `timespec64_valid` says.
+pub open spec fn timespec_ns(sec: u64, nsec: u64) -> Option<u64> {
+    if sec > i64::MAX as u64 || nsec >= NSEC_PER_SEC {
+        None
+    } else if sec as int * NSEC_PER_SEC + nsec > u64::MAX {
+        Some(u64::MAX)
+    } else {
+        Some((sec as int * NSEC_PER_SEC + nsec) as u64)
+    }
+}
+
+/// When a sleep of `ns` nanoseconds that starts at `monotonic` and
+/// `realtime` ends, as nanoseconds since boot: `ns` later, or, if `abs`,
+/// at `ns` on its clock; held at `u64::MAX`.
+pub open spec fn deadline(ns: u64, wall: bool, abs: bool, monotonic: u64, realtime: u64) -> u64 {
+    if !abs {
+        if monotonic as int + ns > u64::MAX { u64::MAX } else { (monotonic + ns) as u64 }
+    } else if !wall {
+        ns
+    } else if ns <= realtime {
+        monotonic
+    } else if monotonic as int + (ns - realtime) > u64::MAX {
+        u64::MAX
+    } else {
+        (monotonic + (ns - realtime)) as u64
+    }
+}
+
+/// Whether `actions` copy `bytes` to user memory at `address`, and nothing
+/// else.
+pub open spec fn copies(actions: Seq<Action>, address: u64, bytes: Seq<u8>) -> bool {
+    &&& actions.len() == 1
+    &&& actions[0] matches Action::CopyToUser { address: x, bytes: y } && x == address && y@ == bytes
+}
+
+/// What the time, `monotonic` and `realtime`, does to the syscall waiting
+/// for it.
+pub open spec fn time_spec(a: KernelState, b: KernelState, monotonic: u64, realtime: u64, actions: Seq<Action>) -> bool {
+    match a.pending() {
+        Pending::ClockRead { wall, buf } => {
+            &&& copies(actions, buf, timespec_bytes(if wall { realtime } else { monotonic }))
+            &&& b.pending() == Pending::Fill { size: 16 }
+        },
+        Pending::TodRead { tv, tz } => {
+            &&& copies(actions, tv, timeval_bytes(realtime))
+            &&& b.pending() == Pending::TodOut { tz }
+        },
+        Pending::SleepClock { ns, wall, abs } => {
+            let end = deadline(ns, wall, abs, monotonic, realtime);
+            if end <= monotonic {
+                actions == seq![Action::Return(0)] && b.pending() == Pending::Nothing
+            } else {
+                actions == seq![Action::SleepUntil(end)] && b.pending() == Pending::Sleeping { deadline: end }
+            }
+        },
+        Pending::Sleeping { deadline } => if deadline <= monotonic {
+            actions == seq![Action::Return(0)] && b.pending() == Pending::Nothing
+        } else {
+            actions == seq![Action::SleepUntil(deadline)] && b.pending() == a.pending()
+        },
+        _ => actions == Seq::<Action>::empty() && b.pending() == a.pending(),
     }
 }
 
@@ -930,7 +1145,7 @@ pub open spec fn syscall_spec(a: KernelState, b: KernelState, number: u64, args:
             };
             &&& actions.len() == 1
             &&& actions[0] matches Action::CopyToUser { address, bytes } && address == arg && bytes@ == out
-            &&& b.pending() == Pending::IoctlOut { size }
+            &&& b.pending() == Pending::Fill { size }
         } else {
             &&& actions == seq![Action::CopyFromUser { address: arg, len: size, to: Sink::Kernel }]
             &&& b.pending() == if request == TIOCSWINSZ {
@@ -942,9 +1157,56 @@ pub open spec fn syscall_spec(a: KernelState, b: KernelState, number: u64, args:
     } else if number == SYS_EXIT || number == SYS_EXIT_GROUP {
         // The status is the low byte of the `int` argument.
         actions == seq![Action::Exit((args[0] & 0xff) as u8)] && unchanged
-    } else if number == SYS_SET_TID_ADDRESS {
-        // The process's thread ID: 1, the first process.
+    } else if number == SYS_SET_TID_ADDRESS || number == SYS_GETPID || number == SYS_GETTID {
+        // The one process's ID, and its thread's: 1, the first process.
         actions == seq![Action::Return(1)] && unchanged
+    } else if number == SYS_GETPPID {
+        // The first process's parent: none, which Linux reports as 0.
+        actions == seq![Action::Return(0)] && unchanged
+    } else if number == SYS_CLOCK_GETTIME {
+        match clock_kind(args[0] & 0xffff_ffff) {
+            None => actions == seq![Action::Return((-EINVAL) as i64)] && unchanged,
+            Some(wall) => actions == seq![Action::ReadClock] && b.pending() == Pending::ClockRead { wall, buf: args[1] },
+        }
+    } else if number == SYS_GETTIMEOFDAY {
+        let (tv, tz) = (args[0], args[1]);
+        if tv != 0 {
+            actions == seq![Action::ReadClock] && b.pending() == Pending::TodRead { tv, tz }
+        } else if tz != 0 {
+            &&& actions.len() == 1
+            &&& actions[0] matches Action::CopyToUser { address, bytes } && address == tz && bytes@ == Seq::new(8, |i: int| 0u8)
+            &&& b.pending() == Pending::Fill { size: 8 }
+        } else {
+            actions == seq![Action::Return(0)] && unchanged
+        }
+    } else if number == SYS_NANOSLEEP || number == SYS_CLOCK_NANOSLEEP {
+        let (clock, flags, req) = if number == SYS_NANOSLEEP {
+            (1u64, 0u64, args[0])
+        } else {
+            (args[0] & 0xffff_ffff, args[1] & 0xffff_ffff, args[2])
+        };
+        let kind = clock_kind(clock);
+        if !(kind matches Some(_)) || clock == 2 || clock == 3 || clock == 4 || clock == 5 || clock == 6 {
+            // Linux sleeps on the realtime, monotonic, boot-time, and TAI
+            // clocks (and the alarm forms) only, not the raw, coarse, or
+            // thread CPU-time ones.
+            // shortcut: no sleeping on CLOCK_PROCESS_CPUTIME_ID.
+            actions == seq![Action::Return((-EINVAL) as i64)] && unchanged
+        } else if req >= USER_LIMIT {
+            actions == seq![Action::Return((-EFAULT) as i64)] && unchanged
+        } else {
+            &&& actions == seq![Action::CopyFromUser { address: req, len: 16, to: Sink::Kernel }]
+            &&& b.pending() == Pending::SleepRequest { wall: kind == Some(true), abs: flags & TIMER_ABSTIME != 0 }
+        }
+    } else if number == SYS_UNAME {
+        let buf = args[0];
+        if !user_range(buf, (UTS_FIELD * UTS_FIELDS) as u64) {
+            actions == seq![Action::Return((-EFAULT) as i64)] && unchanged
+        } else {
+            &&& actions.len() == 1
+            &&& actions[0] matches Action::CopyToUser { address, bytes } && address == buf && bytes@ == utsname_bytes()
+            &&& b.pending() == Pending::Fill { size: (UTS_FIELD * UTS_FIELDS) as u64 }
+        }
     } else if number == SYS_GETUID {
         actions == seq![Action::Return(a.ids().0 as i64)] && unchanged
     } else if number == SYS_GETEUID {
@@ -1243,7 +1505,18 @@ pub open spec fn copied_spec(a: KernelState, b: KernelState, len: u64, actions: 
             &&& actions == seq![Action::Return(if len < 8 { (-EFAULT) as i64 } else { 0 })]
             &&& b.pending() == Pending::Nothing
         },
-        Pending::IoctlOut { size } => {
+        Pending::TodOut { tz } => {
+            &&& if len < 16 {
+                actions == seq![Action::Return((-EFAULT) as i64)] && b.pending() == Pending::Nothing
+            } else if tz != 0 {
+                &&& actions.len() == 1
+                &&& actions[0] matches Action::CopyToUser { address, bytes } && address == tz && bytes@ == Seq::new(8, |i: int| 0u8)
+                &&& b.pending() == Pending::Fill { size: 8 }
+            } else {
+                actions == seq![Action::Return(0)] && b.pending() == Pending::Nothing
+            }
+        },
+        Pending::Fill { size } => {
             &&& actions == seq![Action::Return(if len < size { (-EFAULT) as i64 } else { 0 })]
             &&& b.pending() == Pending::Nothing
         },
@@ -1320,6 +1593,14 @@ pub open spec fn copied_in_spec(a: KernelState, b: KernelState, bytes: Seq<u8>, 
         Pending::OpenPath { dirfd, flags, .. } => open_done_spec(a, b, dirfd, flags, bytes, actions),
         Pending::StatPath { dirfd, flags, buf, .. } => stat_done_spec(a, b, dirfd, flags, buf, bytes, actions),
         Pending::PathFor { call, .. } => path_done_spec(a, b, call, bytes, actions),
+        Pending::SleepRequest { wall, abs } => if bytes.len() < 16 {
+            actions == seq![Action::Return((-EFAULT) as i64)] && b.pending() == Pending::Nothing
+        } else {
+            match timespec_ns(le_value(bytes.subrange(0, 8)), le_value(bytes.subrange(8, 16))) {
+                None => actions == seq![Action::Return((-EINVAL) as i64)] && b.pending() == Pending::Nothing,
+                Some(ns) => actions == seq![Action::ReadClock] && b.pending() == Pending::SleepClock { ns, wall, abs },
+            }
+        },
         Pending::Write { address, asked, done } => {
             let want = chunk((asked - done) as u64) as int;
             let got = if bytes.len() < want { bytes.len() as int } else { want };
@@ -1415,6 +1696,7 @@ pub open spec fn copied_in_spec(a: KernelState, b: KernelState, bytes: Seq<u8>, 
 pub open spec fn changes_files(a: KernelState, event: Event) -> bool {
     match event {
         Event::Input { .. } => false,
+        Event::Time { .. } => false,
         Event::Syscall { number, .. } => number == SYS_CLOSE || number == SYS_DUP || number == SYS_DUP3 || number
             == SYS_FCNTL || number == SYS_LSEEK,
         Event::Copied { .. } => a.pending() is Read || a.pending() is Dents,
@@ -1467,6 +1749,7 @@ pub fn step(state: &mut KernelState, event: Event) -> (actions: Vec<Action>)
             Event::Copied { len } => copied_spec(*old(state), *final(state), len, actions@),
             Event::CopiedIn { bytes } => copied_in_spec(*old(state), *final(state), bytes@, actions@),
             Event::Input { bytes } => input_spec(*old(state), *final(state), bytes@, actions@),
+            Event::Time { monotonic, realtime } => time_spec(*old(state), *final(state), monotonic, realtime, actions@),
         },
 {
     match event {
@@ -1474,6 +1757,7 @@ pub fn step(state: &mut KernelState, event: Event) -> (actions: Vec<Action>)
         Event::Copied { len } => copied(state, len),
         Event::CopiedIn { bytes } => copied_in(state, bytes.as_slice()),
         Event::Input { bytes } => input(state, bytes.as_slice()),
+        Event::Time { monotonic, realtime } => time(state, monotonic, realtime),
     }
 }
 
@@ -1549,7 +1833,7 @@ fn syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> (actions: Ve
             } else {
                 tty::winsize_to_bytes(state.tty.get_winsize())
             };
-            state.pending = Pending::IoctlOut { size };
+            state.pending = Pending::Fill { size };
             actions.push(Action::CopyToUser { address: arg, bytes });
         } else {
             state.pending = if request == TIOCSWINSZ {
@@ -1565,8 +1849,54 @@ fn syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> (actions: Ve
             assert(status & 0xff <= 0xff) by (bit_vector);
         }
         actions.push(Action::Exit((args[0] & 0xff) as u8));
-    } else if number == SYS_SET_TID_ADDRESS {
+    } else if number == SYS_SET_TID_ADDRESS || number == SYS_GETPID || number == SYS_GETTID {
         actions.push(Action::Return(1));
+    } else if number == SYS_GETPPID {
+        actions.push(Action::Return(0));
+    } else if number == SYS_CLOCK_GETTIME {
+        match clock_kind_of(args[0] & 0xffff_ffff) {
+            None => actions.push(Action::Return(-EINVAL)),
+            Some(wall) => {
+                state.pending = Pending::ClockRead { wall, buf: args[1] };
+                actions.push(Action::ReadClock);
+            },
+        }
+    } else if number == SYS_GETTIMEOFDAY {
+        let (tv, tz) = (args[0], args[1]);
+        if tv != 0 {
+            state.pending = Pending::TodRead { tv, tz };
+            actions.push(Action::ReadClock);
+        } else if tz != 0 {
+            state.pending = Pending::Fill { size: 8 };
+            actions.push(Action::CopyToUser { address: tz, bytes: zeros(8) });
+        } else {
+            actions.push(Action::Return(0));
+        }
+    } else if number == SYS_NANOSLEEP || number == SYS_CLOCK_NANOSLEEP {
+        let (clock, flags, req) = if number == SYS_NANOSLEEP {
+            (1u64, 0u64, args[0])
+        } else {
+            (args[0] & 0xffff_ffff, args[1] & 0xffff_ffff, args[2])
+        };
+        let kind = clock_kind_of(clock);
+        if kind.is_none() || clock == 2 || clock == 3 || clock == 4 || clock == 5 || clock == 6 {
+            actions.push(Action::Return(-EINVAL));
+        } else if req >= USER_LIMIT {
+            actions.push(Action::Return(-EFAULT));
+        } else {
+            let wall = matches!(kind, Some(true));
+            state.pending = Pending::SleepRequest { wall, abs: flags & TIMER_ABSTIME != 0 };
+            actions.push(Action::CopyFromUser { address: req, len: 16, to: Sink::Kernel });
+        }
+    } else if number == SYS_UNAME {
+        let buf = args[0];
+        let size = (UTS_FIELD * UTS_FIELDS) as u64;
+        if buf > USER_LIMIT - size {
+            actions.push(Action::Return(-EFAULT));
+        } else {
+            state.pending = Pending::Fill { size };
+            actions.push(Action::CopyToUser { address: buf, bytes: utsname() });
+        }
     } else if number == SYS_GETUID {
         actions.push(Action::Return(state.uid as i64));
     } else if number == SYS_GETEUID {
@@ -2167,7 +2497,19 @@ fn copied(state: &mut KernelState, len: u64) -> (actions: Vec<Action>)
             state.pending = Pending::Nothing;
             actions.push(Action::Return(if len < 8 { -EFAULT } else { 0 }));
         },
-        Pending::IoctlOut { size } => {
+        Pending::TodOut { tz } => {
+            if len < 16 {
+                state.pending = Pending::Nothing;
+                actions.push(Action::Return(-EFAULT));
+            } else if tz != 0 {
+                state.pending = Pending::Fill { size: 8 };
+                actions.push(Action::CopyToUser { address: tz, bytes: zeros(8) });
+            } else {
+                state.pending = Pending::Nothing;
+                actions.push(Action::Return(0));
+            }
+        },
+        Pending::Fill { size } => {
             state.pending = Pending::Nothing;
             actions.push(Action::Return(if len < size { -EFAULT } else { 0 }));
         },
@@ -2216,6 +2558,100 @@ fn copied(state: &mut KernelState, len: u64) -> (actions: Vec<Action>)
             state.pending = Pending::Nothing;
             let r = file::read_done(&state.fs, &mut state.files, fd, offset, asked, len);
             actions.push(Action::Return(r));
+        },
+        _ => {},
+    }
+    proof {
+        assert(actions@ =~= actions@);
+    }
+    actions
+}
+
+/// [`clock_kind`], computed.
+fn clock_kind_of(id: u64) -> (r: Option<bool>)
+    ensures
+        r == clock_kind(id),
+{
+    if id == 0 || id == 5 || id == 8 || id == 11 {
+        Some(true)
+    } else if id == 1 || id == 2 || id == 3 || id == 4 || id == 6 || id == 7 || id == 9 {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// `n` zero bytes.
+fn zeros(n: usize) -> (r: Vec<u8>)
+    ensures
+        r@ == Seq::new(n as nat, |i: int| 0u8),
+{
+    let mut r = Vec::new();
+    meta::push_zeros(&mut r, n);
+    assert(r@ =~= Seq::new(n as nat, |i: int| 0u8));
+    r
+}
+
+/// The bytes of a `timespec`, or of a `timeval` if `micro`, for `ns`
+/// nanoseconds.
+fn time_bytes(ns: u64, micro: bool) -> (r: Vec<u8>)
+    ensures
+        r@ == if micro { timeval_bytes(ns) } else { timespec_bytes(ns) },
+{
+    let mut r = Vec::new();
+    meta::push_le(&mut r, ns / NSEC_PER_SEC, 8);
+    meta::push_le(&mut r, if micro { ns % NSEC_PER_SEC / 1000 } else { ns % NSEC_PER_SEC }, 8);
+    r
+}
+
+/// What the time does to the syscall waiting for it.
+fn time(state: &mut KernelState, monotonic: u64, realtime: u64) -> (actions: Vec<Action>)
+    requires
+        old(state).wf(),
+    ensures
+        final(state).wf(),
+        same_tree(*old(state), *final(state)),
+        final(state).files() == old(state).files(),
+        final(state).tty() == old(state).tty(),
+        time_spec(*old(state), *final(state), monotonic, realtime, actions@),
+{
+    let mut actions = Vec::new();
+    match state.pending {
+        Pending::ClockRead { wall, buf } => {
+            state.pending = Pending::Fill { size: 16 };
+            actions.push(Action::CopyToUser { address: buf, bytes: time_bytes(if wall { realtime } else { monotonic }, false) });
+        },
+        Pending::TodRead { tv, tz } => {
+            state.pending = Pending::TodOut { tz };
+            actions.push(Action::CopyToUser { address: tv, bytes: time_bytes(realtime, true) });
+        },
+        Pending::SleepClock { ns, wall, abs } => {
+            let end = if !abs {
+                if monotonic > u64::MAX - ns { u64::MAX } else { monotonic + ns }
+            } else if !wall {
+                ns
+            } else if ns <= realtime {
+                monotonic
+            } else if monotonic > u64::MAX - (ns - realtime) {
+                u64::MAX
+            } else {
+                monotonic + (ns - realtime)
+            };
+            if end <= monotonic {
+                state.pending = Pending::Nothing;
+                actions.push(Action::Return(0));
+            } else {
+                state.pending = Pending::Sleeping { deadline: end };
+                actions.push(Action::SleepUntil(end));
+            }
+        },
+        Pending::Sleeping { deadline } => {
+            if deadline <= monotonic {
+                state.pending = Pending::Nothing;
+                actions.push(Action::Return(0));
+            } else {
+                actions.push(Action::SleepUntil(deadline));
+            }
         },
         _ => {},
     }
@@ -2305,6 +2741,11 @@ fn input(state: &mut KernelState, bytes: &[u8]) -> (actions: Vec<Action>)
             proof {
                 assert(actions@ =~= seq![actions@[0], Action::Block]);
             }
+        }
+    } else if let Pending::Sleeping { deadline } = state.pending {
+        actions.push(Action::SleepUntil(deadline));
+        proof {
+            assert(actions@ =~= seq![actions@[0], Action::SleepUntil(deadline)]);
         }
     } else {
         proof {
@@ -2689,6 +3130,52 @@ fn copied_in(state: &mut KernelState, bytes: &[u8]) -> (actions: Vec<Action>)
     }
     if let Pending::WritevData { next, off, done } = state.pending {
         return writev_done(state, bytes, next, off, done);
+    }
+    if let Pending::SleepRequest { wall, abs } = state.pending {
+        state.pending = Pending::Nothing;
+        if bytes.len() < 16 {
+            actions.push(Action::Return(-EFAULT));
+            return actions;
+        }
+        let sec = read_u64(bytes, 0);
+        let nsec = read_u64(bytes, 8);
+        if sec > i64::MAX as u64 || nsec >= NSEC_PER_SEC {
+            actions.push(Action::Return(-EINVAL));
+            return actions;
+        }
+        // The nanoseconds, held at u64::MAX: `q` seconds is the most that
+        // fits with `nsec` more.
+        let q = (u64::MAX - nsec) / NSEC_PER_SEC;
+        let ns = if sec > q {
+            proof {
+                assert(sec as int * NSEC_PER_SEC >= (q + 1) * NSEC_PER_SEC) by (nonlinear_arith)
+                    requires
+                        sec >= q + 1,
+                ;
+                assert((q + 1) * NSEC_PER_SEC > u64::MAX - nsec) by (nonlinear_arith)
+                    requires
+                        q as int == (u64::MAX - nsec) as int / NSEC_PER_SEC as int,
+                        nsec < NSEC_PER_SEC,
+                ;
+            }
+            u64::MAX
+        } else {
+            proof {
+                assert(sec as int * NSEC_PER_SEC <= q * NSEC_PER_SEC) by (nonlinear_arith)
+                    requires
+                        sec <= q,
+                ;
+                assert(q * NSEC_PER_SEC <= u64::MAX - nsec) by (nonlinear_arith)
+                    requires
+                        q as int == (u64::MAX - nsec) as int / NSEC_PER_SEC as int,
+                        nsec < NSEC_PER_SEC,
+                ;
+            }
+            sec * NSEC_PER_SEC + nsec
+        };
+        state.pending = Pending::SleepClock { ns, wall, abs };
+        actions.push(Action::ReadClock);
+        return actions;
     }
     if let Pending::TermiosIn { flush } = state.pending {
         state.pending = Pending::Nothing;
@@ -4342,5 +4829,176 @@ mod tests {
                 bytes: b"ok\n".to_vec()
             }]
         );
+    }
+
+    #[test]
+    fn uname_reports_linux_and_the_process_ids_are_the_first_process() {
+        let mut state = state();
+        assert_eq!(syscall(&mut state, SYS_GETPID, [0; 6]), [Action::Return(1)]);
+        assert_eq!(syscall(&mut state, SYS_GETTID, [0; 6]), [Action::Return(1)]);
+        assert_eq!(
+            syscall(&mut state, SYS_GETPPID, [0; 6]),
+            [Action::Return(0)]
+        );
+        let Action::CopyToUser { address, bytes } =
+            &syscall(&mut state, SYS_UNAME, [0x8000, 0, 0, 0, 0, 0])[0]
+        else {
+            panic!()
+        };
+        assert_eq!((*address, bytes.len()), (0x8000, 390));
+        let field = |k: usize| {
+            let f = &bytes[65 * k..65 * (k + 1)];
+            &f[..f.iter().position(|&b| b == 0).unwrap()]
+        };
+        assert_eq!(field(0), b"Linux");
+        assert_eq!(field(4), b"aarch64");
+        assert_eq!(
+            step(&mut state, Event::Copied { len: 390 }),
+            [Action::Return(0)]
+        );
+        assert_eq!(
+            syscall(&mut state, SYS_UNAME, [USER_LIMIT - 1, 0, 0, 0, 0, 0]),
+            [Action::Return(-EFAULT)]
+        );
+    }
+
+    #[test]
+    fn clock_gettime_and_gettimeofday_report_the_clocks() {
+        let mut state = state();
+        assert_eq!(
+            syscall(&mut state, SYS_CLOCK_GETTIME, [1, 0x9000, 0, 0, 0, 0]),
+            [Action::ReadClock]
+        );
+        let time = Event::Time {
+            monotonic: 3 * NSEC_PER_SEC + 250,
+            realtime: 1_800_000_000 * NSEC_PER_SEC + 7_000,
+        };
+        let Action::CopyToUser { address, bytes } = &step(&mut state, time.clone())[0] else {
+            panic!()
+        };
+        assert_eq!(*address, 0x9000);
+        assert_eq!(bytes[..8], 3u64.to_le_bytes());
+        assert_eq!(bytes[8..], 250u64.to_le_bytes());
+        assert_eq!(
+            step(&mut state, Event::Copied { len: 16 }),
+            [Action::Return(0)]
+        );
+        // CLOCK_REALTIME, and gettimeofday in microseconds with a timezone.
+        syscall(&mut state, SYS_CLOCK_GETTIME, [0, 0x9000, 0, 0, 0, 0]);
+        let Action::CopyToUser { bytes, .. } = &step(&mut state, time.clone())[0] else {
+            panic!()
+        };
+        assert_eq!(bytes[..8], 1_800_000_000u64.to_le_bytes());
+        step(&mut state, Event::Copied { len: 16 });
+        syscall(&mut state, SYS_GETTIMEOFDAY, [0x9000, 0xa000, 0, 0, 0, 0]);
+        let Action::CopyToUser { bytes, .. } = &step(&mut state, time)[0] else {
+            panic!()
+        };
+        assert_eq!(bytes[8..], 7u64.to_le_bytes());
+        assert_eq!(
+            step(&mut state, Event::Copied { len: 16 }),
+            [Action::CopyToUser {
+                address: 0xa000,
+                bytes: vec![0; 8]
+            }]
+        );
+        assert_eq!(
+            step(&mut state, Event::Copied { len: 8 }),
+            [Action::Return(0)]
+        );
+        assert_eq!(
+            syscall(&mut state, SYS_CLOCK_GETTIME, [10, 0x9000, 0, 0, 0, 0]),
+            [Action::Return(-EINVAL)]
+        );
+    }
+
+    /// A `struct timespec` of `sec` seconds and `nsec` nanoseconds.
+    fn timespec(sec: u64, nsec: u64) -> Vec<u8> {
+        let mut bytes = sec.to_le_bytes().to_vec();
+        bytes.extend(nsec.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn nanosleep_sleeps_until_its_deadline() {
+        let mut state = state();
+        syscall(&mut state, SYS_NANOSLEEP, [0x9000, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            step(
+                &mut state,
+                Event::CopiedIn {
+                    bytes: timespec(1, 500)
+                }
+            ),
+            [Action::ReadClock]
+        );
+        let at = |monotonic| Event::Time {
+            monotonic,
+            realtime: 0,
+        };
+        assert_eq!(
+            step(&mut state, at(100)),
+            [Action::SleepUntil(NSEC_PER_SEC + 600)]
+        );
+        // Typed bytes are echoed, and the sleep goes on; an early wake too.
+        assert_eq!(
+            step(
+                &mut state,
+                Event::Input {
+                    bytes: b"x".to_vec()
+                }
+            ),
+            [
+                Action::Console(b"x".to_vec()),
+                Action::SleepUntil(NSEC_PER_SEC + 600)
+            ]
+        );
+        assert_eq!(
+            step(&mut state, at(500)),
+            [Action::SleepUntil(NSEC_PER_SEC + 600)]
+        );
+        assert_eq!(
+            step(&mut state, at(NSEC_PER_SEC + 600)),
+            [Action::Return(0)]
+        );
+        // An invalid request, and an absolute time already past.
+        syscall(&mut state, SYS_NANOSLEEP, [0x9000, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            step(
+                &mut state,
+                Event::CopiedIn {
+                    bytes: timespec(0, NSEC_PER_SEC)
+                }
+            ),
+            [Action::Return(-EINVAL)]
+        );
+        syscall(
+            &mut state,
+            SYS_CLOCK_NANOSLEEP,
+            [1, TIMER_ABSTIME, 0x9000, 0, 0, 0],
+        );
+        step(
+            &mut state,
+            Event::CopiedIn {
+                bytes: timespec(2, 0),
+            },
+        );
+        assert_eq!(step(&mut state, at(3 * NSEC_PER_SEC)), [Action::Return(0)]);
+        assert_eq!(
+            syscall(&mut state, SYS_CLOCK_NANOSLEEP, [3, 0, 0x9000, 0, 0, 0]),
+            [Action::Return(-EINVAL)]
+        );
+        // CLOCK_TAI, with Linux's offset 0 from the time since 1970.
+        syscall(&mut state, SYS_CLOCK_NANOSLEEP, [11, 0, 0x9000, 0, 0, 0]);
+        assert_eq!(
+            step(
+                &mut state,
+                Event::CopiedIn {
+                    bytes: timespec(0, 5)
+                }
+            ),
+            [Action::ReadClock]
+        );
+        assert_eq!(step(&mut state, at(10)), [Action::SleepUntil(15)]);
     }
 }

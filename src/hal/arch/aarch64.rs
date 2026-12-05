@@ -3,6 +3,7 @@
 
 pub mod gic;
 mod psci;
+pub mod timer;
 mod trap;
 
 pub use psci::system_off;

@@ -1250,8 +1250,9 @@ pub struct KernelLayout {
     pub text_start: u64,
     pub text_end: u64,
     pub rodata_end: u64,
-    /// The frame of the UART's registers.
+    /// The frame of the UART's registers, and of the real-time clock's.
     pub uart: u64,
+    pub rtc: u64,
     /// The frames of the interrupt controller's registers: `gic_start` to
     /// `gic_end - 1`.
     pub gic_start: u64,
@@ -1292,8 +1293,9 @@ fn kernel_flags_of(layout: &KernelLayout, f: u64) -> (r: Flags)
 }
 
 /// The kernel's page tables, with frames from `frames`: every frame of the
-/// RAM mapped to itself with [`kernel_flags`], and the UART's frame and the
-/// interrupt controller's mapped to themselves as device memory. On
+/// RAM mapped to itself with [`kernel_flags`], and the frames of the UART,
+/// the real-time clock, and the interrupt controller mapped to themselves
+/// as device memory. On
 /// failure, the frames the tables took are freed.
 pub fn kernel_tables(frames: &mut FrameAllocator, layout: KernelLayout) -> (r: Result<PageTables, MapError>)
     requires
@@ -1305,6 +1307,10 @@ pub fn kernel_tables(frames: &mut FrameAllocator, layout: KernelLayout) -> (r: R
         layout.gic_start <= layout.gic_end <= VPN_LIMIT,
         layout.gic_end <= layout.ram_start || layout.ram_end <= layout.gic_start,
         !(layout.gic_start <= layout.uart < layout.gic_end),
+        layout.rtc < VPN_LIMIT,
+        !(layout.ram_start <= layout.rtc < layout.ram_end),
+        !(layout.gic_start <= layout.rtc < layout.gic_end),
+        layout.rtc != layout.uart,
     ensures
         final(frames).wf(),
         final(frames).frames() == old(frames).frames(),
@@ -1318,6 +1324,7 @@ pub fn kernel_tables(frames: &mut FrameAllocator, layout: KernelLayout) -> (r: R
                     Mapping { frame: f, flags: kernel_flags(layout, f) },
                 )
             &&& tables.translate(layout.uart) == Some(Mapping { frame: layout.uart, flags: KERNEL_DEVICE })
+            &&& tables.translate(layout.rtc) == Some(Mapping { frame: layout.rtc, flags: KERNEL_DEVICE })
             &&& forall|f: u64|
                 layout.gic_start <= f < layout.gic_end ==> #[trigger] tables.translate(f) == Some(
                     Mapping { frame: f, flags: KERNEL_DEVICE },
@@ -1382,7 +1389,12 @@ pub fn kernel_tables(frames: &mut FrameAllocator, layout: KernelLayout) -> (r: R
         f += 1;
     }
     let uart = Mapping { frame: layout.uart, flags: KERNEL_DEVICE };
-    match tables.map(frames, layout.uart, uart) {
+    if let Err(error) = tables.map(frames, layout.uart, uart) {
+        tables.release(frames);
+        return Err(error);
+    }
+    let rtc = Mapping { frame: layout.rtc, flags: KERNEL_DEVICE };
+    match tables.map(frames, layout.rtc, rtc) {
         Ok(()) => Ok(tables),
         Err(error) => {
             tables.release(frames);
@@ -1524,6 +1536,7 @@ mod tests {
             text_end: 0x40000,
             rodata_end: 0x40000,
             uart: 0x9000,
+            rtc: 0x9010,
             gic_start: 0x8000,
             gic_end: 0x8002,
         };
@@ -1549,6 +1562,7 @@ mod tests {
             text_end: 0x40010,
             rodata_end: 0x40012,
             uart: 0x9000,
+            rtc: 0x9010,
             gic_start: 0x8000,
             gic_end: 0x8002,
         };

@@ -81,6 +81,25 @@ pub fn enable(intid: u32) {
     }
 }
 
+/// The redistributor's registers for this CPU's private interrupts, 64 KiB
+/// after its own.
+const GICR_SGI: u64 = GICR_PHYS + 0x1_0000;
+
+/// Enables private peripheral interrupt `intid`, in group 1.
+pub fn enable_private(intid: u32) {
+    let bit = 1u32 << intid;
+    // SAFETY: as in `init`; these registers configure interrupt `intid`
+    // alone.
+    unsafe {
+        let group = register(GICR_SGI, GICD_IGROUPR);
+        ptr::write_volatile(group, ptr::read_volatile(group) | bit);
+        let priority =
+            ((KERNEL_OFFSET + GICR_SGI) as usize + GICD_IPRIORITYR + intid as usize) as *mut u8;
+        ptr::write_volatile(priority, 0xa0);
+        ptr::write_volatile(register(GICR_SGI, GICD_ISENABLER), bit);
+    }
+}
+
 /// Acknowledges the highest-priority pending interrupt, and returns its ID,
 /// or [`SPURIOUS`].
 pub fn acknowledge() -> u32 {
