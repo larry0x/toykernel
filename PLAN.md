@@ -175,12 +175,34 @@ Prove that the MMU's four-level walk over the descriptors the HAL writes to the 
 - **Checks:** unit tests block a read and complete it with typed bytes, type ahead of a read, read a line in pieces, and end a file. As controls, a blocked read staying blocked though a line is complete, or a read without a line returning end of file instead of blocking, makes Verus reject the code.
 - **Manual check:** run `just kernel-run init=/bin/cat`. Type `hello`, press Enter, and check that `hello` appears twice. Press `Ctrl-D`, and check for the exit line.
 
-### Step 6: processes: timer, scheduler, `fork`, `execve`, `wait4`
+### Step 6a: time and identity
 
-- **Delivers:** timer interrupts; saving and restoring each process's `TPIDR_EL0` and floating-point registers; `mprotect`; round-robin preemptive scheduling; `clone` in its `fork` and `vfork` forms; `execve` replacing a running process; `wait4`; zombie processes and reaping; reparenting orphans to `init`; `getpid`, `getppid`, `gettid`; `rt_sigaction` and `rt_sigprocmask` recording handlers and masks (delivery comes in step 7); `nanosleep`, `clock_nanosleep`, `clock_gettime`; `uname`; `getuid`, `geteuid`, `getgid`, `getegid`.
-- **Proofs:** every process except `init` has a living parent; reparenting on exit keeps this true; after `wait4` reaps a child, the child is gone. `wait4` encodes the exit status as Linux does. With $N$ runnable processes and a time slice of $q$ ticks, every runnable process runs within $N \cdot q$ ticks. Every frame has exactly one owner.
-- **Boot tests:** with `init=/bin/sh -c "echo parent; /bin/echo child; exit 3"`, the output contains `parent`, `child`, then `toykernel: init exited with status 3`. With `init=/bin/sh -c "sleep 1; echo done"`, `done` appears no earlier than 1 second after boot.
-- **Manual check:** run `just kernel-run init=/bin/sh -c "echo parent; /bin/echo child; exit 3"`. It prints those lines, then `toykernel: init exited with status 3`.
+- **Delivers:** the Arm generic timer, whose counter gives the time since boot and whose virtual timer wakes `wfi` at a deadline; QEMU's PL031 real-time clock, read at boot for the time since 1970, its frame mapped by the kernel's page tables; two new actions, `ReadClock` and `SleepUntil`, and a new event, `Time`; `clock_gettime`, `gettimeofday`, `nanosleep`, and `clock_nanosleep`; `uname`; `getpid`, `getppid`, and `gettid`, for the one process.
+- **Proofs:**
+  - `clock_gettime` returns `EINVAL` for a clock the kernel does not keep; otherwise it writes the `timespec` of the time since 1970, for the realtime clocks, or since boot, for the monotonic and boot-time ones.
+  - `gettimeofday` writes the `timeval` of the time since 1970, then a zero timezone if asked.
+  - `nanosleep` and `clock_nanosleep` return `EINVAL` for an invalid request, as Linux's `timespec64_valid` says, or for a clock Linux does not sleep on; otherwise they sleep until the deadline, relative or, with `TIMER_ABSTIME`, absolute, and return only once it is reached. Typed bytes are echoed during the sleep, which goes on.
+  - `uname` writes exactly its `struct utsname`: `Linux`, `(none)`, `6.12.0-toykernel`, `#1`, `aarch64`, `(none)`.
+  - The kernel's page tables map the real-time clock's frame as device memory.
+- **Boot tests:** with `init=/bin/busybox sleep 1`, the boot takes at least a second. `ls -l` shows a file of 1970 with its year, `Jan  1  1970`, as Linux shows it with a real clock.
+- **Checks:** unit tests read each clock, sleep with typed input and an early wake, and check invalid requests and absolute times. As controls, the monotonic clock reporting the time since 1970, or a sleep ending before its deadline, makes Verus reject the code. Running the boot tests repeatedly found a lost wake-up in step 5c's UART code, now fixed: the receive interrupts were cleared after draining the FIFO, so a byte arriving in between went unnoticed.
+
+### Step 6b: processes
+
+- **Delivers:** a process table; `clone` in its `fork` and `vfork` forms, copying the address space; exit to a zombie, `wait4`, and reaping; reparenting orphans to `init`; saving and restoring each process's registers, `TPIDR_EL0`, and floating-point registers; round-robin scheduling when a process blocks or exits; `getpid` and `getppid` per process.
+- **Proofs:** every process except `init` has a living parent; reparenting on exit keeps this true; after `wait4` reaps a child, the child is gone. `wait4` encodes the exit status as Linux does. Every frame has exactly one owner, across processes.
+- **Boot test:** with `init=/bin/sh -c "echo parent; /bin/echo child; exit 3"`, once `execve` exists in step 6c; until then, a test program that forks and waits.
+
+### Step 6c: `execve`
+
+- **Delivers:** `execve` replacing a running process's address space with a program from the file tree, with its arguments and environment.
+- **Boot test:** with `init=/bin/sh -c "echo parent; /bin/echo child; exit 3"`, the output contains `parent`, `child`, then `toykernel: init exited with status 3`.
+
+### Step 6d: preemption and the rest
+
+- **Delivers:** timer preemption; `mprotect`; `rt_sigaction` recording handlers (delivery comes in step 7).
+- **Proofs:** with $N$ runnable processes and a time slice of $q$ ticks, every runnable process runs within $N \cdot q$ ticks.
+- **Boot test:** with `init=/bin/sh -c "sleep 1; echo done"`, `done` appears no earlier than 1 second after boot.
 
 ### Step 7: interactive shell: signals and job control
 
@@ -214,6 +236,9 @@ Prove that the MMU's four-level walk over the descriptors the HAL writes to the 
 | 5a: the terminal's core | done |
 | 5b: console output through the terminal | done |
 | 5c: terminal input | done |
-| 6: processes | not started |
+| 6a: time and identity | done |
+| 6b: processes | not started |
+| 6c: `execve` | not started |
+| 6d: preemption and the rest | not started |
 | 7: interactive shell | not started |
 | 8: target utilities and differential testing | not started |
