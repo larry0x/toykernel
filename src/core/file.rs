@@ -116,7 +116,7 @@ proof fn lemma_files_ok_fewer(fs: Fs, a: Files, b: Files)
 
 /// Changing open file `slot` alone, to one that keeps [`files_ok`]'s
 /// conditions, keeps them.
-proof fn lemma_files_ok_set(fs: Fs, a: Files, b: Files, slot: int)
+pub proof fn lemma_files_ok_set(fs: Fs, a: Files, b: Files, slot: int)
     requires
         files_ok(fs, a),
         forall|i: int| 0 <= i < MAX_FDS && i != slot ==> #[trigger] b.file(i) == a.file(i),
@@ -780,6 +780,80 @@ pub fn open(fs: &Fs, files: &mut Files, cwd: usize, dirfd: u64, path: &[u8], fla
         start = f.ino;
     }
     open_from(fs, files, start, path, flags, creds)
+}
+
+/// `*at` syscalls' flags: no final symlink followed, no automount, and an
+/// empty path naming `dirfd` itself.
+pub const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
+pub const AT_NO_AUTOMOUNT: u64 = 0x800;
+pub const AT_EMPTY_PATH: u64 = 0x1000;
+
+/// The inode an `*at` syscall's `path` names from `dirfd`: for a relative
+/// path, `dirfd` must be `AT_FDCWD`, for the current directory `cwd`, or
+/// an open descriptor; an empty path names that directory or descriptor
+/// itself; and otherwise `dirfd` must be a directory, from which the path
+/// resolves.
+pub open spec fn lookup_spec(
+    fs: Fs,
+    files: Files,
+    cwd: int,
+    dirfd: u64,
+    path: Seq<u8>,
+    follow: bool,
+    creds: Creds,
+    r: Result<usize, i64>,
+) -> bool {
+    let relative = !(path.len() > 0 && path[0] == SLASH);
+    let at_dir = relative && dirfd != AT_FDCWD;
+    if at_dir && !is_open(files, dirfd) {
+        r == Err::<usize, i64>(EBADF)
+    } else if path.len() == 0 {
+        r == Ok::<usize, i64>(if at_dir { open_file(files, dirfd).ino } else { cwd as usize })
+    } else if at_dir && !fs.is_dir(open_file(files, dirfd).ino as int) {
+        r == Err::<usize, i64>(ENOTDIR)
+    } else {
+        let start = if at_dir { open_file(files, dirfd).ino as int } else { cwd };
+        match r {
+            Ok(ino) => fs.resolved(start, path, follow, creds, ino as int),
+            Err(e) => e == ENOENT || e == EACCES || e == ENOTDIR || e == ENAMETOOLONG || e == ELOOP,
+        }
+    }
+}
+
+pub fn lookup(fs: &Fs, files: &Files, cwd: usize, dirfd: u64, path: &[u8], follow: bool, creds: Creds) -> (r: Result<
+    usize,
+    i64,
+>)
+    requires
+        fs.wf(),
+        files.wf(),
+        fs.is_dir(cwd as int),
+        files_ok(*fs, *files),
+    ensures
+        lookup_spec(*fs, *files, cwd as int, dirfd, path@, follow, creds, r),
+        r matches Ok(ino) ==> ino < fs.len(),
+{
+    let relative = !(path.len() > 0 && path[0] == SLASH);
+    let mut start = cwd;
+    if relative && dirfd != AT_FDCWD {
+        let f = match files.get(dirfd) {
+            Some(f) => f,
+            None => return Err(EBADF),
+        };
+        proof {
+            assert(files.file(files.fd(dirfd as int).unwrap().file as int) is Some);
+        }
+        if path.len() == 0 {
+            return Ok(f.ino);
+        }
+        if !matches!(fs.get(f.ino).kind, Kind::Directory) {
+            return Err(ENOTDIR);
+        }
+        start = f.ino;
+    } else if path.len() == 0 {
+        return Ok(cwd);
+    }
+    fs.resolve(start, path, follow, creds)
 }
 
 } // verus!

@@ -232,3 +232,58 @@ fn cat_reports_a_missing_file() {
         "the kernel printed:\n{output}"
     );
 }
+
+/// `output` without ANSI color sequences, which BusyBox's `ls` writes on a
+/// terminal: an escape, `[`, digits and semicolons, then `m`.
+fn without_colors(output: &str) -> String {
+    let mut plain = String::new();
+    let mut chars = output.chars();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            for c in chars.by_ref() {
+                if c == 'm' {
+                    break;
+                }
+            }
+        } else {
+            plain.push(c);
+        }
+    }
+    plain
+}
+
+#[test]
+#[ignore = "needs the kernel image; run `just kernel-boot-test`"]
+fn runs_busybox_ls() {
+    // ls stats its argument, then reads the directory with `getdents64`.
+    let output = without_colors(&boot("init=/bin/ls /"));
+    assert!(
+        output.contains("bin   dev   etc   root  tmp\ntoykernel: init exited with status 0\n"),
+        "the kernel printed:\n{output}"
+    );
+}
+
+#[test]
+#[ignore = "needs the kernel image; run `just kernel-boot-test`"]
+fn runs_busybox_ls_long() {
+    // ls -l also stats each entry, and reads /etc/passwd and /etc/group to
+    // name the owners.
+    let output = without_colors(&boot("init=/bin/ls -l /etc"));
+    assert!(
+        output.contains(
+            "total 8\n\
+             -rw-r--r--    1 root     root            10 Jan  1 00:00 group\n\
+             -rw-r--r--    1 root     root            30 Jan  1 00:00 passwd\n"
+        ),
+        "the kernel printed:\n{output}"
+    );
+    let output = without_colors(&boot("init=/bin/ls -la /dev"));
+    assert!(
+        output.contains("crw-------    1 root     root        5,   1 Jan  1 00:00 console\n"),
+        "the kernel printed:\n{output}"
+    );
+    assert!(
+        output.contains("drwxr-xr-x    7 root     root           140 Jan  1 00:00 ..\n"),
+        "the kernel printed:\n{output}"
+    );
+}

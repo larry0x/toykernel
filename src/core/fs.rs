@@ -445,6 +445,117 @@ impl Fs {
         assert(self.inodes@[ino].kind == Kind::Regular);
     }
 
+    /// The entries of directory `dir` among the first `n` directory
+    /// entries, in the order they were added: each an inode and a name.
+    spec fn children_upto(&self, n: int, dir: int) -> Seq<(int, Seq<u8>)>
+        decreases n,
+    {
+        if n <= 0 || n > self.dirents@.len() {
+            Seq::empty()
+        } else {
+            let rest = self.children_upto(n - 1, dir);
+            let e = self.dirents@[n - 1];
+            if e.dir == dir {
+                rest.push((e.ino as int, e.name@))
+            } else {
+                rest
+            }
+        }
+    }
+
+    /// The entries of directory `dir`, in the order they were added: each
+    /// an inode and a name.
+    pub closed spec fn children(&self, dir: int) -> Seq<(int, Seq<u8>)> {
+        self.children_upto(self.dirents@.len() as int, dir)
+    }
+
+    /// Every entry of a directory names an inode that exists.
+    pub proof fn lemma_children(&self, dir: int)
+        requires
+            self.wf(),
+        ensures
+            self.children(dir).len() < MAX_INODES,
+            forall|k: int|
+                0 <= k < self.children(dir).len() ==> 0 < #[trigger] self.children(dir)[k].0 < self.len() && self.children(
+                    dir,
+                )[k].1.len() <= NAME_MAX,
+    {
+        self.lemma_children_upto(self.dirents@.len() as int, dir);
+    }
+
+    proof fn lemma_children_upto(&self, n: int, dir: int)
+        requires
+            self.wf(),
+            0 <= n <= self.dirents@.len(),
+        ensures
+            self.children_upto(n, dir).len() <= n,
+            forall|k: int|
+                0 <= k < self.children_upto(n, dir).len() ==> 0 < #[trigger] self.children_upto(n, dir)[k].0 < self.len()
+                    && self.children_upto(n, dir)[k].1.len() <= NAME_MAX,
+        decreases n,
+    {
+        if n > 0 {
+            self.lemma_children_upto(n - 1, dir);
+            assert(self.dirent_ok(n - 1));
+        }
+    }
+
+    /// [`Fs::children`], computed.
+    pub fn list(&self, dir: usize) -> (r: Vec<(usize, Vec<u8>)>)
+        requires
+            self.wf(),
+        ensures
+            r@.len() == self.children(dir as int).len(),
+            forall|k: int|
+                0 <= k < r@.len() ==> (#[trigger] r@[k]).0 == self.children(dir as int)[k].0 && r@[k].1@ == self.children(
+                    dir as int,
+                )[k].1,
+    {
+        let mut r: Vec<(usize, Vec<u8>)> = Vec::new();
+        let mut d: usize = 0;
+        while d < self.dirents.len()
+            invariant
+                self.wf(),
+                d <= self.dirents@.len(),
+                r@.len() == self.children_upto(d as int, dir as int).len(),
+                forall|k: int|
+                    0 <= k < r@.len() ==> (#[trigger] r@[k]).0 == self.children_upto(d as int, dir as int)[k].0 && r@[k].1@
+                        == self.children_upto(d as int, dir as int)[k].1,
+            decreases self.dirents@.len() - d,
+        {
+            let e = &self.dirents[d];
+            if e.dir == dir {
+                let name = append(Vec::new(), e.name.as_slice(), 0, e.name.len());
+                proof {
+                    assert(e.name@.subrange(0, e.name@.len() as int) =~= e.name@);
+                }
+                r.push((e.ino, name));
+            }
+            d += 1;
+        }
+        r
+    }
+
+    /// There are at most `MAX_INODES` inodes.
+    pub proof fn lemma_len(&self)
+        requires
+            self.wf(),
+        ensures
+            self.len() <= MAX_INODES,
+    {
+    }
+
+    /// A directory's parent is a directory.
+    pub proof fn lemma_parent(&self, dir: int)
+        requires
+            self.wf(),
+            self.is_dir(dir),
+        ensures
+            self.is_dir(self.inode(dir).parent as int),
+    {
+        assert(self.inode_ok(dir));
+    }
+
     /// `..` at the root is the root.
     pub proof fn lemma_root_is_its_own_parent(&self)
         requires
