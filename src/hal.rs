@@ -50,9 +50,9 @@ static BUSYBOX: &[u8] = include_bytes!(env!("TOYKERNEL_BUSYBOX"));
 struct Start {
     entry: u64,
     sp: u64,
-    tables: PageTables,
-    /// Where the heap starts.
-    brk: u64,
+    /// The process's memory, which holds every frame the kernel did not
+    /// take before it.
+    memory: Memory,
 }
 
 /// The kernel's state, which the trap handlers reach through [`kernel`]. It
@@ -165,18 +165,16 @@ extern "C" fn kmain() -> ! {
     // built-in test program.
     let init = cmdline::parse(bootargs.as_bytes());
     let start = match init.path.as_deref() {
-        Some(b"/bin/busybox") => start_executable(&mut frames, BUSYBOX, &init),
+        Some(b"/bin/busybox") => start_executable(frames, BUSYBOX, &init),
         Some(path) => panic!(
             "no program at {}",
             str::from_utf8(path).unwrap_or("<not UTF-8>")
         ),
-        None => start_test_program(&mut frames),
+        None => start_test_program(frames),
     };
-    write_tables(&start.tables);
-    let root = start.tables.table_frame(0) * PAGE_SIZE;
-    let (entry, sp) = (start.entry, start.sp);
-    let memory =
-        Memory::new(start.tables, frames, start.brk).expect("init's heap starts below MMAP_BASE");
+    write_tables(start.memory.tables());
+    let root = start.memory.tables().table_frame(0) * PAGE_SIZE;
+    let (entry, sp, memory) = (start.entry, start.sp, start.memory);
 
     // SAFETY: no reference to the kernel's state exists yet.
     unsafe {
@@ -192,34 +190,38 @@ extern "C" fn kmain() -> ! {
 
 /// Sets up the built-in test program from init.s: its code, copied into a
 /// page, and a page of stack.
-fn start_test_program(frames: &mut FrameAllocator) -> Start {
-    let code = frames.alloc().expect("a frame for init's code");
-    let stack = frames.alloc().expect("a frame for init's stack");
+fn start_test_program(frames: FrameAllocator) -> Start {
+    let mut memory = Memory::new(frames, (INIT_CODE_VPN + 1) * PAGE_SIZE)
+        .expect("a frame for init's page tables");
+    let (code, stack) =
+        process::load_test_program(&mut memory).expect("frames for init's code and stack");
     let program = arch::init_program();
     fill_frame(code, program);
     fill_frame(stack, &[]);
     arch::sync_instructions(frame_bytes(code, program.len()));
-    let tables = process::init_tables(frames, code, stack)
-        .unwrap_or_else(|error| panic!("init's page tables: {error:?}"));
     Start {
         entry: INIT_CODE_VPN * PAGE_SIZE,
         sp: (INIT_STACK_VPN + 1) * PAGE_SIZE,
-        tables,
-        brk: (INIT_CODE_VPN + 1) * PAGE_SIZE,
+        memory,
     }
 }
 
 /// Sets up the executable `file` as init, with the arguments and
 /// environment the command line gives: its segments, and a stack laid out
 /// as Linux does.
-fn start_executable(
-    frames: &mut FrameAllocator,
-    file: &[u8],
-    init: &cmdline::InitCommand,
-) -> Start {
+fn start_executable(frames: FrameAllocator, file: &[u8], init: &cmdline::InitCommand) -> Start {
     let exe = elf::parse(file).unwrap_or_else(|error| panic!("init's executable: {error:?}"));
-    let (tables, fills) = process::load(frames, &exe, file.len() as u64)
-        .unwrap_or_else(|error| panic!("init's address space: {error:?}"));
+    // The heap starts on the page after the last segment's end.
+    let end = exe
+        .segments
+        .iter()
+        .map(|s| s.vaddr + s.memsz)
+        .max()
+        .unwrap_or(0);
+    let mut memory = Memory::new(frames, end.div_ceil(PAGE_SIZE) * PAGE_SIZE)
+        .expect("init's heap starts below MMAP_BASE, and a frame for its tables");
+    let fills = process::load(&mut memory, &exe, file.len() as u64)
+        .expect("frames for init's address space");
     for fill in &fills {
         let start = fill.offset as usize;
         fill_frame_at(
@@ -263,20 +265,12 @@ fn start_executable(
         .iter()
         .flat_map(|word| word.to_le_bytes())
         .collect();
-    write_user_memory(&tables, image.sp, &words);
-    write_user_memory(&tables, image.bytes_at, &image.bytes);
-    // The heap starts on the page after the last segment's end.
-    let end = exe
-        .segments
-        .iter()
-        .map(|s| s.vaddr + s.memsz)
-        .max()
-        .unwrap_or(0);
+    write_user_memory(memory.tables(), image.sp, &words);
+    write_user_memory(memory.tables(), image.bytes_at, &image.bytes);
     Start {
         entry: exe.entry,
         sp: image.sp,
-        tables,
-        brk: end.div_ceil(PAGE_SIZE) * PAGE_SIZE,
+        memory,
     }
 }
 

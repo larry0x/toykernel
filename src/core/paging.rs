@@ -606,6 +606,11 @@ impl PageTables {
         self.frames@[t]
     }
 
+    /// Whether frame `f` holds one of the tables.
+    pub closed spec fn holds_frame(&self, f: u64) -> bool {
+        self.frames@.contains(f)
+    }
+
     /// What entry `k` of table `t` may hold: a page only at level 3, and a
     /// pointer only to a table one level down whose prefix extends this
     /// table's by `k`.
@@ -623,7 +628,7 @@ impl PageTables {
     }
 
     pub closed spec fn wf(&self) -> bool {
-        &&& self.len() >= 1
+        &&& 1 <= self.len() <= MAX_TABLES + 3
         &&& self.levels@.len() == self.len()
         &&& self.prefixes@.len() == self.len()
         &&& self.entries@.len() == self.len() * 512
@@ -631,6 +636,7 @@ impl PageTables {
         &&& self.prefixes@[0] == 0
         &&& forall|t: int| 0 <= t < self.len() ==> #[trigger] self.levels@[t] <= 3
         &&& forall|t: int| 0 <= t < self.len() ==> #[trigger] self.frames@[t] < FRAME_LIMIT
+        &&& self.frames@.no_duplicates()
         &&& forall|t: int, k: int| 0 <= t < self.len() && 0 <= k < 512 ==> #[trigger] self.entry_ok(t, k)
     }
 
@@ -712,6 +718,7 @@ impl PageTables {
             r.wf(),
             r.len() == 1,
             r.frame(0) == frame,
+            forall|f: u64| r.holds_frame(f) <==> f == frame,
             forall|vpn: u64| r.translate(vpn) == None::<Mapping>,
     {
         let mut entries: Vec<Entry> = Vec::new();
@@ -730,6 +737,12 @@ impl PageTables {
         let mut frames = Vec::new();
         frames.push(frame);
         let r = PageTables { entries, levels, prefixes, frames };
+        assert(r.frames@ =~= seq![frame]);
+        assert forall|f: u64| r.holds_frame(f) <==> f == frame by {
+            if f == frame {
+                assert(r.frames@[0] == frame);
+            }
+        }
         assert forall|t: int, k: int| 0 <= t < r.len() && 0 <= k < 512 implies #[trigger] r.entry_ok(
             t,
             k,
@@ -775,6 +788,7 @@ impl PageTables {
             vpn < VPN_LIMIT,
         ensures
             final(self).wf(),
+            forall|f: u64| final(self).holds_frame(f) == old(self).holds_frame(f),
             r == old(self).translate(vpn),
             final(self).translate(vpn) is None,
             forall|v: u64| v < VPN_LIMIT && v != vpn ==> #[trigger] final(self).translate(v) == old(self).translate(v),
@@ -850,17 +864,43 @@ impl PageTables {
         ensures
             final(frames).wf(),
             final(frames).frames() == old(frames).frames(),
+            forall|f: u64| #[trigger] final(frames).allocated().contains(f) <==> old(frames).allocated().contains(f) && !self.holds_frame(f),
     {
         let mut t: usize = 0;
         while t < self.frames.len()
             invariant
+                self.wf(),
                 frames.wf(),
                 frames.frames() == old(frames).frames(),
+                t <= self.frames@.len(),
+                forall|f: u64| #[trigger] frames.allocated().contains(f) <==> old(frames).allocated().contains(f)
+                    && !self.frames@.subrange(0, t as int).contains(f),
             decreases self.frames@.len() - t,
         {
+            let ghost before = frames.allocated();
+            proof {
+                assert forall|f: u64| #[trigger] self.frames@.subrange(0, t as int + 1).contains(f) <==> self.frames@.subrange(0, t as int).contains(f) || f == self.frames@[t as int] by {
+                    if self.frames@.subrange(0, t as int + 1).contains(f) {
+                        let i = choose|i: int| 0 <= i < t + 1 && #[trigger] self.frames@.subrange(0, t as int + 1)[i] == f;
+                        if i < t {
+                            assert(self.frames@.subrange(0, t as int)[i] == f);
+                        }
+                    }
+                    if self.frames@.subrange(0, t as int).contains(f) {
+                        let i = choose|i: int| 0 <= i < t && #[trigger] self.frames@.subrange(0, t as int)[i] == f;
+                        assert(self.frames@.subrange(0, t as int + 1)[i] == f);
+                    }
+                    if f == self.frames@[t as int] {
+                        assert(self.frames@.subrange(0, t as int + 1)[t as int] == f);
+                    }
+                }
+            }
             // A frame the allocator does not count allocated stays as it is.
             let _ = frames.free(self.frames[t]);
             t += 1;
+        }
+        proof {
+            assert(self.frames@.subrange(0, self.frames@.len() as int) =~= self.frames@);
         }
     }
 
@@ -949,11 +989,13 @@ impl PageTables {
             old(self).levels@[t as int] < 3,
             old(self).entry(t as int, k as int) == Entry::Empty,
             frame < FRAME_LIMIT,
+            !old(self).holds_frame(frame),
             old(self).len() <= MAX_TABLES + 2,
         ensures
             final(self).wf(),
             linked(*old(self), *final(self), t as int, k as int, n as int),
             final(self).frame(n as int) == frame,
+            forall|f: u64| final(self).holds_frame(f) <==> old(self).holds_frame(f) || f == frame,
     {
         let ghost a = *self;
         let n = self.frames.len();
@@ -983,6 +1025,16 @@ impl PageTables {
         self.entries.set(t * ENTRIES + k, Entry::Table(n));
         proof {
             let b = *self;
+            assert(b.frames@ =~= a.frames@.push(frame));
+            assert forall|f: u64| b.holds_frame(f) <==> a.holds_frame(f) || f == frame by {
+                if a.holds_frame(f) {
+                    let i = choose|i: int| 0 <= i < a.frames@.len() && a.frames@[i] == f;
+                    assert(b.frames@[i] == f);
+                }
+                if f == frame {
+                    assert(b.frames@[a.frames@.len() as int] == frame);
+                }
+            }
             assert forall|u: int, j: int|
                 0 <= u < a.len() && 0 <= j < 512 && !(u == t && j == k) implies #[trigger] b.entry(
                 u,
@@ -1063,10 +1115,19 @@ impl PageTables {
             vpn < VPN_LIMIT,
             m.frame < FRAME_LIMIT,
             forall|f: u64| old(frames).frames().contains(f) ==> f < FRAME_LIMIT,
+            forall|f: u64| old(self).holds_frame(f) ==> old(frames).allocated().contains(f),
         ensures
             final(self).wf(),
             final(frames).wf(),
             final(frames).frames() == old(frames).frames(),
+            // Every table frame is allocated, the old tables keep theirs, and
+            // the frames map takes are exactly its new tables' frames.
+            forall|f: u64| final(self).holds_frame(f) ==> final(frames).allocated().contains(f),
+            forall|f: u64| old(self).holds_frame(f) ==> final(self).holds_frame(f),
+            forall|f: u64| #[trigger] final(self).holds_frame(f) && !old(self).holds_frame(f) ==> !old(frames).allocated().contains(f),
+            forall|f: u64|
+                #[trigger] final(frames).allocated().contains(f) <==> old(frames).allocated().contains(f) || (
+                final(self).holds_frame(f) && !old(self).holds_frame(f)),
             match r {
                 Ok(()) => {
                     &&& old(self).translate(vpn) is None
@@ -1095,6 +1156,12 @@ impl PageTables {
                 a == *old(self),
                 a.wf(),
                 a.len() <= MAX_TABLES,
+                forall|f: u64| self.holds_frame(f) ==> frames.allocated().contains(f),
+                forall|f: u64| a.holds_frame(f) ==> self.holds_frame(f),
+                forall|f: u64| #[trigger] self.holds_frame(f) && !a.holds_frame(f) ==> !old(frames).allocated().contains(f),
+                forall|f: u64|
+                    #[trigger] frames.allocated().contains(f) <==> old(frames).allocated().contains(f) || (
+                    self.holds_frame(f) && !a.holds_frame(f)),
                 vpn < VPN_LIMIT,
                 m.frame < FRAME_LIMIT,
                 level <= 3,
@@ -1151,6 +1218,7 @@ impl PageTables {
                 assert(self.translate(vpn) is None);
                 self.set_page(t, k, m);
                 proof {
+                    assert forall|f: u64| #[trigger] self.holds_frame(f) == before.holds_frame(f) by {}
                     lemma_set_translate(before, *self, t as int, k as int, m, vpn, vpn);
                     assert forall|v: u64| v < VPN_LIMIT && v != vpn implies #[trigger] self.translate(v)
                         == a.translate(v) by {
@@ -1234,8 +1302,11 @@ pub fn kernel_tables(frames: &mut FrameAllocator, layout: KernelLayout) -> (r: R
     ensures
         final(frames).wf(),
         final(frames).frames() == old(frames).frames(),
+        // On failure, the allocator is as it was.
+        r is Err ==> forall|f: u64| #[trigger] final(frames).allocated().contains(f) <==> old(frames).allocated().contains(f),
         r matches Ok(tables) ==> {
             &&& tables.wf()
+            &&& forall|f: u64| #[trigger] final(frames).allocated().contains(f) <==> old(frames).allocated().contains(f) || tables.holds_frame(f)
             &&& forall|f: u64|
                 layout.ram_start <= f < layout.ram_end ==> #[trigger] tables.translate(f) == Some(
                     Mapping { frame: f, flags: kernel_flags(layout, f) },
@@ -1254,6 +1325,9 @@ pub fn kernel_tables(frames: &mut FrameAllocator, layout: KernelLayout) -> (r: R
             tables.wf(),
             frames.wf(),
             frames.frames() == old(frames).frames(),
+            forall|g: u64| tables.holds_frame(g) ==> frames.allocated().contains(g),
+            forall|g: u64| #[trigger] tables.holds_frame(g) ==> !old(frames).allocated().contains(g),
+            forall|g: u64| #[trigger] frames.allocated().contains(g) <==> old(frames).allocated().contains(g) || tables.holds_frame(g),
             forall|g: u64| frames.frames().contains(g) ==> g < FRAME_LIMIT,
             layout.ram_start <= f <= layout.ram_end <= VPN_LIMIT,
             forall|g: u64|
