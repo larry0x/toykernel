@@ -193,6 +193,28 @@ Each step is one pull request against `main` and passes `just ci`. Each step add
 - **Manual check:** run `just kernel-run init=/bin/busybox echo hello from busybox`. It prints `hello from busybox`, then `toykernel: init exited with status 0`.
 - **Moved to step 6:** saving and restoring `TPIDR_EL0` and the floating-point registers, which nothing but the one process uses until then; and `mprotect`, which no program has needed yet.
 
+### Step 3a: frame ownership and isolation
+
+- **Delivers:** a process's memory accounts for every frame. Each allocated frame is the kernel's (its image, its page tables, the device tree), one of the process's page tables', or one user page's. Every mapping and unmapping goes through `Memory`'s two primitives, `map_page` and `unmap_page`, including loading a process. The invariants bound every collection that grows from user input: the reserved ranges, the page tables, and `writev`'s segments.
+- **Proofs:**
+  - Isolation: a user page maps an allocated frame that is neither the kernel's nor a page table's, and no two pages share a frame.
+  - No frame leaks: every allocated frame is the kernel's, a table's, or a page's, after every operation, including a failed one. The frames the kernel held when the process's memory was made stay untouched.
+  - The page tables' frames are distinct, and the frames `map` takes are exactly the frames of the tables it adds. A failed `kernel_tables` leaves the frame allocator as it was.
+  - The reserved ranges number at most `MAX_RESERVATIONS`, the page tables at most `MAX_TABLES` plus three, and `writev`'s segments at most 1,024.
+- **Checks:** the boot tests and the manual checks of steps 0 to 3 still pass. As controls, removing `mmap`'s check on the number of reservations, or the frame `unmap_page` frees, makes Verus reject the code.
+
+### Step 3b: full specifications for the memory syscalls, `writev`, and the device tree
+
+- **Delivers:** stronger specifications, and whatever code changes they force.
+- **Proofs:**
+  - `mmap` maps exactly the pages from its result for the length asked, with the flags `prot` asks for, and changes no other page. `munmap` unmaps exactly its range. `brk` maps or unmaps exactly the pages between the old and the new break.
+  - `writev` follows Linux's rules for its segment list exactly: which segments it keeps, how it cuts them to `MAX_RW_COUNT`, and what it returns.
+  - The device-tree reader reads each property only within its declared length, and the memory size and command line come from the `reg` and `bootargs` properties.
+
+### Later: page tables against the MMU's walk
+
+Prove that the MMU's four-level walk over the descriptors the HAL writes to the tables' frames equals `translate`. Step 3a's distinct table frames are what this proof needs.
+
 ### Step 4: VFS, tmpfs, and file syscalls: BusyBox `ls` and `cat`
 
 - **Delivers:** a cpio parser; tmpfs with directories, regular files, and symlinks; path resolution; file-descriptor tables; `openat`, `close`, `read`, `lseek`, `getdents64`, `newfstatat`, `fstat`, `statx`, `readlinkat`, `faccessat`, `getcwd`, `chdir`, `fcntl`, `dup3`; `/dev/console` (output only, for now); credentials and permission checks; `execve`'s path lookup through the VFS.
@@ -236,6 +258,8 @@ Each step is one pull request against `main` and passes `just ci`. Each step add
 | 1: physical memory, page tables, kernel heap | done |
 | 2: user mode and the event/action loop | done |
 | 3: ELF loading and process start | done |
+| 3a: frame ownership and isolation | done |
+| 3b: full specifications | not started |
 | 4: VFS, tmpfs, and file syscalls | not started |
 | 5: terminal input | not started |
 | 6: processes | not started |
