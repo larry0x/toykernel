@@ -302,10 +302,15 @@ pub mod tests {
     use alloc::format;
 
     /// An archive in the newc format, with these entries: name, mode, and
-    /// data; owned by root.
+    /// data; owned by root. Every character device is the console, 5, 1.
     pub fn archive(entries: &[(&str, u32, &[u8])]) -> Vec<u8> {
         let mut out = Vec::new();
         let mut push = |name: &str, mode: u32, data: &[u8]| {
+            let rdev = if mode & 0o170000 == 0o020000 {
+                (5, 1)
+            } else {
+                (0, 0)
+            };
             let header = format!(
                 "070701{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}",
                 1,
@@ -317,8 +322,8 @@ pub mod tests {
                 data.len(),
                 0,
                 0,
-                0,
-                0,
+                rdev.0,
+                rdev.1,
                 name.len() + 1,
                 0
             );

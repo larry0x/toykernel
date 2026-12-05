@@ -433,12 +433,25 @@ impl Fs {
         }
     }
 
+    /// A regular file's data lies in the initramfs.
+    pub proof fn lemma_file_in(&self, len: int, ino: int)
+        requires
+            self.files_in(len),
+            0 <= ino < self.len(),
+            self.inode(ino).kind == Kind::Regular,
+        ensures
+            self.inode(ino).data_at + self.inode(ino).data_len <= len,
+    {
+        assert(self.inodes@[ino].kind == Kind::Regular);
+    }
+
     /// `..` at the root is the root.
     pub proof fn lemma_root_is_its_own_parent(&self)
         requires
             self.wf(),
         ensures
             self.inode(ROOT as int).parent == ROOT,
+            self.is_dir(ROOT as int),
     {
         assert(self.inode_ok(ROOT as int));
     }
