@@ -39,6 +39,13 @@ fn boot(cmdline: &str) -> String {
 /// printed, with each "\r\n" turned into "\n". Panics if QEMU does not exit
 /// within [`TIMEOUT`], or exits with a failure status.
 fn boot_raw(cmdline: &str) -> String {
+    boot_bytes(cmdline).replace("\r\n", "\n")
+}
+
+/// Boots the kernel with `cmdline` as its command line, and returns exactly
+/// what it printed. Panics if QEMU does not exit within [`TIMEOUT`], or
+/// exits with a failure status.
+fn boot_bytes(cmdline: &str) -> String {
     let kernel = env::var("TOYKERNEL_KERNEL").expect(
         "TOYKERNEL_KERNEL names the kernel image; run the tests with `just kernel-boot-test`",
     );
@@ -83,9 +90,7 @@ fn boot_raw(cmdline: &str) -> String {
         child.kill().ok();
         panic!("QEMU did not exit within {TIMEOUT:?}");
     };
-    let output = output
-        .expect("QEMU's output is UTF-8")
-        .replace("\r\n", "\n");
+    let output = output.expect("QEMU's output is UTF-8");
     let status = child.wait().expect("QEMU exits");
     assert!(
         status.success(),
@@ -313,4 +318,16 @@ fn ls_long_shows_symlink_targets() {
         !output.contains("cannot read link"),
         "the kernel printed:\n{output}"
     );
+}
+
+#[test]
+#[ignore = "needs the kernel image; run `just kernel-boot-test`"]
+fn the_terminal_sends_each_newline_as_a_carriage_return_and_a_newline() {
+    // ONLCR, applied once: by the core's terminal, not again by the HAL.
+    let output = boot_bytes("init=/bin/echo hi");
+    assert!(
+        output.contains("\nhi\r\ntoykernel: init exited"),
+        "the kernel printed:\n{output:?}"
+    );
+    assert!(!output.contains("\r\r"), "the kernel printed:\n{output:?}");
 }

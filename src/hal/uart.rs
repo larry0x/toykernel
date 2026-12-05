@@ -27,14 +27,22 @@ impl fmt::Write for Uart {
     }
 }
 
-/// Writes `bytes` to the serial terminal. A terminal moves to the start of
-/// the line only on a carriage return, so each newline goes out as both, as
-/// Linux's terminals do by default.
+/// Writes the kernel's own `bytes` to the serial terminal. A terminal moves
+/// to the start of the line only on a carriage return, so each newline goes
+/// out as both. Programs' output goes through the core's terminal instead,
+/// which processes it itself, and leaves by [`send`].
 pub fn write_bytes(bytes: &[u8]) {
     for &byte in bytes {
         if byte == b'\n' {
             write_byte(b'\r');
         }
+        write_byte(byte);
+    }
+}
+
+/// Sends `bytes` to the serial terminal as they are.
+pub fn send(bytes: &[u8]) {
+    for &byte in bytes {
         write_byte(byte);
     }
 }
