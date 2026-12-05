@@ -426,12 +426,13 @@ fn is_console(n: &super::fs::Inode) -> (r: bool)
 pub enum ReadStart {
     Return(i64),
     Copy { fd: usize, offset: u64, at: usize, len: u64 },
+    /// A read of the console: the terminal decides.
+    Console,
 }
 
 /// `read(fd, buf, count)`: a regular file's bytes from the open file's
-/// offset, at most `count`, at most `MAX_RW_COUNT`, and none past its end.
-/// shortcut: reading the console gives end of file, until the terminal has
-/// input.
+/// offset, at most `count`, at most `MAX_RW_COUNT`, and none past its end;
+/// for the console, what the terminal gives.
 pub open spec fn read_spec(fs: Fs, files: Files, fd: u64, buf: u64, count: u64, r: ReadStart) -> bool {
     if !is_open(files, fd) || !readable(open_file(files, fd).flags) {
         r == ReadStart::Return((-EBADF) as i64)
@@ -445,6 +446,8 @@ pub open spec fn read_spec(fs: Fs, files: Files, fd: u64, buf: u64, count: u64, 
         let len: int = if len <= left { len } else { left };
         if n.kind == Kind::Directory {
             r == ReadStart::Return((-EISDIR) as i64)
+        } else if console(fs, f.ino as int) {
+            r == ReadStart::Console
         } else if n.kind != Kind::Regular || len == 0 {
             r == ReadStart::Return(0)
         } else {
@@ -493,7 +496,11 @@ pub fn read(fs: &Fs, files: &Files, fd: u64, buf: u64, count: u64, initramfs_len
             }
             ReadStart::Copy { fd: fd as usize, offset: f.offset, at: n.data_at + f.offset as usize, len }
         },
-        _ => ReadStart::Return(0),
+        _ => if is_console(n) {
+            ReadStart::Console
+        } else {
+            ReadStart::Return(0)
+        },
     }
 }
 

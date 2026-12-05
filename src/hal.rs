@@ -334,6 +334,8 @@ pub fn syscall(number: u64, args: [u64; 6]) -> u64 {
                     });
                 },
                 Action::Console(bytes) => uart::send(&bytes),
+                // FIXME: the next commit waits for typed input here.
+                Action::Block => panic!("nothing delivers typed input yet"),
                 Action::CopyFileToUser { address, at, len } => {
                     let bytes = &INITRAMFS[at..at + len as usize];
                     next = Some(Event::Copied {
