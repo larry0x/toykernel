@@ -189,7 +189,7 @@ extern "C" fn kmain() -> ! {
     // SAFETY: no reference to the kernel's state exists yet.
     unsafe {
         (&raw mut KERNEL).write(Some(Kernel {
-            state: KernelState::new(memory),
+            state: KernelState::new(memory, fs, INITRAMFS.len()),
             _kernel_tables: kernel_tables,
         }));
     }
@@ -340,6 +340,12 @@ pub fn syscall(number: u64, args: [u64; 6]) -> u64 {
                 Action::CopyToUser { address, bytes } => {
                     next = Some(Event::Copied {
                         len: arch::write_user(address, &bytes) as u64,
+                    });
+                },
+                Action::CopyFileToUser { address, at, len } => {
+                    let bytes = &INITRAMFS[at..at + len as usize];
+                    next = Some(Event::Copied {
+                        len: arch::write_user(address, bytes) as u64,
                     });
                 },
                 Action::ZeroFrame(frame) => fill_frame(frame, &[]),

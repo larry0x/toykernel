@@ -201,3 +201,34 @@ fn refuses_an_init_it_cannot_run() {
         );
     }
 }
+
+#[test]
+#[ignore = "needs the kernel image; run `just kernel-boot-test`"]
+fn runs_busybox_cat() {
+    // cat opens each file, reads it to its end, and closes it; it tries
+    // `sendfile` first, which the kernel does not have yet.
+    let output = boot("init=/bin/cat /etc/passwd /etc/group");
+    assert!(
+        output.contains("root:x:0:0:root:/root:/bin/sh\n"),
+        "the kernel printed:\n{output}"
+    );
+    assert!(
+        output.contains("root:x:0:\ntoykernel: init exited with status 0\n"),
+        "the kernel printed:\n{output}"
+    );
+}
+
+#[test]
+#[ignore = "needs the kernel image; run `just kernel-boot-test`"]
+fn cat_reports_a_missing_file() {
+    // `openat` fails with ENOENT, which BusyBox reports, then exits with 1.
+    let output = boot("init=/bin/cat /etc/nope");
+    assert!(
+        output.contains("cat: can't open '/etc/nope': No such file or directory\n"),
+        "the kernel printed:\n{output}"
+    );
+    assert!(
+        output.contains("toykernel: init exited with status 1\n"),
+        "the kernel printed:\n{output}"
+    );
+}

@@ -11,8 +11,12 @@
 )]
 use super::{
     elf::PAGE,
+    file::{self, AT_FDCWD, O_RDWR, ReadStart},
+    files::{Files, MAX_FDS},
+    fs::{Fs, PATH_MAX, ROOT},
     memory::{HEAP, Memory},
     paging::{Flags, PageTables, VPN_LIMIT},
+    perm::Creds,
 };
 use alloc::vec::Vec;
 use vstd::prelude::*;
@@ -20,7 +24,14 @@ use vstd::prelude::*;
 verus! {
 
 /// Syscall numbers, from Linux's generic table, which aarch64 uses.
+pub const SYS_DUP: u64 = 23;
+pub const SYS_DUP3: u64 = 24;
+pub const SYS_FCNTL: u64 = 25;
 pub const SYS_IOCTL: u64 = 29;
+pub const SYS_OPENAT: u64 = 56;
+pub const SYS_CLOSE: u64 = 57;
+pub const SYS_LSEEK: u64 = 62;
+pub const SYS_READ: u64 = 63;
 pub const SYS_WRITE: u64 = 64;
 pub const SYS_WRITEV: u64 = 66;
 pub const SYS_EXIT: u64 = 93;
@@ -46,6 +57,8 @@ pub const ENODEV: i64 = 19;
 pub const EINVAL: i64 = 22;
 pub const ENOTTY: i64 = 25;
 pub const ENOSYS: i64 = 38;
+pub const ENOENT: i64 = 2;
+pub const ENAMETOOLONG: i64 = 36;
 
 /// One more than the highest user address: TTBR0 translates the addresses
 /// whose bits 63 to 48 are zero.
@@ -111,6 +124,9 @@ pub enum Action {
     /// Copy `bytes` into user memory at `address`, stopping at the first
     /// byte user code could not write, then report with [`Event::Copied`].
     CopyToUser { address: u64, bytes: Vec<u8> },
+    /// Copy the `len` bytes of the initramfs from `at` into user memory at
+    /// `address`, the same way.
+    CopyFileToUser { address: u64, at: usize, len: u64 },
     /// Zero this frame: it is about to be mapped into user space.
     ZeroFrame(u64),
     /// Write the process's page tables to their frames, and flush the TLB.
@@ -143,6 +159,11 @@ pub enum Pending {
     SigmaskNew { how: u64, oset: u64 },
     /// An `rt_sigprocmask` writing the old mask.
     SigmaskOld,
+    /// An `openat` that asked for up to `asked` bytes of its path.
+    OpenPath { dirfd: u64, flags: u64, asked: u64 },
+    /// A `read` copying `asked` bytes of the file open descriptor `fd`
+    /// refers to, from offset `offset`.
+    Read { fd: usize, offset: u64, asked: u64 },
 }
 
 /// What the core remembers between events: the running process.
@@ -159,6 +180,12 @@ pub struct KernelState {
     /// The segments of the `writev` in progress, each an address and a
     /// length.
     segments: Vec<(u64, u64)>,
+    /// The file tree, filled from the initramfs, and the initramfs's length.
+    fs: Fs,
+    initramfs_len: usize,
+    /// The process's descriptors, and its current directory.
+    files: Files,
+    cwd: usize,
 }
 
 /// Whether the `len` bytes from `address` all lie in user space: Linux's
@@ -321,6 +348,38 @@ impl KernelState {
         &&& self.pending matches Pending::Write { asked } ==> asked <= MAX_RW_COUNT
         &&& self.pending matches Pending::WritevSegments { count } ==> 1 <= count <= UIO_MAXIOV
         &&& self.pending matches Pending::WritevData { next, done } ==> writev_ok(self.segments@, next as int, done)
+        &&& self.fs.wf()
+        &&& self.fs.files_in(self.initramfs_len as int)
+        &&& self.fs.is_dir(self.cwd as int)
+        &&& self.files.wf()
+        &&& file::files_ok(self.fs, self.files)
+        &&& self.pending matches Pending::OpenPath { asked, .. } ==> asked <= PATH_MAX
+        &&& self.pending matches Pending::Read { offset, asked, .. } ==> offset + asked <= u64::MAX && asked <= MAX_RW_COUNT
+    }
+
+    /// The file tree.
+    pub closed spec fn fs(&self) -> Fs {
+        self.fs
+    }
+
+    /// The process's descriptors.
+    pub closed spec fn files(&self) -> Files {
+        self.files
+    }
+
+    /// The process's current directory.
+    pub closed spec fn cwd(&self) -> int {
+        self.cwd as int
+    }
+
+    /// The initramfs's length.
+    pub closed spec fn initramfs_len(&self) -> int {
+        self.initramfs_len as int
+    }
+
+    /// The credentials file accesses use: the effective IDs.
+    pub closed spec fn creds(&self) -> Creds {
+        Creds { uid: self.euid, gid: self.egid }
     }
 
     /// The syscall waiting on a copy.
@@ -348,22 +407,92 @@ impl KernelState {
         (self.uid, self.euid, self.gid, self.egid)
     }
 
-    /// The state of a process running as root, with no signal blocked, and
-    /// with `memory`.
-    pub fn new(memory: Memory) -> (r: Self)
+    /// The state of a process running as root, with no signal blocked,
+    /// with `memory`, and the file tree `fs` from an initramfs of
+    /// `initramfs_len` bytes. Its current directory is the root, and, as
+    /// Linux does for init, it has `/dev/console` open for reading and
+    /// writing on descriptors 0, 1, and 2, if the tree has it.
+    pub fn new(memory: Memory, fs: Fs, initramfs_len: usize) -> (r: Self)
         requires
             memory.wf(),
+            fs.wf(),
+            fs.files_in(initramfs_len as int),
         ensures
             r.wf(),
             r.pending() == Pending::Nothing,
             r.ids() == (0u32, 0u32, 0u32, 0u32),
+            r.fs() == fs,
+            r.cwd() == ROOT,
     {
-        KernelState { pending: Pending::Nothing, uid: 0, euid: 0, gid: 0, egid: 0, blocked: 0, memory, segments: Vec::new() }
+        let mut files = Files::new();
+        let root = Creds { uid: 0, gid: 0 };
+        proof {
+            fs.lemma_root_is_its_own_parent();
+        }
+        let console = [0x2fu8, 0x64, 0x65, 0x76, 0x2f, 0x63, 0x6f, 0x6e, 0x73, 0x6f, 0x6c, 0x65];
+        if file::open(&fs, &mut files, ROOT, AT_FDCWD, &console, O_RDWR, root) == 0 {
+            file::dup(&fs, &mut files, 0);
+            file::dup(&fs, &mut files, 0);
+        }
+        KernelState {
+            pending: Pending::Nothing,
+            uid: 0,
+            euid: 0,
+            gid: 0,
+            egid: 0,
+            blocked: 0,
+            memory,
+            segments: Vec::new(),
+            fs,
+            initramfs_len,
+            files,
+            cwd: ROOT,
+        }
     }
 
     /// The process's page tables, for the HAL to write.
     pub fn tables(&self) -> &PageTables {
         self.memory.tables()
+    }
+}
+
+/// Whether descriptor `fd` is open for writing.
+pub open spec fn writer(a: KernelState, fd: u64) -> bool {
+    file::is_open(a.files(), fd) && file::writable(file::open_file(a.files(), fd).flags)
+}
+
+/// Whether `n` is the position of the first zero byte of `bytes`.
+pub open spec fn first_nul(bytes: Seq<u8>, n: int) -> bool {
+    0 <= n < bytes.len() && bytes[n] == 0 && forall|k: int| 0 <= k < n ==> bytes[k] != 0
+}
+
+/// Whether `actions` and `b` complete an `openat` of `a`, now that its path
+/// is copied in as `bytes`.
+pub open spec fn open_done_spec(a: KernelState, b: KernelState, dirfd: u64, flags: u64, bytes: Seq<u8>, actions: Seq<Action>) -> bool {
+    let nothing_else = b.pending() == Pending::Nothing && b.files() == a.files();
+    if forall|k: int| 0 <= k < bytes.len() ==> bytes[k] != 0 {
+        // No zero byte: a path too long, or a fault before its end.
+        let error = if bytes.len() >= PATH_MAX { ENAMETOOLONG } else { EFAULT };
+        actions == seq![Action::Return((-error) as i64)] && nothing_else
+    } else {
+        exists|n: int|
+            #[trigger] first_nul(bytes, n) && if n == 0 {
+                actions == seq![Action::Return((-ENOENT) as i64)] && nothing_else
+            } else {
+                &&& actions.len() == 1
+                &&& b.pending() == Pending::Nothing
+                &&& actions[0] matches Action::Return(r) && file::open_spec(
+                    a.fs(),
+                    a.files(),
+                    b.files(),
+                    a.cwd(),
+                    dirfd,
+                    bytes.take(n),
+                    flags,
+                    a.creds(),
+                    r,
+                )
+            }
     }
 }
 
@@ -373,8 +502,7 @@ pub open spec fn syscall_spec(a: KernelState, b: KernelState, number: u64, args:
     if number == SYS_WRITE {
         let fd = args[0] & 0xffff_ffff;
         let (address, len) = (args[1], args[2]);
-        if fd > 2 {
-            // Only file descriptors 0, 1, and 2, the terminal, are open.
+        if !writer(a, fd) {
             actions == seq![Action::Return((-EBADF) as i64)] && unchanged
         } else if !user_range(address, len) {
             actions == seq![Action::Return((-EFAULT) as i64)] && unchanged
@@ -388,7 +516,7 @@ pub open spec fn syscall_spec(a: KernelState, b: KernelState, number: u64, args:
     } else if number == SYS_WRITEV {
         let fd = args[0] & 0xffff_ffff;
         let (iov, count) = (args[1], args[2] & 0xffff_ffff);
-        if fd > 2 {
+        if !writer(a, fd) {
             actions == seq![Action::Return((-EBADF) as i64)] && unchanged
         } else if count > UIO_MAXIOV {
             // A negative `int` count is a large one here.
@@ -404,9 +532,9 @@ pub open spec fn syscall_spec(a: KernelState, b: KernelState, number: u64, args:
     } else if number == SYS_IOCTL {
         let fd = args[0] & 0xffff_ffff;
         let (request, arg) = (args[1] & 0xffff_ffff, args[2]);
-        if fd > 2 {
+        if !file::is_open(a.files(), fd) {
             actions == seq![Action::Return((-EBADF) as i64)] && unchanged
-        } else if request != TIOCGWINSZ {
+        } else if !file::console(a.fs(), file::open_file(a.files(), fd).ino as int) || request != TIOCGWINSZ {
             actions == seq![Action::Return((-ENOTTY) as i64)] && unchanged
         } else if !user_range(arg, 8) {
             actions == seq![Action::Return((-EFAULT) as i64)] && unchanged
@@ -470,6 +598,43 @@ pub open spec fn syscall_spec(a: KernelState, b: KernelState, number: u64, args:
         }
     } else if number == SYS_BRK || number == SYS_MMAP || number == SYS_MUNMAP {
         memory_spec(a, b, number, args, actions)
+    } else if number == SYS_OPENAT {
+        let path = args[1];
+        if path >= USER_LIMIT {
+            actions == seq![Action::Return((-EFAULT) as i64)] && unchanged
+        } else {
+            // The path, up to PATH_MAX bytes, but none past user space.
+            let asked = if USER_LIMIT - path < PATH_MAX { (USER_LIMIT - path) as u64 } else { PATH_MAX as u64 };
+            &&& actions == seq![Action::CopyFromUser { address: path, len: asked, to: Sink::Kernel }]
+            &&& b.pending() == Pending::OpenPath { dirfd: args[0] & 0xffff_ffff, flags: args[2] & 0xffff_ffff, asked }
+        }
+    } else if number == SYS_READ {
+        let fd = args[0] & 0xffff_ffff;
+        exists|start: ReadStart|
+            #[trigger] file::read_spec(a.fs(), a.files(), fd, args[1], args[2], start) && match start {
+                ReadStart::Return(v) => actions == seq![Action::Return(v)] && unchanged,
+                ReadStart::Copy { fd, offset, at, len } => {
+                    &&& actions == seq![Action::CopyFileToUser { address: args[1], at, len }]
+                    &&& b.pending() == Pending::Read { fd, offset, asked: len }
+                },
+            }
+    } else if number == SYS_CLOSE || number == SYS_DUP || number == SYS_DUP3 || number == SYS_FCNTL || number
+        == SYS_LSEEK {
+        let fd = args[0] & 0xffff_ffff;
+        let (fa, fb) = (a.files(), b.files());
+        &&& actions.len() == 1
+        &&& b.pending() == a.pending() && b.ids() == a.ids() && b.blocked() == a.blocked() && b.memory() == a.memory()
+        &&& actions[0] matches Action::Return(r) && if number == SYS_CLOSE {
+            file::close_spec(fa, fb, fd, r)
+        } else if number == SYS_DUP {
+            file::dup_spec(fa, fb, fd, r)
+        } else if number == SYS_DUP3 {
+            file::dup3_spec(fa, fb, fd, args[1] & 0xffff_ffff, args[2] & 0xffff_ffff, r)
+        } else if number == SYS_FCNTL {
+            file::fcntl_spec(fa, fb, fd, args[1] & 0xffff_ffff, args[2], r)
+        } else {
+            file::lseek_spec(a.fs(), fa, fb, fd, args[1] as i64, args[2] & 0xffff_ffff, r)
+        }
     } else {
         actions == seq![Action::Unimplemented(number), Action::Return((-ENOSYS) as i64)] && unchanged
     }
@@ -625,6 +790,11 @@ pub open spec fn copied_spec(a: KernelState, b: KernelState, len: u64, actions: 
                 &&& b.segments() == segments
             }
         },
+        Pending::Read { fd, offset, asked } => {
+            &&& actions.len() == 1
+            &&& b.pending() == Pending::Nothing
+            &&& actions[0] matches Action::Return(r) && file::read_done_spec(a.files(), b.files(), fd, offset, asked, len, r)
+        },
         // A copy nobody asked for changes nothing.
         _ => actions == Seq::<Action>::empty() && b.pending() == a.pending() && b.blocked() == a.blocked(),
     }
@@ -656,8 +826,26 @@ pub open spec fn copied_in_spec(a: KernelState, b: KernelState, bytes: Seq<u8>, 
                 },
             }
         },
+        Pending::OpenPath { dirfd, flags, .. } => open_done_spec(a, b, dirfd, flags, bytes, actions),
         _ => actions == Seq::<Action>::empty() && b.pending() == a.pending() && b.blocked() == a.blocked(),
     }
+}
+
+/// Whether `event`, with `a` waiting on what it was, may change the
+/// descriptors.
+pub open spec fn changes_files(a: KernelState, event: Event) -> bool {
+    match event {
+        Event::Syscall { number, .. } => number == SYS_CLOSE || number == SYS_DUP || number == SYS_DUP3 || number
+            == SYS_FCNTL || number == SYS_LSEEK,
+        Event::Copied { .. } => a.pending() is Read,
+        Event::CopiedIn { .. } => a.pending() is OpenPath,
+    }
+}
+
+/// Whether `b` has `a`'s file tree, initramfs length, and current
+/// directory, which no event changes yet.
+pub open spec fn same_tree(a: KernelState, b: KernelState) -> bool {
+    b.fs() == a.fs() && b.initramfs_len() == a.initramfs_len() && b.cwd() == a.cwd()
 }
 
 /// Carries out `event`. Every event leads somewhere: the function is total
@@ -667,6 +855,8 @@ pub fn step(state: &mut KernelState, event: Event) -> (actions: Vec<Action>)
         old(state).wf(),
     ensures
         final(state).wf(),
+        same_tree(*old(state), *final(state)),
+        !changes_files(*old(state), event) ==> final(state).files() == old(state).files(),
         match event {
             Event::Syscall { number, args } => syscall_spec(*old(state), *final(state), number, args, actions@),
             Event::Copied { len } => copied_spec(*old(state), *final(state), len, actions@),
@@ -685,6 +875,9 @@ fn syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> (actions: Ve
         old(state).wf(),
     ensures
         final(state).wf(),
+        same_tree(*old(state), *final(state)),
+        !(number == SYS_CLOSE || number == SYS_DUP || number == SYS_DUP3 || number == SYS_FCNTL || number == SYS_LSEEK)
+            ==> final(state).files() == old(state).files(),
         syscall_spec(*old(state), *final(state), number, args, actions@),
 {
     let mut actions = Vec::new();
@@ -692,7 +885,7 @@ fn syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> (actions: Ve
         let fd = args[0] & 0xffff_ffff;
         let address = args[1];
         let len = args[2];
-        if fd > 2 {
+        if !is_writer(&state.files, fd) {
             actions.push(Action::Return(-EBADF));
         } else if address > USER_LIMIT || len > USER_LIMIT - address {
             actions.push(Action::Return(-EFAULT));
@@ -707,7 +900,7 @@ fn syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> (actions: Ve
         let fd = args[0] & 0xffff_ffff;
         let iov = args[1];
         let count = args[2] & 0xffff_ffff;
-        if fd > 2 {
+        if !is_writer(&state.files, fd) {
             actions.push(Action::Return(-EBADF));
         } else if count > UIO_MAXIOV {
             actions.push(Action::Return(-EINVAL));
@@ -723,9 +916,19 @@ fn syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> (actions: Ve
         let fd = args[0] & 0xffff_ffff;
         let request = args[1] & 0xffff_ffff;
         let arg = args[2];
-        if fd > 2 {
+        let open = state.files.get(fd);
+        let console = match open {
+            Some(f) => {
+                proof {
+                    assert(state.files.file(state.files.fd(fd as int).unwrap().file as int) is Some);
+                }
+                is_console(&state.fs, f.ino)
+            },
+            None => false,
+        };
+        if open.is_none() {
             actions.push(Action::Return(-EBADF));
-        } else if request != TIOCGWINSZ {
+        } else if !console || request != TIOCGWINSZ {
             actions.push(Action::Return(-ENOTTY));
         } else if arg > USER_LIMIT - 8 {
             actions.push(Action::Return(-EFAULT));
@@ -812,6 +1015,43 @@ fn syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> (actions: Ve
         }
     } else if number == SYS_BRK || number == SYS_MMAP || number == SYS_MUNMAP {
         return memory_syscall(state, number, args);
+    } else if number == SYS_OPENAT {
+        let path = args[1];
+        if path >= USER_LIMIT {
+            actions.push(Action::Return(-EFAULT));
+        } else {
+            let asked = if USER_LIMIT - path < PATH_MAX as u64 { USER_LIMIT - path } else { PATH_MAX as u64 };
+            state.pending = Pending::OpenPath { dirfd: args[0] & 0xffff_ffff, flags: args[2] & 0xffff_ffff, asked };
+            actions.push(Action::CopyFromUser { address: path, len: asked, to: Sink::Kernel });
+        }
+    } else if number == SYS_READ {
+        let fd = args[0] & 0xffff_ffff;
+        let start = file::read(&state.fs, &state.files, fd, args[1], args[2], state.initramfs_len);
+        match start {
+            ReadStart::Return(v) => actions.push(Action::Return(v)),
+            ReadStart::Copy { fd, offset, at, len } => {
+                state.pending = Pending::Read { fd, offset, asked: len };
+                actions.push(Action::CopyFileToUser { address: args[1], at, len });
+            },
+        }
+        proof {
+            assert(file::read_spec(old(state).fs(), old(state).files(), fd, args[1], args[2], start));
+        }
+    } else if number == SYS_CLOSE || number == SYS_DUP || number == SYS_DUP3 || number == SYS_FCNTL || number
+        == SYS_LSEEK {
+        let fd = args[0] & 0xffff_ffff;
+        let r = if number == SYS_CLOSE {
+            file::close(&state.fs, &mut state.files, fd)
+        } else if number == SYS_DUP {
+            file::dup(&state.fs, &mut state.files, fd)
+        } else if number == SYS_DUP3 {
+            file::dup3(&state.fs, &mut state.files, fd, args[1] & 0xffff_ffff, args[2] & 0xffff_ffff)
+        } else if number == SYS_FCNTL {
+            file::fcntl(&state.fs, &mut state.files, fd, args[1] & 0xffff_ffff, args[2])
+        } else {
+            file::lseek(&state.fs, &mut state.files, fd, args[1] as i64, args[2] & 0xffff_ffff)
+        };
+        actions.push(Action::Return(r));
     } else {
         actions.push(Action::Unimplemented(number));
         actions.push(Action::Return(-ENOSYS));
@@ -821,6 +1061,32 @@ fn syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> (actions: Ve
         assert(actions@ =~= actions@);
     }
     actions
+}
+
+/// Whether descriptor `fd` is open for writing.
+fn is_writer(files: &Files, fd: u64) -> (r: bool)
+    requires
+        files.wf(),
+    ensures
+        r == (file::is_open(*files, fd) && file::writable(file::open_file(*files, fd).flags)),
+{
+    match files.get(fd) {
+        Some(f) => f.flags & 3 == 1 || f.flags & 3 == 2,
+        None => false,
+    }
+}
+
+/// Whether inode `ino` is the console.
+fn is_console(fs: &Fs, ino: usize) -> (r: bool)
+    requires
+        fs.wf(),
+        ino < fs.len(),
+    ensures
+        r == file::console(*fs, ino as int),
+{
+    let n = fs.get(ino);
+    matches!(n.kind, super::fs::Kind::CharDevice) && n.rdev_major == file::CONSOLE_MAJOR && n.rdev_minor
+        == file::CONSOLE_MINOR
 }
 
 /// A [`Action::ZeroFrame`] for each of `frames`, then a
@@ -862,6 +1128,8 @@ fn memory_syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> (acti
         number == SYS_BRK || number == SYS_MMAP || number == SYS_MUNMAP,
     ensures
         final(state).wf(),
+        same_tree(*old(state), *final(state)),
+        final(state).files() == old(state).files(),
         memory_spec(*old(state), *final(state), number, args, actions@),
 {
     let mut actions = Vec::new();
@@ -1052,6 +1320,8 @@ fn start_writev(state: &mut KernelState, bytes: &[u8], count: u64) -> (actions: 
         bytes@.len() >= 16 * count,
     ensures
         final(state).wf(),
+        same_tree(*old(state), *final(state)),
+        final(state).files() == old(state).files(),
         writev_started(*old(state), *final(state), bytes@, count as int, actions@),
 {
     let mut actions = Vec::new();
@@ -1173,6 +1443,8 @@ fn copied(state: &mut KernelState, len: u64) -> (actions: Vec<Action>)
         old(state).wf(),
     ensures
         final(state).wf(),
+        same_tree(*old(state), *final(state)),
+        !(old(state).pending() is Read) ==> final(state).files() == old(state).files(),
         copied_spec(*old(state), *final(state), len, actions@),
 {
     let mut actions = Vec::new();
@@ -1209,6 +1481,11 @@ fn copied(state: &mut KernelState, len: u64) -> (actions: Vec<Action>)
                 actions.push(Action::CopyFromUser { address: following.0, len: following.1, to: Sink::Console });
             }
         },
+        Pending::Read { fd, offset, asked } => {
+            state.pending = Pending::Nothing;
+            let r = file::read_done(&state.fs, &mut state.files, fd, offset, asked, len);
+            actions.push(Action::Return(r));
+        },
         _ => {},
     }
     proof {
@@ -1217,14 +1494,84 @@ fn copied(state: &mut KernelState, len: u64) -> (actions: Vec<Action>)
     actions
 }
 
+/// Completes an `openat` whose path was copied in as `bytes`.
+fn open_done(state: &mut KernelState, dirfd: u64, flags: u64, bytes: &[u8]) -> (actions: Vec<Action>)
+    requires
+        old(state).wf(),
+        old(state).pending() == Pending::Nothing,
+    ensures
+        final(state).wf(),
+        same_tree(*old(state), *final(state)),
+        open_done_spec(*old(state), *final(state), dirfd, flags, bytes@, actions@),
+{
+    let mut actions = Vec::new();
+    let mut n: usize = 0;
+    while n < bytes.len() && bytes[n] != 0
+        invariant
+            n <= bytes@.len(),
+            forall|k: int| 0 <= k < n ==> bytes@[k] != 0,
+        decreases bytes@.len() - n,
+    {
+        n += 1;
+    }
+    if n == bytes.len() {
+        let error = if bytes.len() >= PATH_MAX { ENAMETOOLONG } else { EFAULT };
+        actions.push(Action::Return(-error));
+        return actions;
+    }
+    proof {
+        assert(first_nul(bytes@, n as int));
+    }
+    if n == 0 {
+        actions.push(Action::Return(-ENOENT));
+        return actions;
+    }
+    let creds = Creds { uid: state.euid, gid: state.egid };
+    let path = slice_prefix(bytes, n);
+    let r = file::open(&state.fs, &mut state.files, state.cwd, dirfd, path.as_slice(), flags, creds);
+    actions.push(Action::Return(r));
+    proof {
+        assert(path@ == bytes@.take(n as int));
+    }
+    actions
+}
+
+/// The first `n` bytes of `bytes`.
+fn slice_prefix(bytes: &[u8], n: usize) -> (r: Vec<u8>)
+    requires
+        n <= bytes@.len(),
+    ensures
+        r@ == bytes@.take(n as int),
+{
+    let mut r = Vec::new();
+    let mut i: usize = 0;
+    while i < n
+        invariant
+            i <= n <= bytes@.len(),
+            r@ == bytes@.take(i as int),
+        decreases n - i,
+    {
+        r.push(bytes[i]);
+        i += 1;
+        assert(r@ =~= bytes@.take(i as int));
+    }
+    r
+}
+
 fn copied_in(state: &mut KernelState, bytes: &[u8]) -> (actions: Vec<Action>)
     requires
         old(state).wf(),
     ensures
         final(state).wf(),
+        same_tree(*old(state), *final(state)),
+        !(old(state).pending() is OpenPath) ==> final(state).files() == old(state).files(),
         copied_in_spec(*old(state), *final(state), bytes@, actions@),
 {
     let mut actions = Vec::new();
+    if let Pending::OpenPath { dirfd, flags, .. } = state.pending {
+        state.pending = Pending::Nothing;
+        return open_done(state, dirfd, flags, bytes);
+    }
     if let Pending::WritevSegments { count } = state.pending {
         state.pending = Pending::Nothing;
         if (bytes.len() as u64) < 16 * count {
@@ -1269,11 +1616,26 @@ fn copied_in(state: &mut KernelState, bytes: &[u8]) -> (actions: Vec<Action>)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::frames::FrameAllocator;
+    use crate::core::{frames::FrameAllocator, fs};
+    use alloc::vec;
 
-    /// A process with no memory mapped, and room for 32 frames.
+    /// A process with no memory mapped, room for 32 frames, and a file tree
+    /// with the console, a file, and a directory.
     fn state() -> KernelState {
-        KernelState::new(Memory::new(FrameAllocator::new(0x80000, 32), 0x56_2000).unwrap())
+        state_with(FrameAllocator::new(0x80000, 32))
+    }
+
+    /// The same, with `frames`.
+    fn state_with(frames: FrameAllocator) -> KernelState {
+        let archive = crate::core::cpio::tests::archive(&[
+            ("dev", 0o040755, b""),
+            ("dev/console", 0o020600, b""),
+            ("etc", 0o040755, b""),
+            ("etc/passwd", 0o100644, b"root:x:0:0:root:/root:/bin/sh\n"),
+        ]);
+        let fs = Fs::from_archive(&archive).unwrap();
+        let memory = Memory::new(frames, 0x56_2000).unwrap();
+        KernelState::new(memory, fs, archive.len())
     }
 
     fn syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> Vec<Action> {
@@ -1738,7 +2100,7 @@ mod tests {
     fn mapping_and_unmapping_in_a_loop_does_not_grow_the_tables() {
         // Room for 2 MiB of pages and their tables.
         let frames = FrameAllocator::new(0x80000, 600);
-        let mut state = KernelState::new(Memory::new(frames, 0x56_2000).unwrap());
+        let mut state = state_with(frames);
         let rw = PROT_READ | PROT_WRITE;
         let anon = MAP_PRIVATE | MAP_ANONYMOUS;
         let mut counts = Vec::new();
@@ -1883,6 +2245,272 @@ mod tests {
         assert_eq!(
             failed,
             Some(crate::core::memory::MAX_RESERVATIONS as u64 - 1)
+        );
+    }
+
+    /// Opens `path` with `flags`, copying in the path, and returns the
+    /// result.
+    fn open(state: &mut KernelState, path: &[u8], flags: u64) -> i64 {
+        let actions = syscall(state, SYS_OPENAT, [AT_FDCWD, 0x1000, flags, 0, 0, 0]);
+        assert_eq!(
+            actions,
+            [Action::CopyFromUser {
+                address: 0x1000,
+                len: PATH_MAX as u64,
+                to: Sink::Kernel
+            }]
+        );
+        let mut bytes = path.to_vec();
+        bytes.push(0);
+        match step(state, Event::CopiedIn { bytes }).as_slice() {
+            [Action::Return(r)] => *r,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn init_has_the_console_on_descriptors_0_to_2() {
+        let mut state = state();
+        for fd in 0..3 {
+            assert_eq!(
+                syscall(&mut state, SYS_FCNTL, [fd, file::F_GETFL, 0, 0, 0, 0]),
+                [Action::Return((file::O_RDWR | file::O_LARGEFILE) as i64)]
+            );
+        }
+        assert_eq!(
+            syscall(&mut state, SYS_FCNTL, [3, file::F_GETFL, 0, 0, 0, 0]),
+            [Action::Return(-EBADF)]
+        );
+    }
+
+    #[test]
+    fn open_read_seek_and_close_a_file() {
+        let mut state = state();
+        let fd = open(&mut state, b"/etc/passwd", file::O_RDONLY);
+        assert_eq!(fd, 3);
+        let Action::CopyFileToUser { address, at, len } =
+            syscall(&mut state, SYS_READ, [3, 0x2000, 10, 0, 0, 0])[0]
+        else {
+            panic!()
+        };
+        assert_eq!((address, len), (0x2000, 10));
+        // A short copy: the offset moves by what was copied.
+        assert_eq!(
+            step(&mut state, Event::Copied { len: 4 }),
+            [Action::Return(4)]
+        );
+        let Action::CopyFileToUser { at: next, len, .. } =
+            syscall(&mut state, SYS_READ, [3, 0x2000, 100, 0, 0, 0])[0]
+        else {
+            panic!()
+        };
+        // The rest of the 30-byte file, from byte 4.
+        assert_eq!((next, len), (at + 4, 26));
+        assert_eq!(
+            step(&mut state, Event::Copied { len: 26 }),
+            [Action::Return(26)]
+        );
+        assert_eq!(
+            syscall(&mut state, SYS_READ, [3, 0x2000, 100, 0, 0, 0]),
+            [Action::Return(0)]
+        );
+        assert_eq!(
+            syscall(
+                &mut state,
+                SYS_LSEEK,
+                [3, (-5i64) as u64, file::SEEK_END, 0, 0, 0]
+            ),
+            [Action::Return(25)]
+        );
+        assert_eq!(
+            syscall(
+                &mut state,
+                SYS_LSEEK,
+                [3, (-26i64) as u64, file::SEEK_CUR, 0, 0, 0]
+            ),
+            [Action::Return(-EINVAL)]
+        );
+        assert_eq!(
+            syscall(&mut state, SYS_LSEEK, [1, 0, file::SEEK_SET, 0, 0, 0]),
+            [Action::Return(-file::ESPIPE)]
+        );
+        // Not open for writing, and not a terminal.
+        assert_eq!(
+            syscall(&mut state, SYS_WRITE, [3, 0x2000, 1, 0, 0, 0]),
+            [Action::Return(-EBADF)]
+        );
+        assert_eq!(
+            syscall(&mut state, SYS_IOCTL, [3, TIOCGWINSZ, 0x2000, 0, 0, 0]),
+            [Action::Return(-ENOTTY)]
+        );
+        assert_eq!(
+            syscall(&mut state, SYS_CLOSE, [3, 0, 0, 0, 0, 0]),
+            [Action::Return(0)]
+        );
+        assert_eq!(
+            syscall(&mut state, SYS_CLOSE, [3, 0, 0, 0, 0, 0]),
+            [Action::Return(-EBADF)]
+        );
+    }
+
+    #[test]
+    fn open_refuses_as_linux_does() {
+        let mut state = state();
+        assert_eq!(open(&mut state, b"/etc/nope", file::O_RDONLY), -ENOENT);
+        assert_eq!(open(&mut state, b"", file::O_RDONLY), -ENOENT);
+        assert_eq!(
+            open(&mut state, b"/etc/passwd", file::O_WRONLY),
+            -file::EROFS
+        );
+        assert_eq!(open(&mut state, b"/etc", file::O_RDWR), -file::EISDIR);
+        assert_eq!(
+            open(
+                &mut state,
+                b"/etc/passwd",
+                file::O_RDONLY | file::O_DIRECTORY
+            ),
+            -fs::ENOTDIR
+        );
+        assert_eq!(
+            open(&mut state, b"/etc/passwd", file::O_CREAT | file::O_EXCL),
+            -file::EEXIST
+        );
+        assert_eq!(open(&mut state, b"/etc/new", file::O_CREAT), -file::EROFS);
+        // A directory opens for reading, but reads give EISDIR.
+        let dir = open(&mut state, b"/etc", file::O_RDONLY);
+        assert_eq!(
+            syscall(&mut state, SYS_READ, [dir as u64, 0x2000, 1, 0, 0, 0]),
+            [Action::Return(-file::EISDIR)]
+        );
+        // The path: a fault before its end, or no end within PATH_MAX.
+        syscall(&mut state, SYS_OPENAT, [AT_FDCWD, 0x1000, 0, 0, 0, 0]);
+        assert_eq!(
+            step(
+                &mut state,
+                Event::CopiedIn {
+                    bytes: b"/etc".to_vec()
+                }
+            ),
+            [Action::Return(-EFAULT)]
+        );
+        syscall(&mut state, SYS_OPENAT, [AT_FDCWD, 0x1000, 0, 0, 0, 0]);
+        assert_eq!(
+            step(
+                &mut state,
+                Event::CopiedIn {
+                    bytes: vec![b'a'; PATH_MAX]
+                }
+            ),
+            [Action::Return(-ENAMETOOLONG)]
+        );
+        assert_eq!(
+            syscall(&mut state, SYS_OPENAT, [AT_FDCWD, USER_LIMIT, 0, 0, 0, 0]),
+            [Action::Return(-EFAULT)]
+        );
+    }
+
+    #[test]
+    fn open_relative_to_a_directory_descriptor() {
+        let mut state = state();
+        let etc = open(&mut state, b"/etc", file::O_RDONLY | file::O_DIRECTORY) as u64;
+        syscall(&mut state, SYS_OPENAT, [etc, 0x1000, 0, 0, 0, 0]);
+        assert_eq!(
+            step(
+                &mut state,
+                Event::CopiedIn {
+                    bytes: b"passwd\0".to_vec()
+                }
+            ),
+            [Action::Return(4)]
+        );
+        // A descriptor that is not a directory, or not open.
+        syscall(&mut state, SYS_OPENAT, [4, 0x1000, 0, 0, 0, 0]);
+        assert_eq!(
+            step(
+                &mut state,
+                Event::CopiedIn {
+                    bytes: b"x\0".to_vec()
+                }
+            ),
+            [Action::Return(-fs::ENOTDIR)]
+        );
+        syscall(&mut state, SYS_OPENAT, [9, 0x1000, 0, 0, 0, 0]);
+        assert_eq!(
+            step(
+                &mut state,
+                Event::CopiedIn {
+                    bytes: b"x\0".to_vec()
+                }
+            ),
+            [Action::Return(-EBADF)]
+        );
+    }
+
+    #[test]
+    fn dup_dup3_and_fcntl_share_the_open_file() {
+        let mut state = state();
+        let fd = open(&mut state, b"/etc/passwd", file::O_RDONLY | file::O_CLOEXEC) as u64;
+        assert_eq!(
+            syscall(&mut state, SYS_FCNTL, [fd, file::F_GETFD, 0, 0, 0, 0]),
+            [Action::Return(1)]
+        );
+        assert_eq!(
+            syscall(&mut state, SYS_DUP, [fd, 0, 0, 0, 0, 0]),
+            [Action::Return(4)]
+        );
+        assert_eq!(
+            syscall(&mut state, SYS_FCNTL, [4, file::F_GETFD, 0, 0, 0, 0]),
+            [Action::Return(0)]
+        );
+        assert_eq!(
+            syscall(
+                &mut state,
+                SYS_FCNTL,
+                [fd, file::F_DUPFD_CLOEXEC, 10, 0, 0, 0]
+            ),
+            [Action::Return(10)]
+        );
+        // dup3 onto the console's descriptor 1 replaces it; its offset is
+        // the file's.
+        assert_eq!(
+            syscall(&mut state, SYS_DUP3, [fd, 1, 0, 0, 0, 0]),
+            [Action::Return(1)]
+        );
+        syscall(&mut state, SYS_LSEEK, [fd, 7, file::SEEK_SET, 0, 0, 0]);
+        assert_eq!(
+            syscall(&mut state, SYS_LSEEK, [1, 0, file::SEEK_CUR, 0, 0, 0]),
+            [Action::Return(7)]
+        );
+        assert_eq!(
+            syscall(&mut state, SYS_DUP3, [fd, fd, 0, 0, 0, 0]),
+            [Action::Return(-EINVAL)]
+        );
+        assert_eq!(
+            syscall(&mut state, SYS_DUP3, [fd, 5, 1, 0, 0, 0]),
+            [Action::Return(-EINVAL)]
+        );
+        assert_eq!(
+            syscall(&mut state, SYS_DUP3, [fd, MAX_FDS as u64, 0, 0, 0, 0]),
+            [Action::Return(-EBADF)]
+        );
+        // F_SETFL changes O_APPEND and O_NONBLOCK, and nothing else.
+        syscall(
+            &mut state,
+            SYS_FCNTL,
+            [
+                fd,
+                file::F_SETFL,
+                file::O_NONBLOCK | file::O_WRONLY,
+                0,
+                0,
+                0,
+            ],
+        );
+        assert_eq!(
+            syscall(&mut state, SYS_FCNTL, [fd, file::F_GETFL, 0, 0, 0, 0]),
+            [Action::Return(
+                (file::O_NONBLOCK | file::O_LARGEFILE) as i64
+            )]
         );
     }
 }
