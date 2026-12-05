@@ -131,10 +131,16 @@ Prove that the MMU's four-level walk over the descriptors the HAL writes to the 
 
 ### Step 4e: the current directory and symlinks: BusyBox `pwd`
 
-- **Delivers:** `getcwd`, `chdir`, `readlinkat`, and `faccessat`.
-- **Proofs:** `getcwd` returns a path whose components lead from the root to the current directory, entry by entry. `chdir` changes the current directory only to a directory that path resolution reaches. `readlinkat` returns a symlink's target, cut to the buffer's size.
+- **Delivers:** `getcwd`, `chdir`, `readlinkat`, and `faccessat`; `Fs::path_of`, a directory's path, found by walking up through its parents.
+- **Proofs:**
+  - `getcwd` returns `/`, or `/` and the names that lead from the root to the current directory, separated by `/`; the path's components (step 4a's `components`) are exactly those names, and each is the entry of the directory the one before found (`Fs::leads`). `ENAMETOOLONG` past `PATH_MAX`, `ERANGE` for a smaller buffer, and `EFAULT` for a short copy. The walk up ends because each parent is one level shallower.
+  - `chdir` copies in its path, as `openat` does, and changes the current directory only to a directory that path resolution reaches and that grants search permission: `ENOTDIR` and `EACCES` otherwise, leaving it. No other event changes the current directory.
+  - `readlinkat` returns `EINVAL` for a size of 0 or a negative one, before its path; then, not following a final symlink, a symlink's target, cut to the size; otherwise `ENOENT` for an empty path and `EINVAL` for another.
+  - `faccessat` returns `EINVAL` for a mode bit other than `R_OK`, `W_OK`, and `X_OK`; then checks with the real user and group IDs, as Linux does: 0 for `F_OK`, `EROFS` to write anything but a device, as the tree is read-only, and `EACCES` unless the mode bits allow.
+  - A directory entry names every inode but the root (`Fs::named_all`). It is a predicate of its own, beside `Fs::wf`: inside `Fs::wf`, its quantifier made path resolution's proof exceed Verus's resource limit, even at eight times the default.
 - **Boot tests:** with `init=/bin/pwd`, the output is `/`. With `init=/bin/ls -l /bin`, each applet's symlink shows `-> busybox`.
-- **Manual check:** run `just kernel-run init=/bin/ls -l /bin`. It lists `busybox` and its symlinks, then the exit line.
+- **Checks:** unit tests change directory and read the path back, read a symlink into a buffer too small, check each error, and check `faccessat` after `setuid`. As controls, writing `getcwd`'s names in reverse, skipping `chdir`'s permission check, checking `faccessat` with the effective IDs, or ignoring `readlinkat`'s size, makes Verus reject the code.
+- **Manual check:** run `just kernel-run init=/bin/ls -l /bin`. It lists `busybox` and its symlinks, each `-> busybox`, then the exit line.
 
 ### Step 5: terminal input: interrupts, line discipline, blocking
 
@@ -178,7 +184,7 @@ Prove that the MMU's four-level walk over the descriptors the HAL writes to the 
 | 4b: the initramfs | done |
 | 4c: file descriptors, `open`, `read` | done |
 | 4d: metadata and directories | done |
-| 4e: the current directory and symlinks | not started |
+| 4e: the current directory and symlinks | done |
 | 5: terminal input | not started |
 | 6: processes | not started |
 | 7: interactive shell | not started |
