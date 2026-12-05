@@ -12,6 +12,7 @@ pub mod cmdline;
 pub mod cpio;
 pub mod dtb;
 pub mod elf;
+pub mod files;
 pub mod frames;
 pub mod fs;
 pub mod kernel;
