@@ -48,6 +48,10 @@ pub const SYS_WRITEV: u64 = 66;
 pub const SYS_EXIT: u64 = 93;
 pub const SYS_EXIT_GROUP: u64 = 94;
 pub const SYS_SET_TID_ADDRESS: u64 = 96;
+pub const SYS_UNAME: u64 = 160;
+pub const SYS_GETPID: u64 = 172;
+pub const SYS_GETPPID: u64 = 173;
+pub const SYS_GETTID: u64 = 178;
 pub const SYS_RT_SIGPROCMASK: u64 = 135;
 pub const SYS_SETGID: u64 = 144;
 pub const SYS_SETUID: u64 = 146;
@@ -185,9 +189,9 @@ pub enum Pending {
     /// `next` is being copied from offset `off`, and the segments before it
     /// were written, `done` bytes.
     WritevData { next: usize, off: u64, done: u64 },
-    /// An `ioctl` writing a terminal's settings or window size, `size`
-    /// bytes.
-    IoctlOut { size: u64 },
+    /// An `ioctl` writing a terminal's settings or window size, or a
+    /// `uname` writing its record: `size` bytes, after which it returns 0.
+    Fill { size: u64 },
     /// An `ioctl` reading new settings, which flush input if `flush`.
     TermiosIn { flush: bool },
     /// An `ioctl` reading a new window size.
@@ -874,6 +878,81 @@ pub open spec fn input_spec(a: KernelState, b: KernelState, bytes: Seq<u8>, acti
     }
 }
 
+/// The length of each field of `struct utsname`, and their number.
+pub const UTS_FIELD: usize = 65;
+pub const UTS_FIELDS: usize = 6;
+
+/// A field of `struct utsname`: `text`, then zero bytes to its length.
+pub open spec fn uts_field(text: Seq<u8>) -> Seq<u8> {
+    text + Seq::new((UTS_FIELD - text.len()) as nat, |i: int| 0u8)
+}
+
+/// What `uname` reports, as `struct utsname`: the system `Linux`, so that
+/// programs take the kernel for one; node name `(none)`, Linux's default
+/// before one is set; release `6.12.0-toykernel`; version `#1`; machine
+/// `aarch64`; and domain name `(none)`.
+pub open spec fn utsname_bytes() -> Seq<u8> {
+    uts_field(seq![0x4cu8, 0x69, 0x6e, 0x75, 0x78]) + uts_field(seq![0x28u8, 0x6e, 0x6f, 0x6e, 0x65, 0x29]) + uts_field(
+        seq![0x36u8, 0x2e, 0x31, 0x32, 0x2e, 0x30, 0x2d, 0x74, 0x6f, 0x79, 0x6b, 0x65, 0x72, 0x6e, 0x65, 0x6c],
+    ) + uts_field(seq![0x23u8, 0x31]) + uts_field(seq![0x61u8, 0x61, 0x72, 0x63, 0x68, 0x36, 0x34]) + uts_field(
+        seq![0x28u8, 0x6e, 0x6f, 0x6e, 0x65, 0x29],
+    )
+}
+
+/// Appends [`uts_field`] of `text` to `out`.
+fn push_uts_field(out: &mut Vec<u8>, text: &[u8])
+    requires
+        text@.len() <= UTS_FIELD,
+    ensures
+        final(out)@ == old(out)@ + uts_field(text@),
+{
+    let ghost start = out@;
+    let mut i: usize = 0;
+    while i < UTS_FIELD
+        invariant
+            i <= UTS_FIELD,
+            text@.len() <= UTS_FIELD,
+            out@ == start + uts_field(text@).take(i as int),
+        decreases UTS_FIELD - i,
+    {
+        out.push(if i < text.len() { text[i] } else { 0 });
+        i += 1;
+        assert(out@ =~= start + uts_field(text@).take(i as int));
+    }
+    assert(uts_field(text@).take(UTS_FIELD as int) =~= uts_field(text@));
+}
+
+/// [`utsname_bytes`], computed.
+fn utsname() -> (r: Vec<u8>)
+    ensures
+        r@ == utsname_bytes(),
+        r@.len() == UTS_FIELD * UTS_FIELDS,
+{
+    // `Linux`, `(none)`, `6.12.0-toykernel`, `#1`, and `aarch64`, as arrays,
+    // whose bytes Verus sees.
+    let linux = [0x4cu8, 0x69, 0x6e, 0x75, 0x78];
+    let none = [0x28u8, 0x6e, 0x6f, 0x6e, 0x65, 0x29];
+    let release = [0x36u8, 0x2e, 0x31, 0x32, 0x2e, 0x30, 0x2d, 0x74, 0x6f, 0x79, 0x6b, 0x65, 0x72, 0x6e, 0x65, 0x6c];
+    let version = [0x23u8, 0x31];
+    let machine = [0x61u8, 0x61, 0x72, 0x63, 0x68, 0x36, 0x34];
+    let mut r = Vec::new();
+    push_uts_field(&mut r, &linux);
+    push_uts_field(&mut r, &none);
+    push_uts_field(&mut r, &release);
+    push_uts_field(&mut r, &version);
+    push_uts_field(&mut r, &machine);
+    push_uts_field(&mut r, &none);
+    proof {
+        assert(linux@ =~= seq![0x4cu8, 0x69, 0x6e, 0x75, 0x78]);
+        assert(none@ =~= seq![0x28u8, 0x6e, 0x6f, 0x6e, 0x65, 0x29]);
+        assert(release@ =~= seq![0x36u8, 0x2e, 0x31, 0x32, 0x2e, 0x30, 0x2d, 0x74, 0x6f, 0x79, 0x6b, 0x65, 0x72, 0x6e, 0x65, 0x6c]);
+        assert(version@ =~= seq![0x23u8, 0x31]);
+        assert(machine@ =~= seq![0x61u8, 0x61, 0x72, 0x63, 0x68, 0x36, 0x34]);
+        assert(r@ =~= utsname_bytes());
+    }
+    r
+}
+
 /// What a syscall does when no copy is pending, as Linux defines it.
 pub open spec fn syscall_spec(a: KernelState, b: KernelState, number: u64, args: [u64; 6], actions: Seq<Action>) -> bool {
     let unchanged = b.pending() == a.pending() && b.ids() == a.ids() && b.blocked() == a.blocked() && b.memory() == a.memory();
@@ -930,7 +1009,7 @@ pub open spec fn syscall_spec(a: KernelState, b: KernelState, number: u64, args:
             };
             &&& actions.len() == 1
             &&& actions[0] matches Action::CopyToUser { address, bytes } && address == arg && bytes@ == out
-            &&& b.pending() == Pending::IoctlOut { size }
+            &&& b.pending() == Pending::Fill { size }
         } else {
             &&& actions == seq![Action::CopyFromUser { address: arg, len: size, to: Sink::Kernel }]
             &&& b.pending() == if request == TIOCSWINSZ {
@@ -942,9 +1021,21 @@ pub open spec fn syscall_spec(a: KernelState, b: KernelState, number: u64, args:
     } else if number == SYS_EXIT || number == SYS_EXIT_GROUP {
         // The status is the low byte of the `int` argument.
         actions == seq![Action::Exit((args[0] & 0xff) as u8)] && unchanged
-    } else if number == SYS_SET_TID_ADDRESS {
-        // The process's thread ID: 1, the first process.
+    } else if number == SYS_SET_TID_ADDRESS || number == SYS_GETPID || number == SYS_GETTID {
+        // The one process's ID, and its thread's: 1, the first process.
         actions == seq![Action::Return(1)] && unchanged
+    } else if number == SYS_GETPPID {
+        // The first process's parent: none, which Linux reports as 0.
+        actions == seq![Action::Return(0)] && unchanged
+    } else if number == SYS_UNAME {
+        let buf = args[0];
+        if !user_range(buf, (UTS_FIELD * UTS_FIELDS) as u64) {
+            actions == seq![Action::Return((-EFAULT) as i64)] && unchanged
+        } else {
+            &&& actions.len() == 1
+            &&& actions[0] matches Action::CopyToUser { address, bytes } && address == buf && bytes@ == utsname_bytes()
+            &&& b.pending() == Pending::Fill { size: (UTS_FIELD * UTS_FIELDS) as u64 }
+        }
     } else if number == SYS_GETUID {
         actions == seq![Action::Return(a.ids().0 as i64)] && unchanged
     } else if number == SYS_GETEUID {
@@ -1243,7 +1334,7 @@ pub open spec fn copied_spec(a: KernelState, b: KernelState, len: u64, actions: 
             &&& actions == seq![Action::Return(if len < 8 { (-EFAULT) as i64 } else { 0 })]
             &&& b.pending() == Pending::Nothing
         },
-        Pending::IoctlOut { size } => {
+        Pending::Fill { size } => {
             &&& actions == seq![Action::Return(if len < size { (-EFAULT) as i64 } else { 0 })]
             &&& b.pending() == Pending::Nothing
         },
@@ -1549,7 +1640,7 @@ fn syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> (actions: Ve
             } else {
                 tty::winsize_to_bytes(state.tty.get_winsize())
             };
-            state.pending = Pending::IoctlOut { size };
+            state.pending = Pending::Fill { size };
             actions.push(Action::CopyToUser { address: arg, bytes });
         } else {
             state.pending = if request == TIOCSWINSZ {
@@ -1565,8 +1656,19 @@ fn syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> (actions: Ve
             assert(status & 0xff <= 0xff) by (bit_vector);
         }
         actions.push(Action::Exit((args[0] & 0xff) as u8));
-    } else if number == SYS_SET_TID_ADDRESS {
+    } else if number == SYS_SET_TID_ADDRESS || number == SYS_GETPID || number == SYS_GETTID {
         actions.push(Action::Return(1));
+    } else if number == SYS_GETPPID {
+        actions.push(Action::Return(0));
+    } else if number == SYS_UNAME {
+        let buf = args[0];
+        let size = (UTS_FIELD * UTS_FIELDS) as u64;
+        if buf > USER_LIMIT - size {
+            actions.push(Action::Return(-EFAULT));
+        } else {
+            state.pending = Pending::Fill { size };
+            actions.push(Action::CopyToUser { address: buf, bytes: utsname() });
+        }
     } else if number == SYS_GETUID {
         actions.push(Action::Return(state.uid as i64));
     } else if number == SYS_GETEUID {
@@ -2167,7 +2269,7 @@ fn copied(state: &mut KernelState, len: u64) -> (actions: Vec<Action>)
             state.pending = Pending::Nothing;
             actions.push(Action::Return(if len < 8 { -EFAULT } else { 0 }));
         },
-        Pending::IoctlOut { size } => {
+        Pending::Fill { size } => {
             state.pending = Pending::Nothing;
             actions.push(Action::Return(if len < size { -EFAULT } else { 0 }));
         },
@@ -4341,6 +4443,37 @@ mod tests {
                 address: 0x7000,
                 bytes: b"ok\n".to_vec()
             }]
+        );
+    }
+
+    #[test]
+    fn uname_reports_linux_and_the_process_ids_are_the_first_process() {
+        let mut state = state();
+        assert_eq!(syscall(&mut state, SYS_GETPID, [0; 6]), [Action::Return(1)]);
+        assert_eq!(syscall(&mut state, SYS_GETTID, [0; 6]), [Action::Return(1)]);
+        assert_eq!(
+            syscall(&mut state, SYS_GETPPID, [0; 6]),
+            [Action::Return(0)]
+        );
+        let Action::CopyToUser { address, bytes } =
+            &syscall(&mut state, SYS_UNAME, [0x8000, 0, 0, 0, 0, 0])[0]
+        else {
+            panic!()
+        };
+        assert_eq!((*address, bytes.len()), (0x8000, 390));
+        let field = |k: usize| {
+            let f = &bytes[65 * k..65 * (k + 1)];
+            &f[..f.iter().position(|&b| b == 0).unwrap()]
+        };
+        assert_eq!(field(0), b"Linux");
+        assert_eq!(field(4), b"aarch64");
+        assert_eq!(
+            step(&mut state, Event::Copied { len: 390 }),
+            [Action::Return(0)]
+        );
+        assert_eq!(
+            syscall(&mut state, SYS_UNAME, [USER_LIMIT - 1, 0, 0, 0, 0, 0]),
+            [Action::Return(-EFAULT)]
         );
     }
 }
