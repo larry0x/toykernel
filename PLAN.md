@@ -144,7 +144,7 @@ Prove that the MMU's four-level walk over the descriptors the HAL writes to the 
 
 ### Step 5a: the terminal's core: line discipline and termios
 
-- **Delivers:** `Tty`, the line discipline in canonical mode, as Linux's `n_tty`: carriage return read as newline, echo (control characters as `^X`), erase with the erase character (DEL by default; a tab erased back to the column where it began, taking the line to begin at column 0), kill (`^U`, erased on the screen only with `ECHOK`, `ECHOKE`, and `ECHOE`), end of file (`^D`), newline, and output processing of the echo (newline written as carriage return and newline); within Linux's 4,096-byte buffer. The console's `Tty` in the kernel's state, with the termios `ioctl`s: `TCGETS`, `TCSETS`, `TCSETSW`, `TCSETSF` (which also flushes input), `TIOCGWINSZ`, and `TIOCSWINSZ`. No interrupt delivers input yet: step 5b does.
+- **Delivers:** `Tty`, the line discipline in canonical mode, as Linux's `n_tty`: carriage return read as newline, echo (control characters as `^X`), erase with the erase character (DEL by default; a tab erased back to the column where it began, taking the line to begin at column 0 until step 5b tracks it), kill (`^U`, erased on the screen only with `ECHOK`, `ECHOKE`, and `ECHOE`), end of file (`^D`), newline, and output processing of the echo (newline written as carriage return and newline); within Linux's 4,096-byte buffer. The console's `Tty` in the kernel's state, with the termios `ioctl`s: `TCGETS`, `TCSETS`, `TCSETSW`, `TCSETSF` (which also flushes input), `TIOCGWINSZ`, and `TIOCSWINSZ`. No interrupt delivers input yet: step 5b does.
 - **Linux's behaviour, where the earlier plan differed:** only the erase character erases. `0x08` erases only if a program sets it as the erase character; by default it is an ordinary byte, echoed `^H`.
 - **Proofs:**
   - `cook` specifies exactly what each typed byte does to the line being edited and the completed lines, and what it echoes; `Tty::input` follows it, and `Tty::read` takes the start of the oldest completed line, up to the bytes asked: at most one line. An empty completed line is an end of file: it gives no byte.
@@ -154,7 +154,17 @@ Prove that the MMU's four-level walk over the descriptors the HAL writes to the 
   - `TCGETS` and `TIOCGWINSZ` write aarch64's `struct termios` and `struct winsize`; the setting `ioctl`s decode them, proven to give back the bytes decoded. Any other request, or another file, is `ENOTTY`. Only these `ioctl`s change the terminal.
 - **Checks:** unit tests type lines, erase and kill them (a control character's two columns erased as two), end a file, read a line in pieces, fill the buffer, and set the settings and window size through `ioctl`. As controls, a partial read that keeps the whole line, an erase that takes nothing back, a newline that completes the line without itself, decoding `c_lflag` from the wrong offset, or `TCSETSF` not flushing, makes Verus reject the code. The specification also caught a bug before any test ran: `IGNCR` was checked after the carriage return had been mapped to a newline.
 
-### Step 5b: terminal input: interrupts and blocking
+### Step 5b: console output through the terminal
+
+- **Delivers:** output processing in `Tty`, as Linux's `do_output_char` does with `OPOST`: `ONLCR`, `OCRNL`, `ONOCR`, `ONLRET`, `OLCUC`, tab stops, backspace, and `IUTF8` continuation bytes; the output column, and the column where the input line began, which a typed byte sets as Linux's `echo_set_canon_col` does. The echo goes through it, and so do programs' writes: `write` and `writev` to the console copy their bytes into the core, up to 4,096 at a time, and a new action, `Console`, hands the processed bytes to the HAL, which sends them as they are. Control characters include 0x80 to 0x9f, as Linux's `iscntrl` has them.
+- **Proofs:**
+  - `out` specifies what writing each byte sends and how it moves both columns; `Tty::output` and the echo of `Tty::input` follow it.
+  - Erasing a tab counts from the column where its line began, which removes step 5a's shortcut of column 0.
+  - Each step of a `write` or `writev` sends exactly what the terminal's processing of the bytes copied gives, then copies the next chunk, or returns the bytes written, or `EFAULT` if none were. Only these writes, and the termios `ioctl`s, change the terminal.
+- **Boot test:** with `init=/bin/echo hi`, the raw serial bytes hold `hi`, then one carriage return and newline, never two carriage returns: the core's terminal converts the newline, and the HAL sends its bytes as they are. The kernel's own messages, which bypass the terminal as on Linux, still have their newlines converted by the HAL.
+- **Checks:** unit tests write a prompt and erase a tab after it, write with each output flag, and write in chunks and in segments, with short copies. As controls, ignoring where the line began when erasing a tab, advancing a tab 8 columns from anywhere, keeping where the line began after `ONLCR`, sending a write's bytes without the terminal, or sending more than was copied, makes Verus reject the code; and the HAL converting newlines again makes the boot test fail.
+
+### Step 5c: terminal input: interrupts and blocking
 
 - **Delivers:** the GICv3 driver; PL011 receive interrupts; an input event that feeds typed bytes to the console's `Tty`, echoing them; blocking `read` on the console, using the block and wake actions; an idle loop that waits with `wfi`; the boot-test harness typing into QEMU.
 - **Proofs:** a blocked process does not run until woken. A read of the console returns what `Tty::read` gives, once a line is complete.
@@ -198,7 +208,8 @@ Prove that the MMU's four-level walk over the descriptors the HAL writes to the 
 | 4d: metadata and directories | done |
 | 4e: the current directory and symlinks | done |
 | 5a: the terminal's core | done |
-| 5b: terminal input | not started |
+| 5b: console output through the terminal | done |
+| 5c: terminal input | not started |
 | 6: processes | not started |
 | 7: interactive shell | not started |
 | 8: target utilities and differential testing | not started |
