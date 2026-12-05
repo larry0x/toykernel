@@ -738,6 +738,31 @@ impl Fs {
         }
     }
 
+    /// The regular file `path` names, which `creds` may execute: the file
+    /// `execve` would run, looked up as Linux's `do_open_execat` does. A
+    /// file that is not regular, or that `creds` may not execute, gives
+    /// `EACCES`.
+    pub fn open_exec(&self, cwd: usize, path: &[u8], creds: Creds) -> (r: Result<usize, i64>)
+        requires
+            self.wf(),
+            self.is_dir(cwd as int),
+        ensures
+            r matches Ok(ino) ==> {
+                let n = self.inode(ino as int);
+                &&& self.resolved(cwd as int, path@, true, creds, ino as int)
+                &&& n.kind == Kind::Regular
+                &&& super::perm::permitted(n.mode, n.uid, n.gid, creds, MAY_EXEC)
+            },
+            r matches Err(e) ==> e == ENOENT || e == EACCES || e == ENOTDIR || e == ENAMETOOLONG || e == ELOOP,
+    {
+        let ino = self.resolve(cwd, path, true, creds)?;
+        let n = &self.inodes[ino];
+        if !matches!(n.kind, Kind::Regular) || !permission(n.mode, n.uid, n.gid, creds, MAY_EXEC) {
+            return Err(EACCES);
+        }
+        Ok(ino)
+    }
+
     /// The directory the `to - from` bytes of `buf` at `from` name, from the
     /// root, without following symlinks.
     #[allow(clippy::question_mark, reason = "Verus has no specification for ? on Option")]
@@ -1221,6 +1246,27 @@ mod tests {
         let deep = "/.".repeat(PATH_MAX / 2);
         assert_eq!(resolve(&fs, &deep, true, ROOT_USER), Err(ENAMETOOLONG));
         assert_eq!(resolve(&fs, &deep[1..], true, ROOT_USER), Ok(ROOT));
+    }
+
+    #[test]
+    fn finds_executables_as_execve_does() {
+        let fs = Fs::from_archive(&archive(&[
+            ("bin", 0o040755, b""),
+            ("bin/busybox", 0o100755, b"\x7fELF"),
+            ("bin/sh", 0o120777, b"busybox"),
+            ("bin/data", 0o100644, b""),
+            ("bin/mine", 0o100700, b""),
+        ]))
+        .unwrap();
+        let busybox = at(&fs, "/bin/busybox");
+        assert_eq!(fs.open_exec(ROOT, b"/bin/sh", ROOT_USER), Ok(busybox));
+        assert_eq!(fs.open_exec(ROOT, b"bin/busybox", ALICE), Ok(busybox));
+        // Not regular, or no execute bit for root or for the others.
+        assert_eq!(fs.open_exec(ROOT, b"/bin", ROOT_USER), Err(EACCES));
+        assert_eq!(fs.open_exec(ROOT, b"/bin/data", ROOT_USER), Err(EACCES));
+        assert!(fs.open_exec(ROOT, b"/bin/mine", ROOT_USER).is_ok());
+        assert_eq!(fs.open_exec(ROOT, b"/bin/mine", ALICE), Err(EACCES));
+        assert_eq!(fs.open_exec(ROOT, b"/bin/nope", ROOT_USER), Err(ENOENT));
     }
 
     #[test]
