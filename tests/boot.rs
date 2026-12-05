@@ -111,7 +111,7 @@ fn runs_init_in_user_mode() {
         "toykernel: booted\n\
          toykernel: memory: 256 MiB\n\
          toykernel: heap ok\n\
-         toykernel: kernel page tables on: 133 tables\n\
+         toykernel: kernel page tables on: 134 tables\n\
          toykernel: initramfs: 16 inodes\n\
          hello from EL0\n\
          ok\n\

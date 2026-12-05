@@ -129,6 +129,8 @@ extern "C" fn kmain() -> ! {
         text_end: physical(&raw const __rodata_start) / PAGE_SIZE,
         rodata_end: physical(&raw const __data_start) / PAGE_SIZE,
         uart: uart::PHYS_BASE / PAGE_SIZE,
+        gic_start: arch::gic::PHYS_START / PAGE_SIZE,
+        gic_end: arch::gic::PHYS_END / PAGE_SIZE,
     };
     let kernel_tables = paging::kernel_tables(&mut frames, layout)
         .unwrap_or_else(|error| panic!("kernel page tables: {error:?}"));
@@ -143,6 +145,13 @@ extern "C" fn kmain() -> ! {
         "toykernel: kernel page tables on: {} tables",
         kernel_tables.table_count()
     );
+
+    // Typed bytes raise the UART's interrupt, which the GIC signals as an
+    // IRQ: to user code, which runs with IRQs unmasked, or to wake `wfi`
+    // while a syscall waits.
+    arch::gic::init();
+    arch::gic::enable(uart::INTID);
+    uart::enable_receive();
 
     // `read_user` must refuse what user code may not read: here, a mapped
     // byte of the kernel. The core rejects kernel addresses before asking
@@ -310,9 +319,32 @@ fn write_user_memory(tables: &PageTables, address: u64, bytes: &[u8]) {
 /// Carries out a syscall of the running process, and returns the value for
 /// register x0.
 pub fn syscall(number: u64, args: [u64; 6]) -> u64 {
+    run(Event::Syscall { number, args }).expect("the core returns from every syscall")
+}
+
+/// Handles an IRQ from user space: typed bytes, which the core echoes and
+/// keeps for the next read.
+pub fn interrupt() {
+    let intid = arch::gic::acknowledge();
+    if intid == arch::gic::SPURIOUS {
+        return;
+    }
+    if intid == uart::INTID {
+        let bytes = uart::take_input();
+        if !bytes.is_empty() {
+            run(Event::Input { bytes });
+        }
+    }
+    arch::gic::end(intid);
+}
+
+/// Hands `event` to the core and carries out the actions it returns, and
+/// those of the events they lead to, until none follows; returns the value a
+/// syscall returns, if one does.
+fn run(first: Event) -> Option<u64> {
     // SAFETY: a trap handler calls this, and holds no other reference.
     let kernel = unsafe { kernel() };
-    let mut event = Event::Syscall { number, args };
+    let mut event = first;
     let mut value = None;
     loop {
         let mut next = None;
@@ -334,8 +366,11 @@ pub fn syscall(number: u64, args: [u64; 6]) -> u64 {
                     });
                 },
                 Action::Console(bytes) => uart::send(&bytes),
-                // FIXME: the next commit waits for typed input here.
-                Action::Block => panic!("nothing delivers typed input yet"),
+                Action::Block => {
+                    next = Some(Event::Input {
+                        bytes: wait_for_input(),
+                    })
+                },
                 Action::CopyFileToUser { address, at, len } => {
                     let bytes = &INITRAMFS[at..at + len as usize];
                     next = Some(Event::Copied {
@@ -362,7 +397,20 @@ pub fn syscall(number: u64, args: [u64; 6]) -> u64 {
             None => break,
         }
     }
-    value.expect("the core returns from every syscall")
+    value
+}
+
+/// Waits until bytes are typed, and returns them. The UART's interrupt wakes
+/// `wfi` though the kernel runs with IRQs masked; draining the UART lowers
+/// it again, so no acknowledgement is needed.
+fn wait_for_input() -> Vec<u8> {
+    loop {
+        let bytes = uart::take_input();
+        if !bytes.is_empty() {
+            return bytes;
+        }
+        arch::gic::wait();
+    }
 }
 
 /// Zeroes frame `frame`, then writes `bytes` into it from byte `at`.

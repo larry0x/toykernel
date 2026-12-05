@@ -1,6 +1,7 @@
 //! aarch64: the boot code, exception handling, the moves between the kernel
 //! and user space, and power-off through PSCI.
 
+pub mod gic;
 mod psci;
 mod trap;
 
