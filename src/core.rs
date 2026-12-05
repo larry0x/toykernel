@@ -16,5 +16,6 @@ pub mod frames;
 pub mod kernel;
 pub mod memory;
 pub mod paging;
+pub mod perm;
 pub mod process;
 pub mod stack;
