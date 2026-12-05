@@ -197,9 +197,12 @@ pub fn stat(fs: &Fs, ino: usize) -> (r: Vec<u8>)
         fs.lemma_len();
     }
     let n = fs.get(ino);
-    let (dirs, entries) = count(fs, ino);
+    // Only a directory's link count and size need its entries.
     let (nlink, size): (u64, u64) = match n.kind {
-        Kind::Directory => (2 + dirs, BOGO_DIRENT_SIZE * (2 + entries)),
+        Kind::Directory => {
+            let (dirs, entries) = count(fs, ino);
+            (2 + dirs, BOGO_DIRENT_SIZE * (2 + entries))
+        },
         Kind::Regular => (1, n.data_len as u64),
         Kind::Symlink => (1, n.target.len() as u64),
         Kind::CharDevice => (1, 0),
