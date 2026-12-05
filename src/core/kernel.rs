@@ -195,6 +195,66 @@ pub open spec fn total(segments: Seq<(u64, u64)>, from: int, to: int) -> int
     }
 }
 
+/// Segment `k` of an `iovec` array: its address and its length, each a
+/// little-endian 64-bit number.
+pub open spec fn iovec(bytes: Seq<u8>, k: int) -> (u64, u64) {
+    (le_value(bytes.subrange(16 * k, 16 * k + 8)), le_value(bytes.subrange(16 * k + 8, 16 * k + 16)))
+}
+
+/// The segments `writev` keeps, from segment `k` of the `count` in `bytes`
+/// on, with `sum` bytes kept before it, by Linux's rules: a segment outside
+/// user space ends the list; each is cut so the total stays within
+/// `MAX_RW_COUNT`; an empty one, as cut, is skipped.
+pub open spec fn kept(bytes: Seq<u8>, count: int, k: int, sum: int) -> Seq<(u64, u64)>
+    decreases count - k,
+{
+    if k >= count {
+        Seq::empty()
+    } else {
+        let (base, len) = iovec(bytes, k);
+        if !user_range(base, len) {
+            Seq::empty()
+        } else {
+            let cut = if len <= MAX_RW_COUNT - sum { len as int } else { MAX_RW_COUNT - sum };
+            let rest = kept(bytes, count, k + 1, sum + cut);
+            if cut > 0 {
+                seq![(base, cut as u64)] + rest
+            } else {
+                rest
+            }
+        }
+    }
+}
+
+/// What `writev` makes of its `count` segments in `bytes`: EINVAL if any
+/// length is negative as a signed number; EFAULT if the first segment lies
+/// outside user space; otherwise the segments it keeps.
+pub open spec fn writev_plan(bytes: Seq<u8>, count: int) -> Result<Seq<(u64, u64)>, i64> {
+    if exists|k: int| 0 <= k < count && #[trigger] iovec(bytes, k).1 > 0x7fff_ffff_ffff_ffff {
+        Err((-EINVAL) as i64)
+    } else if !user_range(iovec(bytes, 0).0, iovec(bytes, 0).1) {
+        Err((-EFAULT) as i64)
+    } else {
+        Ok(kept(bytes, count, 0, 0))
+    }
+}
+
+/// What starting a `writev` on its segments does: a return, or the copy of
+/// the first segment kept, the rest waiting in the state.
+pub open spec fn writev_started(a: KernelState, b: KernelState, bytes: Seq<u8>, count: int, actions: Seq<Action>) -> bool {
+    &&& b.blocked() == a.blocked()
+    &&& match writev_plan(bytes, count) {
+        Err(error) => actions == seq![Action::Return(error)] && b.pending() == Pending::Nothing,
+        Ok(segments) => if segments.len() == 0 {
+            actions == seq![Action::Return(0)] && b.pending() == Pending::Nothing
+        } else {
+            &&& actions == seq![Action::CopyFromUser { address: segments[0].0, len: segments[0].1, to: Sink::Console }]
+            &&& b.pending() == Pending::WritevData { next: 0, done: 0 }
+            &&& b.segments() == segments
+        },
+    }
+}
+
 /// The little-endian bytes of `v`.
 pub open spec fn le_bytes(v: u64) -> Seq<u8> {
     seq![
@@ -460,15 +520,11 @@ pub open spec fn copied_spec(a: KernelState, b: KernelState, len: u64, actions: 
 /// What bytes reported from user memory do to the syscall waiting on them.
 pub open spec fn copied_in_spec(a: KernelState, b: KernelState, bytes: Seq<u8>, actions: Seq<Action>) -> bool {
     match a.pending() {
-        Pending::WritevSegments { count } => {
-            // A return, or the copy of the first segment kept, which lies in
-            // user space.
-            &&& actions.len() == 1
-            &&& (actions[0] is Return || (actions[0] matches Action::CopyFromUser { address, len, to }
-                && to == Sink::Console && user_range(address, len) && len > 0))
-            &&& actions[0] is Return ==> b.pending() == Pending::Nothing
-            &&& bytes.len() < 16 * count ==> actions == seq![Action::Return((-EFAULT) as i64)]
-            &&& b.blocked() == a.blocked()
+        Pending::WritevSegments { count } => if bytes.len() < 16 * count {
+            // The iovec array was not all readable.
+            actions == seq![Action::Return((-EFAULT) as i64)] && b.pending() == Pending::Nothing && b.blocked() == a.blocked()
+        } else {
+            writev_started(a, b, bytes, count as int, actions)
         },
         Pending::SigmaskNew { how, oset } => if bytes.len() < 8 {
             actions == seq![Action::Return((-EFAULT) as i64)] && b.pending() == Pending::Nothing && b.blocked() == a.blocked()
@@ -761,9 +817,11 @@ fn memory_syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> (acti
 }
 
 /// The little-endian number of the 8 bytes of `bytes` from `at`.
-fn read_u64(bytes: &[u8], at: usize) -> u64
+fn read_u64(bytes: &[u8], at: usize) -> (r: u64)
     requires
         at + 8 <= bytes@.len(),
+    ensures
+        r == le_value(bytes@.subrange(at as int, at + 8)),
 {
     // The vector's length is a usize, which bounds the positions.
     let _ = bytes.len();
@@ -829,7 +887,7 @@ fn add_segment(segments: &mut Vec<(u64, u64)>, base: u64, len: u64)
         user_range(base, len),
     ensures
         segments_ok(final(segments)@),
-        final(segments)@.len() <= old(segments)@.len() + 1,
+        final(segments)@ == if len > 0 { old(segments)@.push((base, len)) } else { old(segments)@ },
         total(final(segments)@, 0, final(segments)@.len() as int) == total(old(segments)@, 0, old(segments)@.len() as int) + len,
 {
     if len == 0 {
@@ -864,11 +922,7 @@ fn start_writev(state: &mut KernelState, bytes: &[u8], count: u64) -> (actions: 
         bytes@.len() >= 16 * count,
     ensures
         final(state).wf(),
-        final(state).blocked() == old(state).blocked(),
-        actions@.len() == 1,
-        actions@[0] is Return || (actions@[0] matches Action::CopyFromUser { address, len, to }
-            && to == Sink::Console && user_range(address, len) && len > 0),
-        actions@[0] is Return ==> final(state).pending() == Pending::Nothing,
+        writev_started(*old(state), *final(state), bytes@, count as int, actions@),
 {
     let mut actions = Vec::new();
     // Negative lengths first: Linux rejects them before anything else.
@@ -880,50 +934,97 @@ fn start_writev(state: &mut KernelState, bytes: &[u8], count: u64) -> (actions: 
             state.wf(),
             state.pending() == Pending::Nothing,
             state.blocked() == old(state).blocked(),
+            *state == *old(state),
             actions@.len() == 0,
+            forall|k: int| 0 <= k < i ==> #[trigger] iovec(bytes@, k).1 <= 0x7fff_ffff_ffff_ffff,
         decreases count - i,
     {
         if read_u64(bytes, (16 * i + 8) as usize) > 0x7fff_ffff_ffff_ffff {
             actions.push(Action::Return(-EINVAL));
+            proof {
+                assert(iovec(bytes@, i as int).1 > 0x7fff_ffff_ffff_ffff);
+                assert(actions@ =~= seq![Action::Return((-EINVAL) as i64)]);
+            }
             return actions;
         }
         i += 1;
     }
+    assert(!(exists|k: int| 0 <= k < count && #[trigger] iovec(bytes@, k).1 > 0x7fff_ffff_ffff_ffff));
     let mut segments: Vec<(u64, u64)> = Vec::new();
     let mut sum: u64 = 0;
     let mut i: u64 = 0;
-    while i < count
+    // Set when a segment after the first lies outside user space: it ends
+    // the list.
+    let mut stopped = false;
+    while i < count && !stopped
         invariant
             i <= count <= UIO_MAXIOV,
             bytes@.len() >= 16 * count,
             state.wf(),
             state.pending() == Pending::Nothing,
             state.blocked() == old(state).blocked(),
+            *state == *old(state),
             actions@.len() == 0,
             segments@.len() <= i,
             sum <= MAX_RW_COUNT,
             sum as int == total(segments@, 0, segments@.len() as int),
             segments_ok(segments@),
-        decreases count - i,
+            !(exists|k: int| 0 <= k < count && #[trigger] iovec(bytes@, k).1 > 0x7fff_ffff_ffff_ffff),
+            i > 0 ==> user_range(iovec(bytes@, 0).0, iovec(bytes@, 0).1),
+            stopped ==> i > 0,
+            segments@ + (if stopped { Seq::empty() } else { kept(bytes@, count as int, i as int, sum as int) }) == kept(
+                bytes@,
+                count as int,
+                0,
+                0,
+            ),
+        decreases count - i + (if stopped { 0int } else { 1int }),
     {
         let base = read_u64(bytes, (16 * i) as usize);
         let mut len = read_u64(bytes, (16 * i + 8) as usize);
+        proof {
+            assert(iovec(bytes@, i as int) == (base, len));
+        }
         if base > USER_LIMIT || len > USER_LIMIT - base {
             if i == 0 {
                 actions.push(Action::Return(-EFAULT));
+                assert(actions@ =~= seq![Action::Return((-EFAULT) as i64)]);
                 return actions;
             }
-            break;
+            proof {
+                assert(segments@ + Seq::<(u64, u64)>::empty() =~= segments@);
+            }
+            stopped = true;
+        } else {
+            let ghost before = segments@;
+            let ghost sum_before = sum as int;
+            if len > MAX_RW_COUNT - sum {
+                len = MAX_RW_COUNT - sum;
+            }
+            add_segment(&mut segments, base, len);
+            sum += len;
+            proof {
+                let rest = kept(bytes@, count as int, i + 1, sum as int);
+                if len > 0 {
+                    assert(before + (seq![(base, len)] + rest) =~= before.push((base, len)) + rest);
+                } else {
+                    assert(before + rest =~= segments@ + rest);
+                }
+                let _ = sum_before;
+            }
+            i += 1;
         }
-        if len > MAX_RW_COUNT - sum {
-            len = MAX_RW_COUNT - sum;
+    }
+    proof {
+        if !stopped {
+            assert(kept(bytes@, count as int, i as int, sum as int) == Seq::<(u64, u64)>::empty());
         }
-        add_segment(&mut segments, base, len);
-        sum += len;
-        i += 1;
+        assert(segments@ + Seq::<(u64, u64)>::empty() =~= segments@);
+        assert(segments@ == kept(bytes@, count as int, 0, 0));
     }
     if segments.len() == 0 {
         actions.push(Action::Return(0));
+        assert(actions@ =~= seq![Action::Return(0)]);
         return actions;
     }
     let first = segments[0];
@@ -933,6 +1034,7 @@ fn start_writev(state: &mut KernelState, bytes: &[u8], count: u64) -> (actions: 
     state.segments = segments;
     state.pending = Pending::WritevData { next: 0, done: 0 };
     actions.push(Action::CopyFromUser { address: first.0, len: first.1, to: Sink::Console });
+    assert(actions@ =~= seq![Action::CopyFromUser { address: first.0, len: first.1, to: Sink::Console }]);
     actions
 }
 
