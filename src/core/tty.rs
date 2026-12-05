@@ -1054,6 +1054,47 @@ impl Tty {
         echo
     }
 
+    /// The start of the oldest completed line, up to `count` bytes, which
+    /// [`Tty::read`] would take, without taking it; `None` without a line.
+    pub fn peek(&self, count: usize) -> (r: Option<Vec<u8>>)
+        requires
+            self.wf(),
+        ensures
+            match r {
+                None => self.lines().len() == 0,
+                Some(bytes) => {
+                    let first = self.lines()[0];
+                    &&& self.lines().len() > 0
+                    &&& bytes@ == if count >= first.len() { first } else { first.take(count as int) }
+                },
+            },
+    {
+        if self.lines.len() == 0 {
+            return None;
+        }
+        let first = &self.lines[0];
+        let n = if count >= first.len() { first.len() } else { count };
+        let mut out = Vec::new();
+        let mut i: usize = 0;
+        while i < n
+            invariant
+                i <= n <= first@.len(),
+                out@ == first@.take(i as int),
+            decreases n - i,
+        {
+            out.push(first[i]);
+            i += 1;
+            assert(out@ =~= first@.take(i as int));
+        }
+        proof {
+            assert(self.lines()[0] == first@);
+            if count >= first@.len() {
+                assert(first@.take(n as int) =~= first@);
+            }
+        }
+        Some(out)
+    }
+
     /// Whether a completed line waits for `read`.
     pub fn has_line(&self) -> (r: bool)
         requires

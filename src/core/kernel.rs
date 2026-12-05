@@ -219,6 +219,9 @@ pub enum Pending {
     /// A `read` of the console, of up to `count` bytes into `buf`, waiting
     /// for a line.
     ConsoleRead { buf: u64, count: u64 },
+    /// A `read` of the console copying the start of the oldest line, up to
+    /// `count` bytes, which it takes from the terminal once copied.
+    ConsoleOut { count: u64 },
 }
 
 /// What a path copied in is for.
@@ -460,6 +463,7 @@ impl KernelState {
         &&& self.pending matches Pending::Read { offset, asked, .. } ==> offset + asked <= u64::MAX && asked <= MAX_RW_COUNT
         &&& self.pending matches Pending::Out { len } ==> len <= 0x7fff_ffff
         &&& self.pending matches Pending::ConsoleRead { count, .. } ==> 0 < count <= MAX_RW_COUNT
+        &&& self.pending matches Pending::ConsoleOut { count } ==> 0 < count <= MAX_RW_COUNT
         &&& self.pending matches Pending::PathFor { call: PathCall::Readlink { size, .. }, .. } ==> size <= 0x7fff_ffff
     }
 
@@ -785,16 +789,21 @@ pub open spec fn took(t: Tty, u: Tty, count: u64) -> bool {
     &&& u.column() == t.column() && u.canon() == t.canon() && u.cooked() == t.cooked()
 }
 
-/// Whether `actions` and `b` give a console `read` into `buf` the bytes
-/// `out`: an end of file returns 0 at once; otherwise the bytes are copied,
-/// and their count returned.
-pub open spec fn gave(b: KernelState, buf: u64, out: Seq<u8>, actions: Seq<Action>) -> bool {
+/// Whether `actions` and `b` offer a console `read` of up to `count` bytes
+/// into `buf` the start of `a`'s oldest completed line: an end of file is
+/// taken, and returns 0 at once; otherwise the bytes are copied, and taken
+/// only once the copy reports how many arrived.
+pub open spec fn offered(a: KernelState, b: KernelState, buf: u64, count: u64, actions: Seq<Action>) -> bool {
+    let out = line_out(a.tty(), count);
     if out.len() == 0 {
-        actions == seq![Action::Return(0)] && b.pending() == Pending::Nothing
+        &&& took(a.tty(), b.tty(), count)
+        &&& actions == seq![Action::Return(0)]
+        &&& b.pending() == Pending::Nothing
     } else {
+        &&& b.tty() == a.tty()
         &&& actions.len() == 1
         &&& actions[0] matches Action::CopyToUser { address, bytes } && address == buf && bytes@ == out
-        &&& b.pending() == Pending::Out { len: out.len() as u64 }
+        &&& b.pending() == Pending::ConsoleOut { count }
     }
 }
 
@@ -819,7 +828,7 @@ pub open spec fn console_read_spec(
     } else if a.tty().lines().len() == 0 {
         actions == seq![Action::Block] && b.pending() == Pending::ConsoleRead { buf, count } && b.tty() == a.tty()
     } else {
-        took(a.tty(), b.tty(), count) && gave(b, buf, line_out(a.tty(), count), actions)
+        offered(a, b, buf, count, actions)
     }
 }
 
@@ -843,9 +852,19 @@ pub open spec fn input_spec(a: KernelState, b: KernelState, bytes: Seq<u8>, acti
             let first = lines[0];
             let out = if count >= first.len() { first } else { first.take(count as int) };
             &&& b.tty().line() == line && b.tty().column() == col && b.tty().canon() == canon
-            &&& b.tty().lines() == if count >= first.len() { lines.drop_first() } else { lines.update(0, first.skip(count as int)) }
-            &&& b.tty().taken() == t.taken() + out
-            &&& gave(b, buf, out, actions.drop_first())
+            &&& if out.len() == 0 {
+                // An end of file: taken, and 0 returned.
+                &&& b.tty().lines() == lines.drop_first()
+                &&& b.tty().taken() == t.taken()
+                &&& actions.drop_first() == seq![Action::Return(0)]
+                &&& b.pending() == Pending::Nothing
+            } else {
+                &&& b.tty().lines() == lines
+                &&& b.tty().taken() == t.taken()
+                &&& actions.len() == 2
+                &&& actions[1] matches Action::CopyToUser { address, bytes } && address == buf && bytes@ == out
+                &&& b.pending() == Pending::ConsoleOut { count }
+            }
         },
         _ => {
             &&& actions == seq![actions[0]]
@@ -1236,6 +1255,20 @@ pub open spec fn copied_spec(a: KernelState, b: KernelState, len: u64, actions: 
             &&& actions == seq![Action::Return(if len < total { (-EFAULT) as i64 } else { total as i64 })]
             &&& b.pending() == Pending::Nothing
         },
+        Pending::ConsoleOut { count } => {
+            // The bytes that arrived are taken, and their count returned;
+            // EFAULT if none did, taking none, as Linux's iterate_tty_read
+            // returns.
+            let t = a.tty();
+            let out = line_out(t, count);
+            let got = if (len as int) < out.len() { len as int } else { out.len() as int };
+            &&& b.pending() == Pending::Nothing
+            &&& if t.lines().len() == 0 || got == 0 {
+                actions == seq![Action::Return((-EFAULT) as i64)] && b.tty() == t
+            } else {
+                actions == seq![Action::Return(got as i64)] && took(t, b.tty(), got as u64)
+            }
+        },
         Pending::Dents { fd, pos, total } => {
             let f = a.files().open(fd as int).unwrap();
             &&& b.pending() == Pending::Nothing
@@ -1406,6 +1439,7 @@ pub open spec fn same_fs(a: KernelState, b: KernelState) -> bool {
 /// a new window size arriving, or bytes to write.
 pub open spec fn changes_tty(a: KernelState, event: Event) -> bool {
     ||| event is Input
+    ||| event is Copied && a.pending() is ConsoleOut
     ||| event matches Event::Syscall { number, .. } && number == SYS_READ
     ||| event is CopiedIn && (a.pending() is TermiosIn || a.pending() is WinsizeIn || a.pending() is Write
         || a.pending() is WritevData)
@@ -2123,7 +2157,7 @@ fn copied(state: &mut KernelState, len: u64) -> (actions: Vec<Action>)
     ensures
         final(state).wf(),
         same_tree(*old(state), *final(state)),
-        final(state).tty() == old(state).tty(),
+        !(old(state).pending() is ConsoleOut) ==> final(state).tty() == old(state).tty(),
         !(old(state).pending() is Read || old(state).pending() is Dents) ==> final(state).files() == old(state).files(),
         copied_spec(*old(state), *final(state), len, actions@),
 {
@@ -2144,6 +2178,21 @@ fn copied(state: &mut KernelState, len: u64) -> (actions: Vec<Action>)
         Pending::Out { len: total } => {
             state.pending = Pending::Nothing;
             actions.push(Action::Return(if len < total { -EFAULT } else { total as i64 }));
+        },
+        Pending::ConsoleOut { count } => {
+            state.pending = Pending::Nothing;
+            match state.tty.peek(count as usize) {
+                Some(out) => {
+                    let got = if len < out.len() as u64 { len } else { out.len() as u64 };
+                    if got == 0 {
+                        actions.push(Action::Return(-EFAULT));
+                    } else {
+                        state.tty.read(got as usize);
+                        actions.push(Action::Return(got as i64));
+                    }
+                },
+                None => actions.push(Action::Return(-EFAULT)),
+            }
         },
         Pending::Dents { fd, pos, total } => {
             state.pending = Pending::Nothing;
@@ -2196,14 +2245,15 @@ fn console_read(state: &mut KernelState, buf: u64, count: u64, nonblock: bool) -
         state.pending = Pending::ConsoleRead { buf, count };
         actions.push(Action::Block);
     } else {
-        return take_line(state, buf, count);
+        return offer_line(state, buf, count);
     }
     actions
 }
 
-/// Takes up to `count` bytes of the terminal's oldest completed line for a
-/// console `read` into `buf`.
-fn take_line(state: &mut KernelState, buf: u64, count: u64) -> (actions: Vec<Action>)
+/// Offers a console `read` into `buf` up to `count` bytes of the
+/// terminal's oldest completed line: an end of file is taken at once;
+/// other bytes are copied, and taken once the copy reports.
+fn offer_line(state: &mut KernelState, buf: u64, count: u64) -> (actions: Vec<Action>)
     requires
         old(state).wf(),
         old(state).tty().lines().len() > 0,
@@ -2212,26 +2262,18 @@ fn take_line(state: &mut KernelState, buf: u64, count: u64) -> (actions: Vec<Act
         final(state).wf(),
         same_tree(*old(state), *final(state)),
         final(state).files() == old(state).files(),
-        took(old(state).tty(), final(state).tty(), count),
-        gave(*final(state), buf, line_out(old(state).tty(), count), actions@),
+        offered(*old(state), *final(state), buf, count, actions@),
 {
     let mut actions = Vec::new();
-    let ghost before = state.tty;
-    let ghost mut seen: Seq<u8> = Seq::empty();
-    if let Some(out) = state.tty.read(count as usize) {
-        proof {
-            seen = out@;
-        }
+    if let Some(out) = state.tty.peek(count as usize) {
         if out.len() == 0 {
+            state.tty.read(count as usize);
             state.pending = Pending::Nothing;
             actions.push(Action::Return(0));
         } else {
-            state.pending = Pending::Out { len: out.len() as u64 };
+            state.pending = Pending::ConsoleOut { count };
             actions.push(Action::CopyToUser { address: buf, bytes: out });
         }
-    }
-    proof {
-        assert(seen == line_out(before, count));
     }
     actions
 }
@@ -2252,7 +2294,7 @@ fn input(state: &mut KernelState, bytes: &[u8]) -> (actions: Vec<Action>)
     actions.push(Action::Console(echo));
     if let Pending::ConsoleRead { buf, count } = state.pending {
         if state.tty.has_line() {
-            let mut more = take_line(state, buf, count);
+            let mut more = offer_line(state, buf, count);
             let ghost taken = more@;
             actions.append(&mut more);
             proof {
@@ -4227,18 +4269,26 @@ mod tests {
                 bytes: b"hel".to_vec()
             }]
         );
+        // A copy cut short by a fault: the bytes that arrived count, and
+        // the rest stay for the next read; none arriving is EFAULT, taking
+        // none.
         assert_eq!(
             step(&mut state, Event::Copied { len: 1 }),
+            [Action::Return(1)]
+        );
+        syscall(&mut state, SYS_READ, [0, 0x7000, 100, 0, 0, 0]);
+        assert_eq!(
+            step(&mut state, Event::Copied { len: 0 }),
             [Action::Return(-EFAULT)]
         );
         assert_eq!(
             syscall(&mut state, SYS_READ, [0, 0x7000, 100, 0, 0, 0]),
             [Action::CopyToUser {
                 address: 0x7000,
-                bytes: b"lo\n".to_vec()
+                bytes: b"ello\n".to_vec()
             }]
         );
-        step(&mut state, Event::Copied { len: 3 });
+        step(&mut state, Event::Copied { len: 5 });
         // `x` is no line yet: the next read blocks.
         assert_eq!(
             syscall(&mut state, SYS_READ, [0, 0x7000, 100, 0, 0, 0]),
