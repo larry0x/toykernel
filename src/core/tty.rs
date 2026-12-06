@@ -511,17 +511,21 @@ pub open spec fn cook(t: Termios, canon: u32, line: Seq<u8>, lines: Seq<Seq<u8>>
         (line, lines, Seq::empty(), false)
     } else if t.lflag & ICANON == 0 {
         // Non-canonical: the byte, after the line before it, is ready to
-        // read at once; no byte edits.
+        // read at once; no byte edits. A carriage return made a newline
+        // echoes as one, as Linux's n_tty_receive_char_special does; any
+        // other byte, a typed newline too, as echo_char says.
         if full {
             (line, lines, Seq::empty(), false)
         } else {
             (
                 Seq::empty(),
                 lines.push(line.push(c)),
-                if echo {
-                    echo_char(t, c)
-                } else {
+                if !echo {
                     Seq::empty()
+                } else if c0 == CR && t.iflag & ICRNL != 0 {
+                    seq![NL]
+                } else {
+                    echo_char(t, c)
                 },
                 false,
             )
@@ -1093,7 +1097,9 @@ impl Tty {
             // Ignored, before any mapping.
         } else if t.lflag & ICANON == 0 {
             if !full {
-                if echo {
+                if echo && typed == CR && t.iflag & ICRNL != 0 {
+                    out.push(NL);
+                } else if echo {
                     push_echo(&mut out, t, c);
                 }
                 self.line.push(c);
@@ -1978,5 +1984,19 @@ mod tests {
         // The next byte delivers the line with it.
         type_in(&mut tty, b"c");
         assert_eq!(tty.read(10), Some(b"abc".to_vec()));
+    }
+
+    #[test]
+    fn non_canonical_enter_echoes_a_newline_and_ctrl_j_a_caret() {
+        let mut tty = Tty::new();
+        let mut t = tty.get_termios();
+        t.lflag &= !ICANON;
+        tty.set_termios(t);
+        // Enter is a carriage return, which ICRNL makes a newline; ONLCR
+        // sends it as a carriage return and a newline.
+        assert_eq!(tty.feed(b"\r"), b"\r\n");
+        assert_eq!(tty.feed(b"\n"), b"^J");
+        assert_eq!(tty.read(10), Some(b"\n".to_vec()));
+        assert_eq!(tty.read(10), Some(b"\n".to_vec()));
     }
 }
