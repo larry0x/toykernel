@@ -452,6 +452,39 @@ fn run(first: Event, mut frame: Option<&mut arch::TrapFrame>) -> Option<u64> {
                     unsafe { arch::use_tables(tables.table_frame(0) * PAGE_SIZE) };
                 },
                 Action::Halt => panic!("no process can run"),
+                Action::ReadFile { at, len } => {
+                    next = Some(Event::CopiedIn {
+                        bytes: INITRAMFS[at..at + len as usize].to_vec(),
+                    });
+                },
+                Action::LoadPage {
+                    frame,
+                    offset,
+                    from,
+                    len,
+                } => {
+                    fill_frame_at(
+                        frame,
+                        offset as usize,
+                        &INITRAMFS[from..from + len as usize],
+                    );
+                    arch::sync_instructions(frame_bytes(frame, PAGE_SIZE as usize));
+                },
+                Action::WriteFrame {
+                    frame,
+                    offset,
+                    bytes,
+                } => fill_frame_at_offset(frame, offset as usize, &bytes),
+                Action::Exec { entry, sp } => {
+                    let frame = frame
+                        .as_deref_mut()
+                        .expect("only a syscall starts a program");
+                    arch::load_context(frame, &arch::fresh_context(entry, sp));
+                    let tables = kernel.state.tables();
+                    write_tables(tables);
+                    // SAFETY: the tables are written.
+                    unsafe { arch::use_tables(tables.table_frame(0) * PAGE_SIZE) };
+                },
             }
         }
         match next {

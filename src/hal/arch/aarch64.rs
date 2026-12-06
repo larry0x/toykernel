@@ -94,6 +94,26 @@ pub fn save_context(frame: &TrapFrame) -> Context {
     }
 }
 
+/// The registers a new program starts with: every one 0, but the stack
+/// pointer `sp` and the program counter `entry`, at EL0 with IRQs on, as
+/// `enter_user` starts init.
+pub fn fresh_context(entry: u64, sp: u64) -> Context {
+    Context {
+        frame: TrapFrame {
+            x: [0; 31],
+            sp,
+            elr: entry,
+            spsr: 0x340,
+        },
+        tpidr: 0,
+        fp: FpRegisters {
+            q: [0; 32],
+            fpcr: 0,
+            fpsr: 0,
+        },
+    }
+}
+
 /// Makes `context` the registers user code returns to: into `frame`, which
 /// the trap restores, and into TPIDR_EL0 and the floating-point registers.
 pub fn load_context(frame: &mut TrapFrame, context: &Context) {
