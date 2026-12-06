@@ -166,6 +166,45 @@ impl Memory {
         assert(self.others(frames) =~= kernel);
     }
 
+    /// The others' frames are the allocated frames this memory does not own.
+    pub proof fn lemma_others_def(&self, frames: FrameAllocator, f: u64)
+        ensures
+            self.others(frames).contains(f) == (frames.allocated().contains(f) && !self.owns(f)),
+    {
+    }
+
+    /// A memory that fits an allocator owns only frames allocated there.
+    pub proof fn lemma_owns_allocated(&self, frames: FrameAllocator, f: u64)
+        requires
+            self.fits(frames),
+            self.owns(f),
+        ensures
+            frames.allocated().contains(f),
+    {
+    }
+
+    /// A memory that fitted an allocator fits another with the same frames,
+    /// where every frame it owns is still allocated: as when another memory
+    /// is released.
+    pub proof fn lemma_refit(&self, a: FrameAllocator, b: FrameAllocator)
+        requires
+            self.fits(a),
+            b.wf(),
+            b.frames() == a.frames(),
+            forall|f: u64| #[trigger] self.owns(f) ==> b.allocated().contains(f),
+        ensures
+            self.fits(b),
+    {
+        assert forall|f: u64| #[trigger]
+            b.allocated().contains(f) <==> self.others(b).contains(f) || self.tables.holds_frame(f)
+                || self.page_of@.dom().contains(f) by {
+            if self.tables.holds_frame(f) || self.page_of@.dom().contains(f) {
+                assert(self.owns(f));
+            }
+        }
+        self.lemma_owned(b, self.others(b));
+    }
+
     /// When the allocated frames only grow, a memory that fitted the
     /// allocator still does.
     pub proof fn lemma_grow(&self, a: FrameAllocator, b: FrameAllocator)
@@ -1119,6 +1158,7 @@ impl Memory {
             self.wf(),
             self.fits(*old(frames)),
         ensures
+            final(frames).wf(),
             final(frames).frames() == old(frames).frames(),
             self.fits(*final(frames)),
             r is None ==> final(frames).allocated() == old(frames).allocated(),
