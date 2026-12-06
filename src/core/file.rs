@@ -241,6 +241,54 @@ pub fn close_all(fs: &Fs, files: &mut Files)
     }
 }
 
+/// Descriptor `d` of `a` after `execve`: closed if close-on-exec was set.
+pub open spec fn exec_fd(a: Files, d: int) -> Option<Fd> {
+    if a.fd(d) matches Some(f) && f.cloexec {
+        None
+    } else {
+        a.fd(d)
+    }
+}
+
+/// Closes every descriptor with close-on-exec set, as `execve` does.
+pub fn close_cloexec(fs: &Fs, files: &mut Files)
+    requires
+        old(files).wf(),
+        files_ok(*fs, *old(files)),
+    ensures
+        final(files).wf(),
+        files::same_others(*old(files), *final(files)),
+        files_ok(*fs, *final(files)),
+        forall|d: int|
+            0 <= d < MAX_FDS ==> #[trigger] final(files).fd(d) == exec_fd(*old(files), d),
+{
+    let ghost a = *files;
+    let mut d: u64 = 0;
+    while d < MAX_FDS as u64
+        invariant
+            files.wf(),
+            files::same_others(a, *files),
+            files_ok(*fs, *files),
+            a == *old(files),
+            d <= MAX_FDS,
+            forall|e: int| 0 <= e < d ==> #[trigger] files.fd(e) == exec_fd(a, e),
+            forall|e: int| d <= e < MAX_FDS ==> #[trigger] files.fd(e) == a.fd(e),
+        decreases MAX_FDS - d,
+    {
+        let ghost before = *files;
+        if let Some(f) = files.fd_of(d) {
+            if f.cloexec {
+                close(fs, files, d);
+            }
+        }
+        proof {
+            assert forall|e: int| 0 <= e < MAX_FDS && e != d implies #[trigger] files.fd(e)
+                == before.fd(e) by {}
+        }
+        d += 1;
+    }
+}
+
 /// `dup(fd)`.
 pub open spec fn dup_spec(a: Files, b: Files, fd: u64, r: i64) -> bool {
     if !is_open(a, fd) {

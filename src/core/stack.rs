@@ -142,6 +142,7 @@ pub fn initial_stack(
     bottom: u64,
     args: &[Vec<u8>],
     env: &[Vec<u8>],
+    execfn: &[u8],
     aux: &[(u64, u64)],
     random: [u8; 16],
 ) -> (r: Option<StackImage>)
@@ -156,6 +157,7 @@ pub fn initial_stack(
             &&& image.sp % 16 == 0
             &&& bottom <= image.sp
             &&& image.sp + 8 * image.words@.len() <= image.bytes_at
+            &&& image.words@.len() >= 2
             &&& image.bytes_at + image.bytes@.len() <= top
             &&& image.words@[0] == argc
             &&& forall|i: int|
@@ -176,6 +178,8 @@ pub fn initial_stack(
                 0 <= i < aux@.len() ==> image.words@[3 + argc + envc + 2 * i]
                     == #[trigger] aux@[i].0 && image.words@[4 + argc + envc + 2 * i] == aux@[i].1
             &&& image.words@[image.words@.len() - 2] == AT_NULL
+            &&& image.words@[image.words@.len() - 4] == AT_EXECFN
+            &&& string_at(image.bytes@, image.words@[image.words@.len() - 3] - base, execfn@)
         },
 {
     if args.len() > MAX_STRINGS || env.len() > MAX_STRINGS || aux.len() > MAX_STRINGS {
@@ -274,6 +278,30 @@ pub fn initial_stack(
         }
         env_starts.push(start);
         i += 1;
+    }
+    // The program's file name, for AT_EXECFN.
+    if execfn.len() >= MAX_BYTES - bytes.len() {
+        return None;
+    }
+    let ghost before = bytes@;
+    let execfn_start = push_string(&mut bytes, execfn);
+    proof {
+        let more = execfn@ + seq![0u8];
+        assert(before + execfn@ + seq![0u8] =~= before + more);
+        assert forall|j: int| 0 <= j < args@.len() implies string_at(
+            bytes@,
+            #[trigger] arg_starts@[j] as int,
+            args@[j]@,
+        ) by {
+            lemma_string_kept(before, more, arg_starts@[j] as int, args@[j]@);
+        }
+        assert forall|j: int| 0 <= j < env@.len() implies string_at(
+            bytes@,
+            #[trigger] env_starts@[j] as int,
+            env@[j]@,
+        ) by {
+            lemma_string_kept(before, more, env_starts@[j] as int, env@[j]@);
+        }
     }
 
     // The bytes go at the top, their start aligned to 16; the words below,
@@ -384,7 +412,7 @@ pub fn initial_stack(
     words.push(AT_RANDOM);
     words.push(bytes_at);
     words.push(AT_EXECFN);
-    words.push(bytes_at + arg_starts[0] as u64);
+    words.push(bytes_at + execfn_start as u64);
     words.push(AT_NULL);
     words.push(0);
     proof {
@@ -437,16 +465,19 @@ mod tests {
 
     #[test]
     fn lays_out_the_stack_as_linux_does() {
-        let args = strings(&["/bin/busybox", "echo", "hi"]);
+        // The program's file name, for AT_EXECFN, need not be its first
+        // argument.
+        let args = strings(&["busybox", "echo", "hi"]);
         let env = strings(&["HOME=/"]);
         let aux = vec![(AT_PAGESZ, 4096)];
         let random = [7u8; 16];
-        let image = initial_stack(0x1_0000, 0x8000, &args, &env, &aux, random).unwrap();
+        let image =
+            initial_stack(0x1_0000, 0x8000, &args, &env, b"/bin/busybox", &aux, random).unwrap();
         assert_eq!(image.sp % 16, 0);
         assert!(image.sp + 8 * image.words.len() as u64 <= image.bytes_at);
         let w = &image.words;
         assert_eq!(w[0], 3);
-        assert_eq!(string(&image, w[1]), b"/bin/busybox");
+        assert_eq!(string(&image, w[1]), b"busybox");
         assert_eq!(string(&image, w[2]), b"echo");
         assert_eq!(string(&image, w[3]), b"hi");
         assert_eq!(w[4], 0);
@@ -470,6 +501,6 @@ mod tests {
         let args = strings(&["/bin/busybox"]);
         // 16 random bytes and 13 of string fit in 64 bytes; their 10 words
         // do not.
-        assert!(initial_stack(0x1_0000, 0xffc0, &args, &[], &[], [0; 16]).is_none());
+        assert!(initial_stack(0x1_0000, 0xffc0, &args, &[], b"", &[], [0; 16]).is_none());
     }
 }

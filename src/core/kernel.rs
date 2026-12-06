@@ -10,13 +10,13 @@
     reason = "the specifications use them, and the normal build erases those"
 )]
 use super::{
-    elf::PAGE,
+    elf::{self, PAGE},
     file::{
         self, AT_EMPTY_PATH, AT_FDCWD, AT_NO_AUTOMOUNT, AT_SYMLINK_NOFOLLOW, O_RDWR, ReadStart,
     },
     files::{Files, MAX_FDS, MAX_SHARED, OpenFile},
     frames::FrameAllocator,
-    fs::{ENOTDIR, Fs, PATH_MAX, ROOT},
+    fs::{ENOTDIR, Fs, Kind, PATH_MAX, ROOT},
     memory::{HEAP, Memory},
     meta::{self, STAT_SIZE},
     paging::{Flags, PageTables, VPN_LIMIT},
@@ -73,6 +73,8 @@ pub const SYS_SET_TID_ADDRESS: u64 = 96;
 pub const SYS_CLONE: u64 = 220;
 
 pub const SYS_WAIT4: u64 = 260;
+
+pub const SYS_EXECVE: u64 = 221;
 
 /// The signal a child's exit sends its parent.
 pub const SIGCHLD: u64 = 17;
@@ -150,6 +152,17 @@ pub const ENOSYS: i64 = 38;
 pub const EAGAIN: i64 = 11;
 
 pub const ECHILD: i64 = 10;
+
+pub const E2BIG: i64 = 7;
+
+pub const ENOEXEC: i64 = 8;
+
+/// `execve`'s limits: at most this many bytes in one string, and in all its
+/// strings, each with its zero byte; and at most [`stack::MAX_STRINGS`]
+/// arguments, and as many variables.
+pub const MAX_ARG_STRLEN: usize = 0x2_0000;
+
+pub const ARG_MAX: usize = 0x2_0000;
 
 pub const ENOENT: i64 = 2;
 
@@ -288,6 +301,19 @@ pub enum Action {
     Switch { pid: u32, save: bool },
     /// No process can run: stop the kernel.
     Halt,
+    /// Copy the `len` bytes of the initramfs from `at` into the kernel,
+    /// then report them with [`Event::CopiedIn`].
+    ReadFile { at: usize, len: u64 },
+    /// Zero frame `frame`, then copy the `len` bytes of the initramfs from
+    /// `from` into it, from byte `offset`; it holds code or data of a
+    /// program `execve` loads.
+    LoadPage { frame: u64, offset: u64, from: usize, len: u64 },
+    /// Write `bytes` into frame `frame`, from byte `offset`.
+    WriteFrame { frame: u64, offset: u64, bytes: Vec<u8> },
+    /// The running process starts a new program: every register 0, but the
+    /// stack pointer `sp`, and the program counter `entry`; load the page
+    /// tables the state's [`KernelState::tables`] gives.
+    Exec { entry: u64, sp: u64 },
 }
 
 /// A syscall waiting for the HAL to report on a copy.
@@ -354,6 +380,19 @@ pub enum Pending {
     WaitStatus { pid: u32, rusage: u64 },
     /// A `wait4` that collected child `pid`, writing the resource usage.
     WaitUsage { pid: u32 },
+    /// An `execve` that asked for up to `asked` bytes of its path, with its
+    /// lists of arguments and of variables at `argv` and `envp`.
+    ExecPath { argv: u64, envp: u64, asked: u64 },
+    /// An `execve` that asked for entry `index` of its list of variables if
+    /// `env`, or of arguments.
+    ExecPointer { env: bool, index: u64 },
+    /// An `execve` that asked for `asked` bytes from `at` of that entry's
+    /// string.
+    ExecString { env: bool, index: u64, at: u64, asked: u64 },
+    /// An `execve` that asked for its file's ELF header, and then for its
+    /// program headers.
+    ExecHeader,
+    ExecTable { header: elf::Header },
     /// A `nanosleep` or `clock_nanosleep` waiting for its request: a time
     /// on the clock since 1970 if `wall`, absolute if `abs`.
     SleepRequest { wall: bool, abs: bool },
@@ -409,6 +448,22 @@ pub struct KernelState {
     next_pid: u32,
     /// The frames the kernel holds: no process owns them.
     kernel: Ghost<ISet<u64>>,
+    /// An `execve` in progress.
+    exec: ExecCopy,
+}
+
+/// What an `execve` in progress has: its file and the path it was given,
+/// the addresses of its lists, the arguments and variables copied so far,
+/// their bytes with their zero bytes, and the string being copied.
+pub struct ExecCopy {
+    ino: usize,
+    path: Vec<u8>,
+    argv: u64,
+    envp: u64,
+    args: Vec<Vec<u8>>,
+    env: Vec<Vec<u8>>,
+    total: usize,
+    cur: Vec<u8>,
 }
 
 /// What the processes keep true, with process `pid` running, child of
@@ -588,6 +643,8 @@ proof fn lemma_table_files(
         procs[k].fds.lemma_held(d);
         assert forall|j: int| 0 <= j < procs.len() implies (#[trigger] procs[j]).fds.wf() by {}
         super::procs::lemma_shared_bound(procs, i);
+        assert(files.others(i) == procs::shared(procs, i));
+        assert(files2.others(i) == files.others(i));
         files2.lemma_shared_open(i);
     }
 }
@@ -822,6 +879,27 @@ impl KernelState {
         )
     }
 
+    /// What an `execve` in progress keeps true: its file is a regular one,
+    /// and its strings are within its limits.
+    closed spec fn exec_ok(&self) -> bool {
+        &&& self.exec.args@.len() <= super::stack::MAX_STRINGS
+        &&& self.exec.env@.len() <= super::stack::MAX_STRINGS
+        &&& self.exec.total <= ARG_MAX
+        &&& self.exec.cur@.len() < MAX_ARG_STRLEN
+        &&& self.pending matches Pending::ExecPath { asked, .. } ==> asked <= PATH_MAX
+        &&& self.pending matches Pending::ExecString { at, asked, .. } ==> asked <= PAGE && at
+            < USER_LIMIT
+        &&& (self.pending is ExecPointer || self.pending is ExecString || self.pending is ExecHeader
+            || self.pending is ExecTable) ==> self.exec.ino < self.fs.len() && self.fs.inode(
+            self.exec.ino as int,
+        ).kind == Kind::Regular
+        &&& ((self.pending matches Pending::ExecPointer { env, .. } && env) || (
+        self.pending matches Pending::ExecString { env, .. } && env) || self.pending is ExecHeader
+            || self.pending is ExecTable) ==> self.exec.args@.len() >= 1
+        &&& self.pending matches Pending::ExecTable { header } ==> header.phnum <= elf::MAX_PHNUM
+            && header.phoff <= u64::MAX - elf::MAX_PHNUM * elf::PHENT
+    }
+
     /// What the running process keeps true, apart from the processes.
     closed spec fn base_wf(&self) -> bool {
         &&& self.memory.wf()
@@ -843,6 +921,7 @@ impl KernelState {
         &&& self.files.wf()
         &&& file::files_ok(self.fs, self.files)
         &&& self.pending matches Pending::OpenPath { asked, .. } ==> asked <= PATH_MAX
+        &&& self.exec_ok()
         &&& self.pending matches Pending::Read { offset, asked, .. } ==> offset + asked <= u64::MAX
             && asked <= MAX_RW_COUNT
         &&& self.pending matches Pending::Out { len } ==> len <= 0x7fff_ffff
@@ -930,6 +1009,11 @@ impl KernelState {
         self.next_pid
     }
 
+    /// The file of the `execve` in progress.
+    pub closed spec fn exec_file(&self) -> int {
+        self.exec.ino as int
+    }
+
     /// The real and effective user and group IDs.
     pub closed spec fn ids(&self) -> (u32, u32, u32, u32) {
         (self.uid, self.euid, self.gid, self.egid)
@@ -988,6 +1072,16 @@ impl KernelState {
             zombies: Vec::new(),
             next_pid: INIT + 1,
             kernel: Ghost(memory.others(frames)),
+            exec: ExecCopy {
+                ino: 0,
+                path: Vec::new(),
+                argv: 0,
+                envp: 0,
+                args: Vec::new(),
+                env: Vec::new(),
+                total: 0,
+                cur: Vec::new(),
+            },
         };
         proof {
             reveal(ids_ok);
@@ -2006,6 +2100,22 @@ pub open spec fn syscall_spec(
         exit_spec(a, b, (args[0] & 0xff) as u8, actions)
     } else if number == SYS_CLONE {
         clone_spec(a, b, args, actions)
+    } else if number == SYS_EXECVE {
+        // The path, up to PATH_MAX bytes and no further than user space.
+        let path = args[0];
+        if path >= USER_LIMIT {
+            actions == seq![Action::Return((-EFAULT) as i64)] && unchanged
+        } else {
+            let asked = if USER_LIMIT - path < PATH_MAX as u64 {
+                (USER_LIMIT - path) as u64
+            } else {
+                PATH_MAX as u64
+            };
+            &&& actions == seq![
+                Action::CopyFromUser { address: path, len: asked, to: Sink::Kernel },
+            ]
+            &&& b.pending() == Pending::ExecPath { argv: args[1], envp: args[2], asked }
+        }
     } else if number == SYS_WAIT4 {
         wait4_spec(a, b, args, actions)
     } else if number == SYS_SET_TID_ADDRESS || number == SYS_GETPID || number == SYS_GETTID {
@@ -2784,6 +2894,11 @@ pub open spec fn copied_in_spec(
                 &&& u.cooked() == t.cooked() && u.taken() == t.taken()
             }
         },
+        Pending::ExecPath { .. }
+        | Pending::ExecPointer { .. }
+        | Pending::ExecString { .. }
+        | Pending::ExecHeader
+        | Pending::ExecTable { .. } => exec_copied_spec(a, b, bytes, actions),
         _ => actions == Seq::<Action>::empty() && b.pending() == a.pending() && b.blocked()
             == a.blocked(),
     }
@@ -2799,7 +2914,7 @@ pub open spec fn changes_files(a: KernelState, event: Event) -> bool {
             == SYS_DUP3 || number == SYS_FCNTL || number == SYS_LSEEK || number == SYS_CLONE
             || switches(number),
         Event::Copied { .. } => a.pending() is Read || a.pending() is Dents,
-        Event::CopiedIn { .. } => a.pending() is OpenPath,
+        Event::CopiedIn { .. } => a.pending() is OpenPath || a.pending() is ExecTable,
     }
 }
 
@@ -2996,6 +3111,19 @@ fn syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> (actions: Ve
         }
     } else if number == SYS_CLONE {
         return fork(state, args);
+    } else if number == SYS_EXECVE {
+        let path = args[0];
+        if path >= USER_LIMIT {
+            actions.push(Action::Return(-EFAULT));
+        } else {
+            let asked = if USER_LIMIT - path < PATH_MAX as u64 {
+                USER_LIMIT - path
+            } else {
+                PATH_MAX as u64
+            };
+            state.pending = Pending::ExecPath { argv: args[1], envp: args[2], asked };
+            actions.push(Action::CopyFromUser { address: path, len: asked, to: Sink::Kernel });
+        }
     } else if number == SYS_WAIT4 {
         return wait4(state, args);
     } else if number == SYS_SET_TID_ADDRESS || number == SYS_GETPID || number == SYS_GETTID {
@@ -3721,7 +3849,13 @@ proof fn lemma_table_fork_fds(
     ) is Some by {
         if k < procs0.len() {
             assert(procs[k] == procs0[k]);
+            assert(procs0[k].fds.fd(d) is Some);
+            let i = procs0[k].fds.fd(d).unwrap().file as int;
+            assert(i < MAX_FDS && files.file(i) is Some);
+            assert(files2.file(i) == files.file(i));
         } else {
+            assert(procs[k] == kid);
+            assert(kid.fds.fd(d) == files.fd(d));
             assert(files.fd(d) is Some);
             files.lemma_fd_open(d);
             assert(files2.file(files.fd(d).unwrap().file as int) is Some);
@@ -5620,6 +5754,937 @@ fn exit_process(state: &mut KernelState, code: u8) -> (actions: Vec<Action>)
     actions
 }
 
+/// After an operation that left the frames allocated as they were, the
+/// memory still fits, and [`table_ok`] holds.
+proof fn lemma_table_same_frames(a: KernelState, frames2: FrameAllocator)
+    requires
+        a.wf(),
+        frames2.wf(),
+        frames2.frames() == a.frames.frames(),
+        frames2.allocated() == a.frames.allocated(),
+    ensures
+        a.memory.fits(frames2),
+        table_ok(
+            a.pid,
+            a.ppid,
+            a.procs@,
+            a.zombies@,
+            a.next_pid,
+            frames2,
+            a.memory,
+            a.files,
+            a.fs,
+            a.kernel@,
+        ),
+{
+    a.memory.lemma_grow(a.frames, frames2);
+    assert forall|f: u64| #[trigger]
+        a.memory.others(frames2).contains(f) == a.memory.others(a.frames).contains(f) by {
+        a.memory.lemma_others_def(frames2, f);
+        a.memory.lemma_others_def(a.frames, f);
+    }
+    assert(a.memory.others(frames2) =~= a.memory.others(a.frames));
+    lemma_table_memory(
+        a.pid,
+        a.ppid,
+        a.procs@,
+        a.zombies@,
+        a.next_pid,
+        a.frames,
+        a.memory,
+        a.files,
+        a.fs,
+        a.kernel@,
+        frames2,
+        a.memory,
+    );
+}
+
+/// `execve` replacing memory `m` with `m2`, built in frames that were free,
+/// then freeing `m`'s, keeps [`table_ok`].
+proof fn lemma_table_exec(
+    pid: u32,
+    ppid: u32,
+    procs: Seq<Proc>,
+    zombies: Seq<Zombie>,
+    next_pid: u32,
+    fa: FrameAllocator,
+    m: Memory,
+    files: Files,
+    fs: Fs,
+    kernel: ISet<u64>,
+    m2: Memory,
+    fb: FrameAllocator,
+    fc: FrameAllocator,
+)
+    requires
+        table_ok(pid, ppid, procs, zombies, next_pid, fa, m, files, fs, kernel),
+        m.wf(),
+        m.fits(fa),
+        m2.wf(),
+        m2.fits(fb),
+        m2.others(fb) == fa.allocated(),
+        fb.wf(),
+        fb.frames() == fa.frames(),
+        fc.wf(),
+        fc.frames() == fa.frames(),
+        fc.allocated() == m.others(fb),
+    ensures
+        m2.fits(fc),
+        table_ok(pid, ppid, procs, zombies, next_pid, fc, m2, files, fs, kernel),
+{
+    reveal(memory_ok);
+    let n = procs.len();
+    // The frames allocated before stay allocated, and m2's are new.
+    assert forall|f: u64| #[trigger] fa.allocated().contains(f) implies fb.allocated().contains(
+        f,
+    ) by {
+        m2.lemma_others_def(fb, f);
+    }
+    assert forall|f: u64| #[trigger] m2.owns(f) implies !fa.allocated().contains(f)
+        && fc.allocated().contains(f) by {
+        m2.lemma_others_def(fb, f);
+        m2.lemma_owns_allocated(fb, f);
+        m.lemma_others_def(fb, f);
+        if m.owns(f) {
+            m.lemma_owns_allocated(fa, f);
+        }
+    }
+    m2.lemma_refit(fb, fc);
+    assert forall|k: int| 0 <= k < n implies (#[trigger] procs[k]).memory.fits(fc) by {
+        assert forall|f: u64| #[trigger] procs[k].memory.owns(f) implies fc.allocated().contains(
+            f,
+        ) by {
+            assert(procs::owned_by(procs, f));
+            assert(m.others(fa).contains(f));
+            m.lemma_others_def(fa, f);
+            m.lemma_others_def(fb, f);
+        }
+        procs[k].memory.lemma_refit(fa, fc);
+    }
+    assert forall|k: int, f: u64| 0 <= k < n && #[trigger] procs[k].memory.owns(f) implies !m2.owns(
+        f,
+    ) && !kernel.contains(f) by {
+        procs[k].memory.lemma_owns_allocated(fa, f);
+    }
+    assert forall|f: u64| #[trigger]
+        m2.others(fc).contains(f) <==> kernel.contains(f) || procs::owned_by(procs, f) by {
+        m2.lemma_others_def(fc, f);
+        m2.lemma_others_def(fb, f);
+        m.lemma_others_def(fb, f);
+        m.lemma_others_def(fa, f);
+        if m2.owns(f) {
+            m2.lemma_owns_allocated(fb, f);
+        }
+        if m.owns(f) {
+            m.lemma_owns_allocated(fa, f);
+        }
+        if kernel.contains(f) || procs::owned_by(procs, f) {
+            assert(m.others(fa).contains(f));
+        }
+    }
+}
+
+/// Whether memory `m` maps a page to frame `frame`.
+pub open spec fn maps_frame(m: Memory, frame: u64) -> bool {
+    exists|v: u64|
+        v < VPN_LIMIT && #[trigger] m.translate(v) is Some && m.translate(v).unwrap().frame == frame
+}
+
+/// Whether `action` loads or writes a frame of memory `m`, within the frame,
+/// reading the initramfs only within the file of `len` bytes from `at`.
+pub open spec fn loads_into(m: Memory, at: int, len: int, action: Action) -> bool {
+    match action {
+        Action::LoadPage { frame, offset, from, len: n } => {
+            &&& offset + n <= PAGE
+            &&& at <= from && from + n <= at + len
+            &&& maps_frame(m, frame)
+        },
+        Action::WriteFrame { frame, offset, bytes } => offset + bytes@.len() <= PAGE && maps_frame(
+            m,
+            frame,
+        ),
+        _ => false,
+    }
+}
+
+/// Whether `b` and `actions` go on with the `execve` of `a`: they ask for
+/// more bytes, or end it with an error, the process as it was.
+pub open spec fn exec_progress(a: KernelState, b: KernelState, actions: Seq<Action>) -> bool {
+    &&& exec_frame(a, b)
+    &&& actions.len() == 1
+    &&& match actions[0] {
+        Action::Return(r) => r < 0 && b.pending() == Pending::Nothing,
+        Action::CopyFromUser { to, .. } => to == Sink::Kernel && (b.pending() is ExecPointer
+            || b.pending() is ExecString),
+        Action::ReadFile { .. } => b.pending() is ExecHeader || b.pending() is ExecTable,
+        _ => false,
+    }
+}
+
+/// Whether `b` and `actions` start the program of the `execve` of `a`: a
+/// new memory, into whose frames alone the actions load the file's bytes
+/// and write the stack; the descriptors close-on-exec closed; the process
+/// otherwise as it was; and the new program's start, with the stack pointer
+/// in the stack.
+pub open spec fn exec_started(a: KernelState, b: KernelState, actions: Seq<Action>) -> bool {
+    let n = a.fs().inode(a.exec_file());
+    &&& b.pending() == Pending::Nothing
+    &&& actions.len() >= 1
+    &&& forall|k: int|
+        0 <= k < actions.len() - 1 ==> loads_into(
+            b.memory(),
+            n.data_at as int,
+            n.data_len as int,
+            #[trigger] actions[k],
+        )
+    &&& actions.last() matches Action::Exec { sp, .. } && super::process::STACK_BOTTOM <= sp
+        < super::process::STACK_TOP
+    &&& forall|d: int|
+        0 <= d < MAX_FDS ==> #[trigger] b.files().fd(d) == file::exec_fd(a.files(), d)
+    &&& b.ids() == a.ids() && b.blocked() == a.blocked() && b.cwd() == a.cwd()
+    &&& b.pid() == a.pid() && b.ppid() == a.ppid() && b.procs() == a.procs()
+    &&& b.zombies() == a.zombies() && b.next_pid() == a.next_pid()
+}
+
+/// What the bytes an `execve` asked for do: it goes on, or, once it has its
+/// file's program headers, starts the program.
+pub open spec fn exec_copied_spec(
+    a: KernelState,
+    b: KernelState,
+    bytes: Seq<u8>,
+    actions: Seq<Action>,
+) -> bool {
+    exec_progress(a, b, actions) || (a.pending() is ExecTable && exec_started(a, b, actions))
+}
+
+/// Whether `b` keeps `a`'s process and processes, but for the `execve`
+/// in progress: what it waits on, and its strings.
+pub open spec fn exec_frame(a: KernelState, b: KernelState) -> bool {
+    &&& b.ids() == a.ids()
+    &&& b.blocked() == a.blocked()
+    &&& b.memory() == a.memory()
+    &&& b.files() == a.files()
+    &&& b.cwd() == a.cwd()
+    &&& b.pid() == a.pid()
+    &&& b.ppid() == a.ppid()
+    &&& b.procs() == a.procs()
+    &&& b.zombies() == a.zombies()
+    &&& b.next_pid() == a.next_pid()
+}
+
+/// The bytes `execve` asks for at once of a string from `at`: up to the end
+/// of its page, so that a fault ends the copy at a page.
+fn string_chunk(at: u64) -> (r: u64)
+    ensures
+        1 <= r <= PAGE,
+        r == PAGE - at % PAGE,
+{
+    PAGE - at % PAGE
+}
+
+/// Ends the `execve` in progress with error `e`.
+fn exec_fail(state: &mut KernelState, e: i64) -> (actions: Vec<Action>)
+    requires
+        old(state).wf(),
+        0 < e <= 4095,
+    ensures
+        final(state).wf(),
+        same_fs(*old(state), *final(state)),
+        final(state).tty() == old(state).tty(),
+        exec_frame(*old(state), *final(state)),
+        actions@ == seq![Action::Return((-e) as i64)],
+        final(state).pending() == Pending::Nothing,
+{
+    state.pending = Pending::Nothing;
+    state.exec.args = Vec::new();
+    state.exec.env = Vec::new();
+    state.exec.cur = Vec::new();
+    state.exec.total = 0;
+    let mut actions = Vec::new();
+    actions.push(Action::Return(-e));
+    actions
+}
+
+/// Asks for the file's ELF header, the lists copied.
+fn exec_header(state: &mut KernelState) -> (actions: Vec<Action>)
+    requires
+        old(state).wf(),
+        old(state).exec.ino < old(state).fs.len(),
+        old(state).fs.inode(old(state).exec.ino as int).kind == Kind::Regular,
+        old(state).exec.args@.len() >= 1,
+    ensures
+        final(state).wf(),
+        same_fs(*old(state), *final(state)),
+        final(state).tty() == old(state).tty(),
+        exec_frame(*old(state), *final(state)),
+        exec_progress(*old(state), *final(state), actions@),
+{
+    let n = state.fs.get(state.exec.ino);
+    if (n.data_len as u64) < elf::HEADER_SIZE {
+        return exec_fail(state, ENOEXEC);
+    }
+    state.pending = Pending::ExecHeader;
+    let mut actions = Vec::new();
+    actions.push(Action::ReadFile { at: n.data_at, len: elf::HEADER_SIZE });
+    actions
+}
+
+/// Asks for entry `index` of the list of variables if `env`, or of
+/// arguments; at the end of a null list, goes on as after its last entry.
+fn exec_next(state: &mut KernelState, env: bool, index: u64) -> (actions: Vec<Action>)
+    requires
+        old(state).wf(),
+        old(state).exec.ino < old(state).fs.len(),
+        old(state).fs.inode(old(state).exec.ino as int).kind == Kind::Regular,
+        env ==> old(state).exec.args@.len() >= 1,
+    ensures
+        final(state).wf(),
+        same_fs(*old(state), *final(state)),
+        final(state).tty() == old(state).tty(),
+        exec_frame(*old(state), *final(state)),
+        exec_progress(*old(state), *final(state), actions@),
+{
+    let list = if env {
+        state.exec.envp
+    } else {
+        state.exec.argv
+    };
+    if list == 0 {
+        return if env {
+            exec_header(state)
+        } else {
+            exec_args_end(state)
+        };
+    }
+    if list >= USER_LIMIT || (USER_LIMIT - list) / 8 <= index {
+        return exec_fail(state, EFAULT);
+    }
+    state.pending = Pending::ExecPointer { env, index };
+    let mut actions = Vec::new();
+    actions.push(Action::CopyFromUser { address: list + 8 * index, len: 8, to: Sink::Kernel });
+    actions
+}
+
+/// Ends the list of arguments: an empty one gets an empty string, as Linux
+/// gives it; then asks for the first variable.
+fn exec_args_end(state: &mut KernelState) -> (actions: Vec<Action>)
+    requires
+        old(state).wf(),
+        old(state).exec.ino < old(state).fs.len(),
+        old(state).fs.inode(old(state).exec.ino as int).kind == Kind::Regular,
+    ensures
+        final(state).wf(),
+        same_fs(*old(state), *final(state)),
+        final(state).tty() == old(state).tty(),
+        exec_frame(*old(state), *final(state)),
+        exec_progress(*old(state), *final(state), actions@),
+{
+    if state.exec.args.len() == 0 {
+        if state.exec.total >= ARG_MAX {
+            return exec_fail(state, E2BIG);
+        }
+        state.exec.args.push(Vec::new());
+        state.exec.total += 1;
+    }
+    let list = state.exec.envp;
+    if list == 0 {
+        return exec_header(state);
+    }
+    if list >= USER_LIMIT || (USER_LIMIT - list) / 8 == 0 {
+        return exec_fail(state, EFAULT);
+    }
+    state.pending = Pending::ExecPointer { env: true, index: 0 };
+    let mut actions = Vec::new();
+    actions.push(Action::CopyFromUser { address: list, len: 8, to: Sink::Kernel });
+    actions
+}
+
+/// The first `n` bytes of `bytes` hold no zero byte; returns where the first
+/// is, if one is.
+fn find_nul(bytes: &[u8]) -> (r: Option<usize>)
+    ensures
+        match r {
+            Some(n) => n < bytes@.len() && bytes@[n as int] == 0 && forall|k: int|
+                0 <= k < n ==> bytes@[k] != 0,
+            None => forall|k: int| 0 <= k < bytes@.len() ==> bytes@[k] != 0,
+        },
+{
+    let mut n: usize = 0;
+    while n < bytes.len()
+        invariant
+            n <= bytes@.len(),
+            forall|k: int| 0 <= k < n ==> bytes@[k] != 0,
+        decreases bytes@.len() - n,
+    {
+        if bytes[n] == 0 {
+            return Some(n);
+        }
+        n += 1;
+    }
+    None
+}
+
+/// What the bytes an `execve` asked for do.
+fn exec_copied(state: &mut KernelState, bytes: &[u8]) -> (actions: Vec<Action>)
+    requires
+        old(state).wf(),
+        old(state).pending() is ExecPath || old(state).pending() is ExecPointer || old(
+            state,
+        ).pending() is ExecString || old(state).pending() is ExecHeader || old(
+            state,
+        ).pending() is ExecTable,
+    ensures
+        final(state).wf(),
+        same_fs(*old(state), *final(state)),
+        final(state).tty() == old(state).tty(),
+        !(old(state).pending() is ExecTable) ==> exec_frame(*old(state), *final(state)),
+        final(state).pid() == old(state).pid(),
+        final(state).ppid() == old(state).ppid(),
+        final(state).procs() == old(state).procs(),
+        final(state).zombies() == old(state).zombies(),
+        final(state).cwd() == old(state).cwd(),
+        exec_copied_spec(*old(state), *final(state), bytes@, actions@),
+{
+    match state.pending {
+        Pending::ExecPath { argv, envp, .. } => {
+            state.pending = Pending::Nothing;
+            let n = match find_nul(bytes) {
+                Some(n) => n,
+                None => {
+                    let e = if bytes.len() >= PATH_MAX {
+                        ENAMETOOLONG
+                    } else {
+                        EFAULT
+                    };
+                    return exec_fail(state, e);
+                },
+            };
+            if n == 0 {
+                return exec_fail(state, ENOENT);
+            }
+            let path = slice_prefix(bytes, n);
+            let creds = Creds { uid: state.euid, gid: state.egid };
+            match state.fs.open_exec(state.cwd, path.as_slice(), creds) {
+                Err(e) => exec_fail(state, e),
+                Ok(ino) => {
+                    state.exec.ino = ino;
+                    state.exec.path = path;
+                    state.exec.argv = argv;
+                    state.exec.envp = envp;
+                    state.exec.args = Vec::new();
+                    state.exec.env = Vec::new();
+                    state.exec.cur = Vec::new();
+                    state.exec.total = 0;
+                    exec_next(state, false, 0)
+                },
+            }
+        },
+        Pending::ExecPointer { env, index } => {
+            if bytes.len() < 8 {
+                return exec_fail(state, EFAULT);
+            }
+            let ptr = read_u64(bytes, 0);
+            if ptr == 0 {
+                return if env {
+                    exec_header(state)
+                } else {
+                    exec_args_end(state)
+                };
+            }
+            let count = if env {
+                state.exec.env.len()
+            } else {
+                state.exec.args.len()
+            };
+            if count >= super::stack::MAX_STRINGS {
+                return exec_fail(state, E2BIG);
+            }
+            if ptr >= USER_LIMIT {
+                return exec_fail(state, EFAULT);
+            }
+            state.exec.cur = Vec::new();
+            let asked = string_chunk(ptr);
+            state.pending = Pending::ExecString { env, index, at: ptr, asked };
+            let mut actions = Vec::new();
+            actions.push(Action::CopyFromUser { address: ptr, len: asked, to: Sink::Kernel });
+            actions
+        },
+        Pending::ExecString { env, index, at, asked } => {
+            match find_nul(bytes) {
+                Some(n) => {
+                    if n >= MAX_ARG_STRLEN - state.exec.cur.len() {
+                        return exec_fail(state, E2BIG);
+                    }
+                    let len = state.exec.cur.len() + n;
+                    if state.exec.total + len + 1 > ARG_MAX {
+                        return exec_fail(state, E2BIG);
+                    }
+                    let mut string = Vec::new();
+                    core::mem::swap(&mut string, &mut state.exec.cur);
+                    let mut k = 0;
+                    while k < n
+                        invariant
+                            k <= n < bytes@.len(),
+                            string@.len() == len - n + k,
+                        decreases n - k,
+                    {
+                        string.push(bytes[k]);
+                        k += 1;
+                    }
+                    let count = if env {
+                        state.exec.env.len()
+                    } else {
+                        state.exec.args.len()
+                    };
+                    if count >= super::stack::MAX_STRINGS || index == u64::MAX {
+                        return exec_fail(state, E2BIG);
+                    }
+                    if env {
+                        state.exec.env.push(string);
+                    } else {
+                        state.exec.args.push(string);
+                    }
+                    state.exec.total = state.exec.total + len + 1;
+                    exec_next(state, env, index + 1)
+                },
+                None => {
+                    if (bytes.len() as u64) < asked {
+                        return exec_fail(state, EFAULT);
+                    }
+                    if bytes.len() >= MAX_ARG_STRLEN - state.exec.cur.len() {
+                        return exec_fail(state, E2BIG);
+                    }
+                    let mut k = 0;
+                    while k < bytes.len()
+                        invariant
+                            k <= bytes@.len(),
+                            state.exec.cur@.len() == old(state).exec.cur@.len() + k,
+                        decreases bytes@.len() - k,
+                    {
+                        state.exec.cur.push(bytes[k]);
+                        k += 1;
+                    }
+                    let next = at + asked;
+                    if next >= USER_LIMIT {
+                        return exec_fail(state, EFAULT);
+                    }
+                    let more = string_chunk(next);
+                    state.pending = Pending::ExecString { env, index, at: next, asked: more };
+                    let mut actions = Vec::new();
+                    actions.push(
+                        Action::CopyFromUser { address: next, len: more, to: Sink::Kernel },
+                    );
+                    actions
+                },
+            }
+        },
+        Pending::ExecHeader => {
+            let n = state.fs.get(state.exec.ino);
+            let (data_at, data_len) = (n.data_at, n.data_len as u64);
+            let h = match elf::parse_header(bytes) {
+                Ok(h) => h,
+                // shortcut: no `#!` scripts; run their interpreter when a
+                // program needs one.
+                Err(_) => return exec_fail(state, ENOEXEC),
+            };
+            let size = h.phnum * elf::PHENT;
+            if h.phoff > data_len || size > data_len - h.phoff {
+                return exec_fail(state, ENOEXEC);
+            }
+            proof {
+                state.fs.lemma_file_in(state.initramfs_len as int, state.exec.ino as int);
+            }
+            state.pending = Pending::ExecTable { header: h };
+            let mut actions = Vec::new();
+            actions.push(Action::ReadFile { at: data_at + h.phoff as usize, len: size });
+            actions
+        },
+        Pending::ExecTable { header } => {
+            let n = state.fs.get(state.exec.ino);
+            let (data_at, data_len) = (n.data_at, n.data_len);
+            proof {
+                state.fs.lemma_file_in(state.initramfs_len as int, state.exec.ino as int);
+            }
+            match elf::parse_segments(header, bytes, data_len as u64) {
+                // shortcut: no dynamic linking; load the interpreter when a
+                // program needs one.
+                Err(_) => exec_fail(state, ENOEXEC),
+                Ok(exe) => exec_load(state, exe, data_at, data_len),
+            }
+        },
+        _ => Vec::new(),
+    }
+}
+
+/// The auxiliary vector of program `exe`, for a process with IDs `ids`.
+fn aux_vector(exe: &elf::Executable, ids: (u32, u32, u32, u32)) -> (r: Vec<(u64, u64)>)
+    ensures
+        r@.len() == 14,
+{
+    use super::stack::*;
+    let mut aux = Vec::new();
+    aux.push((AT_PHDR, exe.phdr));
+    aux.push((AT_PHENT, exe.phent));
+    aux.push((AT_PHNUM, exe.phnum));
+    aux.push((AT_PAGESZ, PAGE));
+    aux.push((AT_BASE, 0));
+    aux.push((AT_FLAGS, 0));
+    aux.push((AT_ENTRY, exe.entry));
+    aux.push((AT_UID, ids.0 as u64));
+    aux.push((AT_EUID, ids.1 as u64));
+    aux.push((AT_GID, ids.2 as u64));
+    aux.push((AT_EGID, ids.3 as u64));
+    // FP and ASIMD: every CPU the kernel runs on has both.
+    aux.push((AT_HWCAP, 0b11));
+    aux.push((AT_CLKTCK, 100));
+    aux.push((AT_SECURE, 0));
+    aux
+}
+
+/// Adds to `actions` the writes that put `bytes` in `memory` at `address`,
+/// each into the frame its page maps; returns false if a page is not
+/// mapped.
+fn write_through(memory: &Memory, address: u64, bytes: &[u8], actions: &mut Vec<Action>) -> (r:
+    bool)
+    requires
+        memory.wf(),
+        address + bytes@.len() <= USER_LIMIT,
+    ensures
+        final(actions)@.len() >= old(actions)@.len(),
+        forall|j: int|
+            0 <= j < old(actions)@.len() ==> #[trigger] final(actions)@[j] == old(actions)@[j],
+        forall|j: int, at: int, len: int|
+            old(actions)@.len() <= j < final(actions)@.len() ==> #[trigger] loads_into(
+                *memory,
+                at,
+                len,
+                final(actions)@[j],
+            ),
+{
+    let total = bytes.len();
+    let ghost before = actions@;
+    let mut done: usize = 0;
+    while done < total
+        invariant
+            memory.wf(),
+            address + bytes@.len() <= USER_LIMIT,
+            total == bytes@.len(),
+            done <= bytes@.len(),
+            actions@.len() >= before.len(),
+            before == old(actions)@,
+            forall|j: int| 0 <= j < before.len() ==> #[trigger] actions@[j] == before[j],
+            forall|j: int, at: int, len: int|
+                before.len() <= j < actions@.len() ==> #[trigger] loads_into(
+                    *memory,
+                    at,
+                    len,
+                    actions@[j],
+                ),
+        decreases bytes@.len() - done,
+    {
+        let at = address + done as u64;
+        let offset = at % PAGE;
+        let room = (PAGE - offset) as usize;
+        let n = if total - done < room {
+            total - done
+        } else {
+            room
+        };
+        assert(at / PAGE < VPN_LIMIT) by {
+            assert(USER_LIMIT <= VPN_LIMIT * PAGE);
+        }
+        let m = match memory.tables().lookup(at / PAGE) {
+            Some(m) => m,
+            None => return false,
+        };
+        let mut piece: Vec<u8> = Vec::new();
+        let mut k: usize = 0;
+        while k < n
+            invariant
+                done + n <= bytes@.len(),
+                total == bytes@.len(),
+                k <= n,
+                piece@.len() == k,
+            decreases n - k,
+        {
+            piece.push(bytes[done + k]);
+            k += 1;
+        }
+        proof {
+            assert(memory.translate(at / PAGE) is Some);
+            assert(maps_frame(*memory, m.frame));
+        }
+        let ghost prior = actions@;
+        actions.push(Action::WriteFrame { frame: m.frame, offset, bytes: piece });
+        proof {
+            assert forall|j: int, at2: int, len2: int|
+                before.len() <= j < actions@.len() implies #[trigger] loads_into(
+                *memory,
+                at2,
+                len2,
+                actions@[j],
+            ) by {
+                if j < prior.len() {
+                    assert(actions@[j] == prior[j]);
+                }
+            }
+        }
+        done += n;
+    }
+    true
+}
+
+/// Loads program `exe`, from the file of `data_len` bytes at `data_at` in
+/// the initramfs, in place of the running process's memory, with the
+/// arguments and variables the `execve` copied.
+fn exec_load(
+    state: &mut KernelState,
+    exe: elf::Executable,
+    data_at: usize,
+    data_len: usize,
+) -> (actions: Vec<Action>)
+    requires
+        old(state).wf(),
+        old(state).exec.args@.len() >= 1,
+        data_at + data_len <= old(state).initramfs_len,
+        old(state).pending() is ExecTable,
+        data_at == old(state).fs().inode(old(state).exec_file()).data_at,
+        data_len == old(state).fs().inode(old(state).exec_file()).data_len,
+        forall|i: int|
+            0 <= i < exe.segments@.len() ==> elf::segment_ok(
+                #[trigger] exe.segments@[i],
+                data_len as int,
+            ),
+    ensures
+        final(state).wf(),
+        same_fs(*old(state), *final(state)),
+        final(state).tty() == old(state).tty(),
+        final(state).pid() == old(state).pid(),
+        final(state).ppid() == old(state).ppid(),
+        final(state).procs() == old(state).procs(),
+        final(state).zombies() == old(state).zombies(),
+        final(state).cwd() == old(state).cwd(),
+        exec_progress(*old(state), *final(state), actions@) || exec_started(
+            *old(state),
+            *final(state),
+            actions@,
+        ),
+{
+    // The heap starts on the page after the last segment's end.
+    let mut end: u64 = 0;
+    let mut i = 0;
+    while i < exe.segments.len()
+        invariant
+            end <= USER_LIMIT,
+            forall|i: int|
+                0 <= i < exe.segments@.len() ==> elf::segment_ok(
+                    #[trigger] exe.segments@[i],
+                    data_len as int,
+                ),
+        decreases exe.segments@.len() - i,
+    {
+        let s = exe.segments[i];
+        assert(elf::segment_ok(s, data_len as int));
+        if s.vaddr + s.memsz > end {
+            end = s.vaddr + s.memsz;
+        }
+        i += 1;
+    }
+    let brk = (end + (PAGE - 1)) / PAGE * PAGE;
+    let ids = (state.uid, state.euid, state.gid, state.egid);
+    let aux = aux_vector(&exe, ids);
+    // shortcut: fixed bytes, not random ones; read a hardware random number
+    // generator when the kernel has a driver for one.
+    let random = [
+        0x74u8,
+        0x6f,
+        0x79,
+        0x6b,
+        0x65,
+        0x72,
+        0x6e,
+        0x65,
+        0x6c,
+        0x20,
+        0x72,
+        0x61,
+        0x6e,
+        0x64,
+        0x6f,
+        0x6d,
+    ];
+    let image = match super::stack::initial_stack(
+        super::process::STACK_TOP,
+        super::process::STACK_BOTTOM,
+        state.exec.args.as_slice(),
+        state.exec.env.as_slice(),
+        state.exec.path.as_slice(),
+        aux.as_slice(),
+        random,
+    ) {
+        Some(image) => image,
+        None => return exec_fail(state, E2BIG),
+    };
+    let ghost a = *state;
+    let ghost fa = state.frames;
+    proof {
+        a.memory.lemma_fits_frames(fa);
+    }
+    let mut memory = match Memory::new(&mut state.frames, brk) {
+        Some(memory) => memory,
+        None => {
+            proof {
+                lemma_table_same_frames(a, state.frames);
+            }
+            return exec_fail(state, ENOMEM);
+        },
+    };
+    let ghost fb0 = state.frames;
+    let fills = match super::process::load(&mut memory, &mut state.frames, &exe, data_len as u64) {
+        Some(fills) => fills,
+        None => {
+            memory.release(&mut state.frames);
+            proof {
+                lemma_table_same_frames(a, state.frames);
+            }
+            return exec_fail(state, ENOMEM);
+        },
+    };
+    let mut actions = Vec::new();
+    let mut k = 0;
+    while k < fills.len()
+        invariant
+            data_at + data_len <= a.initramfs_len,
+            super::process::fills_ok(memory, fills@, data_len as u64),
+            forall|j: int|
+                0 <= j < actions@.len() ==> loads_into(
+                    memory,
+                    data_at as int,
+                    data_len as int,
+                    #[trigger] actions@[j],
+                ),
+        decreases fills@.len() - k,
+    {
+        let fill = fills[k];
+        assert(fill.offset + fill.len <= data_len);
+        actions.push(
+            Action::LoadPage {
+                frame: fill.frame,
+                offset: fill.at,
+                from: data_at + fill.offset as usize,
+                len: fill.len,
+            },
+        );
+        proof {
+            assert(memory.translate(fill.vpn) is Some);
+            assert(maps_frame(memory, fill.frame));
+        }
+        k += 1;
+    }
+    // The stack: its words, then its strings.
+    let mut words = Vec::new();
+    let mut w = 0;
+    while w < image.words.len()
+        decreases image.words@.len() - w,
+    {
+        meta::push_le(&mut words, image.words[w], 8);
+        w += 1;
+    }
+    if image.bytes_at > USER_LIMIT || image.bytes.len() as u64 > USER_LIMIT - image.bytes_at
+        || image.sp > USER_LIMIT || words.len() as u64 > USER_LIMIT - image.sp || !write_through(
+        &memory,
+        image.sp,
+        words.as_slice(),
+        &mut actions,
+    ) || !write_through(&memory, image.bytes_at, image.bytes.as_slice(), &mut actions) {
+        memory.release(&mut state.frames);
+        proof {
+            lemma_table_same_frames(a, state.frames);
+        }
+        return exec_fail(state, ENOMEM);
+    }
+    // No error can happen from here: the new memory replaces the old.
+
+    let ghost fb = state.frames;
+    let ghost fresh = memory;
+    proof {
+        assert forall|f: u64| #[trigger] fa.allocated().contains(f) implies fb.allocated().contains(
+            f,
+        ) by {
+            fresh.lemma_others_def(fb, f);
+        }
+        fresh.lemma_fits_frames(fb);
+        a.memory.lemma_grow(fa, fb);
+    }
+    core::mem::swap(&mut state.memory, &mut memory);
+    memory.release(&mut state.frames);
+    proof {
+        lemma_table_exec(
+            a.pid,
+            a.ppid,
+            a.procs@,
+            a.zombies@,
+            a.next_pid,
+            fa,
+            a.memory,
+            a.files,
+            a.fs,
+            a.kernel@,
+            fresh,
+            fb,
+            state.frames,
+        );
+    }
+    let ghost files = state.files;
+    file::close_cloexec(&state.fs, &mut state.files);
+    proof {
+        lemma_table_files(
+            state.pid,
+            state.ppid,
+            state.procs@,
+            state.zombies@,
+            state.next_pid,
+            state.frames,
+            state.memory,
+            files,
+            state.fs,
+            state.kernel@,
+            state.files,
+        );
+    }
+    state.pending = Pending::Nothing;
+    state.segments = Vec::new();
+    state.exec.args = Vec::new();
+    state.exec.env = Vec::new();
+    state.exec.cur = Vec::new();
+    state.exec.total = 0;
+    let ghost before = actions@;
+    actions.push(Action::Exec { entry: exe.entry, sp: image.sp });
+    proof {
+        assert(state.memory == fresh);
+        assert forall|k: int| 0 <= k < actions@.len() - 1 implies loads_into(
+            state.memory,
+            data_at as int,
+            data_len as int,
+            #[trigger] actions@[k],
+        ) by {
+            assert(actions@[k] == before[k]);
+        }
+        assert(image.words@.len() >= 1);
+        assert(state.pending() == Pending::Nothing);
+        assert(actions@.last() == Action::Exec { entry: exe.entry, sp: image.sp });
+        assert(super::process::STACK_BOTTOM <= image.sp < super::process::STACK_TOP);
+        assert(forall|d: int|
+            0 <= d < MAX_FDS ==> #[trigger] state.files().fd(d) == file::exec_fd(a.files(), d));
+        assert(state.ids() == a.ids() && state.blocked() == a.blocked() && state.cwd() == a.cwd());
+        assert(state.pid() == a.pid() && state.ppid() == a.ppid() && state.procs() == a.procs());
+        assert(state.zombies() == a.zombies() && state.next_pid() == a.next_pid());
+        assert(exec_started(a, *state, actions@));
+    }
+    actions
+}
+
 fn memory_syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> (actions: Vec<Action>)
     requires
         old(state).wf(),
@@ -6975,7 +8040,8 @@ fn copied_in(state: &mut KernelState, bytes: &[u8]) -> (actions: Vec<Action>)
         same_fs(*old(state), *final(state)),
         !(old(state).pending() matches Pending::PathFor { call: PathCall::Chdir, .. })
             ==> final(state).cwd() == old(state).cwd(),
-        !(old(state).pending() is OpenPath) ==> final(state).files() == old(state).files(),
+        !(old(state).pending() is OpenPath || old(state).pending() is ExecTable)
+            ==> final(state).files() == old(state).files(),
         !(old(state).pending() is TermiosIn || old(state).pending() is WinsizeIn || old(
             state,
         ).pending() is Write || old(state).pending() is WritevData) ==> final(state).tty() == old(
@@ -6987,6 +8053,15 @@ fn copied_in(state: &mut KernelState, bytes: &[u8]) -> (actions: Vec<Action>)
     if let Pending::OpenPath { dirfd, flags, .. } = state.pending {
         state.pending = Pending::Nothing;
         return open_done(state, dirfd, flags, bytes);
+    }
+    let exec =
+        matches!(
+        state.pending,
+        Pending::ExecPath { .. } | Pending::ExecPointer { .. } | Pending::ExecString { .. }
+            | Pending::ExecHeader | Pending::ExecTable { .. }
+    );
+    if exec {
+        return exec_copied(state, bytes);
     }
     if let Pending::Write { address, asked, done } = state.pending {
         return write_done(state, bytes, address, asked, done);
@@ -9116,5 +10191,220 @@ mod tests {
             [Action::Return(-EFAULT)]
         );
         assert!(state.zombies.is_empty());
+    }
+
+    /// A static aarch64 executable of 512 bytes: its one segment, readable
+    /// and executable, holds the whole file at 0x40_0000, its headers
+    /// included; it starts at 0x40_0080.
+    fn elf() -> Vec<u8> {
+        let mut f = vec![0u8; 0x200];
+        f[0..4].copy_from_slice(b"\x7fELF");
+        f[4] = 2;
+        f[5] = 1;
+        f[6] = 1;
+        f[16..18].copy_from_slice(&2u16.to_le_bytes());
+        f[18..20].copy_from_slice(&183u16.to_le_bytes());
+        f[24..32].copy_from_slice(&0x40_0080u64.to_le_bytes());
+        f[32..40].copy_from_slice(&64u64.to_le_bytes());
+        f[52..54].copy_from_slice(&64u16.to_le_bytes());
+        f[54..56].copy_from_slice(&56u16.to_le_bytes());
+        f[56..58].copy_from_slice(&1u16.to_le_bytes());
+        let h = &mut f[64..120];
+        h[0..4].copy_from_slice(&1u32.to_le_bytes());
+        h[4..8].copy_from_slice(&5u32.to_le_bytes());
+        h[16..24].copy_from_slice(&0x40_0000u64.to_le_bytes());
+        h[24..32].copy_from_slice(&0x40_0000u64.to_le_bytes());
+        h[32..40].copy_from_slice(&0x200u64.to_le_bytes());
+        h[40..48].copy_from_slice(&0x200u64.to_le_bytes());
+        h[48..56].copy_from_slice(&0x1000u64.to_le_bytes());
+        f
+    }
+
+    /// A process with room for 200 frames, and a file tree with the
+    /// program, a file that is executable but not ELF, and one that is not
+    /// executable; and the archive.
+    fn exec_state() -> (KernelState, Vec<u8>) {
+        let program = elf();
+        let archive = crate::core::cpio::tests::archive(&[
+            ("bin", 0o040755, b""),
+            ("bin/prog", 0o100755, &program),
+            ("bin/script", 0o100755, &[b'#'; 100]),
+            ("dev", 0o040755, b""),
+            ("dev/console", 0o020600, b""),
+            ("etc", 0o040755, b""),
+            ("etc/passwd", 0o100644, b"root:x:0:0:root:/root:/bin/sh\n"),
+        ]);
+        let fs = Fs::from_archive(&archive).unwrap();
+        let mut frames = FrameAllocator::new(0x80000, 200);
+        let memory = Memory::new(&mut frames, 0x56_2000).unwrap();
+        (KernelState::new(frames, memory, fs, archive.len()), archive)
+    }
+
+    /// Starts `execve` of `path`, with its lists at `argv` and `envp`.
+    fn execve(state: &mut KernelState, path: &[u8], argv: u64, envp: u64) -> Vec<Action> {
+        assert_eq!(
+            syscall(state, SYS_EXECVE, [0x1000, argv, envp, 0, 0, 0]),
+            [Action::CopyFromUser {
+                address: 0x1000,
+                len: PATH_MAX as u64,
+                to: Sink::Kernel
+            }]
+        );
+        let mut bytes = path.to_vec();
+        bytes.push(0);
+        step(state, Event::CopiedIn { bytes })
+    }
+
+    fn copied_in(state: &mut KernelState, bytes: &[u8]) -> Vec<Action> {
+        step(
+            state,
+            Event::CopiedIn {
+                bytes: bytes.to_vec(),
+            },
+        )
+    }
+
+    #[test]
+    fn execve_refuses_paths_as_linux_does() {
+        let (mut state, _) = exec_state();
+        assert_eq!(
+            syscall(&mut state, SYS_EXECVE, [USER_LIMIT, 0, 0, 0, 0, 0]),
+            [Action::Return(-EFAULT)]
+        );
+        for (path, error) in [
+            (&b""[..], ENOENT),
+            (b"/bin/nope", ENOENT),
+            (b"/etc/passwd", fs::EACCES),
+            (b"/etc/passwd/x", ENOTDIR),
+        ] {
+            assert_eq!(
+                execve(&mut state, path, 0, 0),
+                [Action::Return(-error)],
+                "{path:?}"
+            );
+        }
+        // No zero byte: a fault before one.
+        syscall(&mut state, SYS_EXECVE, [0x1000, 0, 0, 0, 0, 0]);
+        assert_eq!(copied_in(&mut state, b"/bin"), [Action::Return(-EFAULT)]);
+    }
+
+    #[test]
+    fn execve_loads_the_program_and_its_stack() {
+        let (mut state, archive) = exec_state();
+        let program = elf();
+        let at = archive
+            .windows(program.len())
+            .position(|w| w == program.as_slice())
+            .unwrap();
+        // Descriptor 1, close-on-exec, closes; 0 and 2 stay.
+        syscall(
+            &mut state,
+            SYS_FCNTL,
+            [1, file::F_SETFD, file::FD_CLOEXEC, 0, 0, 0],
+        );
+        // argv at 0x2000: one argument, at 0x3000; no environment.
+        assert_eq!(
+            execve(&mut state, b"/bin/prog", 0x2000, 0),
+            [Action::CopyFromUser {
+                address: 0x2000,
+                len: 8,
+                to: Sink::Kernel
+            }]
+        );
+        assert_eq!(
+            copied_in(&mut state, &0x3000u64.to_le_bytes()),
+            [Action::CopyFromUser {
+                address: 0x3000,
+                len: PAGE,
+                to: Sink::Kernel
+            }]
+        );
+        assert_eq!(
+            copied_in(&mut state, b"prog\0"),
+            [Action::CopyFromUser {
+                address: 0x2008,
+                len: 8,
+                to: Sink::Kernel
+            }]
+        );
+        assert_eq!(
+            copied_in(&mut state, &0u64.to_le_bytes()),
+            [Action::ReadFile { at, len: 64 }]
+        );
+        assert_eq!(
+            copied_in(&mut state, &program[..64]),
+            [Action::ReadFile {
+                at: at + 64,
+                len: 56
+            }]
+        );
+        let actions = copied_in(&mut state, &program[64..120]);
+        // The code page, from the file; the stack's pages, zeroed; then the
+        // stack's contents; then the program's start.
+        let Some(Action::Exec { entry, sp }) = actions.last() else {
+            panic!("{actions:?}");
+        };
+        assert_eq!(*entry, 0x40_0080);
+        assert!(*sp % 16 == 0 && *sp < crate::core::process::STACK_TOP);
+        let code = state.tables().lookup(0x400).unwrap().frame;
+        assert!(actions.contains(&Action::LoadPage {
+            frame: code,
+            offset: 0,
+            from: at,
+            len: 0x200
+        }));
+        let stack = state.tables().lookup(*sp / PAGE).unwrap().frame;
+        assert!(actions.iter().any(
+            |a| matches!(a, Action::WriteFrame { frame, offset, bytes } if *frame == stack
+                && *offset == *sp % PAGE && bytes[..8] == 1u64.to_le_bytes())
+        ));
+        // AT_EXECFN's string is the path, not the first argument.
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, Action::WriteFrame { bytes, .. }
+            if bytes.windows(10).any(|w| w == b"/bin/prog\0")))
+        );
+        assert!(state.files.get(1).is_none());
+        assert!(state.files.get(0).is_some() && state.files.get(2).is_some());
+        assert_eq!(state.pending, Pending::Nothing);
+    }
+
+    #[test]
+    fn execve_refuses_a_file_that_is_not_elf_and_long_arguments() {
+        let (mut state, _) = exec_state();
+        assert_eq!(
+            execve(&mut state, b"/bin/script", 0, 0)[0],
+            Action::ReadFile {
+                at: match state.pending {
+                    Pending::ExecHeader => {
+                        let n = state.fs.get(state.exec.ino);
+                        n.data_at
+                    },
+                    _ => panic!(),
+                },
+                len: 64
+            }
+        );
+        assert_eq!(
+            copied_in(&mut state, &[b'#'; 64]),
+            [Action::Return(-ENOEXEC)]
+        );
+        // An argument of MAX_ARG_STRLEN bytes or more is too long.
+        execve(&mut state, b"/bin/prog", 0x2000, 0);
+        copied_in(&mut state, &0x3000u64.to_le_bytes());
+        let page = [b'a'; PAGE as usize];
+        for _ in 0..MAX_ARG_STRLEN / PAGE as usize - 1 {
+            assert!(matches!(
+                copied_in(&mut state, &page)[..],
+                [Action::CopyFromUser { .. }]
+            ));
+        }
+        assert_eq!(copied_in(&mut state, &page), [Action::Return(-E2BIG)]);
+        // A fault inside an argument.
+        execve(&mut state, b"/bin/prog", 0x2000, 0);
+        copied_in(&mut state, &0x3000u64.to_le_bytes());
+        assert_eq!(copied_in(&mut state, b"ab"), [Action::Return(-EFAULT)]);
+        assert_eq!(state.pending, Pending::Nothing);
     }
 }

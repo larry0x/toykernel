@@ -467,3 +467,17 @@ fn the_shell_forks_and_waits() {
         .expect(&output);
     assert!(child < parent && parent < again && again < exit, "{output}");
 }
+
+#[test]
+#[ignore = "needs the kernel image; run `just kernel-boot-test`"]
+fn the_shell_runs_a_program_in_a_child() {
+    // The shell forks for `/bin/echo`, which is not its last command, and
+    // the child calls `execve`, which loads BusyBox afresh.
+    let output = boot(r#"init=/bin/sh -c "echo parent; /bin/echo child; exit 3""#);
+    let parent = output.find("parent\n").expect(&output);
+    let child = output.find("child\n").expect(&output);
+    let exit = output
+        .find("toykernel: init exited with status 3")
+        .expect(&output);
+    assert!(parent < child && child < exit, "{output}");
+}
