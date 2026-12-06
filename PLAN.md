@@ -103,7 +103,7 @@ Prove that the MMU's four-level walk over the descriptors the HAL writes to the 
 - **Delivers:** `initramfs/initramfs.list`, a file list in the format of Linux's `gen_init_cpio`, from which `build.rs` writes a newc archive that the kernel embeds in place of BusyBox. It holds `/bin/busybox` with symlinks for the applets in use, `/dev/console`, `/etc/passwd`, `/etc/group`, `/root`, and `/tmp`. At boot, the kernel builds the file tree from it, and looks up `init=` in it as `execve` would, as root.
 - **Proofs:** `Fs::open_exec` returns only a regular file that the caller may execute, which the path resolves to, following a final symlink, by a walk of its components (step 4a's `resolved`). Its errors are path resolution's, or `EACCES` for a file that is not regular or not executable.
 - **Boot tests:** step 3's tests still pass, with BusyBox now from the initramfs. With `init=/bin/echo hello through a symlink`, the output contains `hello through a symlink`, then the exit line. With `init=/bin/nope`, the kernel panics with `cannot run init /bin/nope: error 2` (`ENOENT`); with `init=/etc/passwd`, with error 13 (`EACCES`).
-- **Manual check:** run `just kernel-run init=/bin/echo hi`. It prints `toykernel: initramfs: 16 inodes`, `hi`, then the exit line.
+- **Manual check:** run `just kernel-run init=/bin/echo hi`. It prints `toykernel: initramfs: 17 inodes`, `hi`, then the exit line.
 
 ### Step 4c: file descriptors, `open`, `read`: BusyBox `cat`
 
@@ -275,9 +275,15 @@ Prove that the MMU's four-level walk over the descriptors the HAL writes to the 
 
 ### Step 6e3: preemption
 
-- **Delivers:** timer preemption: the timer interrupts user code, and the core switches to the next process that may run, round robin.
-- **Proofs:** with $N$ runnable processes and a time slice of $q$ ticks, every runnable process runs within $N \cdot q$ ticks.
-- **Boot test:** with `init=/bin/sh -c "sleep 1; echo done"`, `done` appears no earlier than 1 second after boot.
+- **Delivers:** timer preemption. The EL1 physical timer interrupts user code every 10 ms with a new event, `Tick`; once the running process has used a time slice of `QUANTUM` (2) ticks, the first process that may run runs, and the running one goes to the end of the processes, as one that may run: `wait4`'s path, which `block` now shares with or without a wait. The kernel's waits re-arm a tick that fired, so that it does not keep waking `wfi`. `/dev/null`, a character device the initramfs now holds, opens to read and gives end of file: a non-interactive shell points a background job's input at it.
+- **Proofs:**
+  - A tick within the slice counts it; a tick at its end, with another process that may run, runs the first such process, keeping what step 6b3b proves of the processes; with none, the slice restarts. A tick while a syscall waits on the HAL changes nothing.
+  - The step is fair (`procs::fair`, `lemma_fair`): every other process that may run still may, with strictly fewer processes before it that may (its rank). So, with $N$ processes that may run and a time slice of $q$ ticks, every one runs within $N \cdot q$ ticks, as long as no other event makes a process before it able to run, as a child's exit can its parent.
+  - `openat` opens `/dev/null` to read; to write, it gives `ENXIO`.
+- **Boot test:** with `init=/bin/sh -c "/bin/echo child & set -- 0; while [ $1 -lt 50000 ]; do set -- $(($1 + 1)); done; echo parent"`, `child` appears before `parent`: the shell counts without a syscall, and the child runs only if the timer preempts it.
+- **Checks:** unit tests tick a process alone, tick while a syscall waits, take three processes round robin, skip one blocked in `wait4`, and open and read `/dev/null`. As controls, a slice that never ends, or a preempted process put back as blocked in `wait4`, makes Verus reject the code; and the HAL ignoring the tick makes the boot test fail.
+- **Shortcuts:** a process blocked in a syscall (reading the console, or sleeping) keeps the CPU: the kernel waits in the HAL, and other processes run only once it returns. `/dev/null` cannot be written yet.
+- **Not done from the earlier plan:** the boot test `sh -c "sleep 1; echo done"` passes without preemption, as the shell waits in `wait4` while `sleep` runs; the test above needs it.
 
 ### Step 7: interactive shell: signals and job control
 
@@ -321,6 +327,6 @@ Prove that the MMU's four-level walk over the descriptors the HAL writes to the 
 | 6d: the boundary between the HAL and the core | done |
 | 6e1: signal actions | done |
 | 6e2: `mprotect` | done |
-| 6e3: preemption | not started |
+| 6e3: preemption | done |
 | 7: interactive shell | not started |
 | 8: target utilities and differential testing | not started |
