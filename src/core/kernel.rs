@@ -8521,9 +8521,20 @@ fn writev_done(state: &mut KernelState, bytes: &[u8], next: usize, off: u64, don
         let following = state.segments[next + 1];
         proof {
             // The segment is done: what is left fits as it did.
-            assert(off2 == segment.1 && total == done + segment.1);
-            assert(writev_ok(state.segments@, next + 1, total));
-            assert(0 < state.segments@[next + 1].1);
+            let segs = state.segments@;
+            let len = segs.len() as int;
+            assert(segment == segs[next as int]);
+            assert(off2 == segment.1);
+            assert(total as int == done as int + segs[next as int].1);
+            assert(next + 1 < len && len <= UIO_MAXIOV);
+            lemma_total_split(segs, next as int, len);
+            assert(done as int + self::total(segs, next as int, len) <= MAX_RW_COUNT);
+            assert(total as int + self::total(segs, next + 1, len) <= MAX_RW_COUNT);
+            assert(forall|i: int|
+                0 <= i < segs.len() ==> user_range(#[trigger] segs[i].0, segs[i].1) && segs[i].1
+                    > 0);
+            assert(writev_ok(segs, next + 1, total));
+            assert(0 < segs[next + 1].1);
         }
         state.pending = Pending::WritevData { next: next + 1, off: 0, done: total };
         actions.push(
