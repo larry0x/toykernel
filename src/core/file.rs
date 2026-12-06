@@ -96,6 +96,17 @@ pub const CONSOLE_MAJOR: u32 = 5;
 
 pub const CONSOLE_MINOR: u32 = 1;
 
+/// `/dev/null`'s device numbers: character device 1, 3.
+pub const NULL_MAJOR: u32 = 1;
+
+pub const NULL_MINOR: u32 = 3;
+
+/// Whether inode `ino` is `/dev/null`.
+pub open spec fn null(fs: Fs, ino: int) -> bool {
+    let n = fs.inode(ino);
+    n.kind == Kind::CharDevice && n.rdev_major == NULL_MAJOR && n.rdev_minor == NULL_MINOR
+}
+
 /// Whether inode `ino` is the console.
 pub open spec fn console(fs: Fs, ino: int) -> bool {
     let n = fs.inode(ino);
@@ -789,7 +800,9 @@ pub open spec fn may_mask(flags: u64) -> u32 {
 /// Why `openat` with `flags` refuses inode `ino`, found by path resolution,
 /// for `creds`, in Linux's order; or `None`.
 /// shortcut: the tree is read-only: opening a regular file to write gives
-/// EROFS; make it writable when a program writes files.
+/// EROFS; make it writable when a program writes files. `/dev/null` opens
+/// only to read, which gives end of file: opening it to write gives ENXIO,
+/// until writes reach devices other than the console.
 pub open spec fn open_check(fs: Fs, ino: int, flags: u64, creds: Creds) -> Option<i64> {
     let n = fs.inode(ino);
     if flags & O_CREAT != 0 && flags & O_EXCL != 0 {
@@ -806,7 +819,9 @@ pub open spec fn open_check(fs: Fs, ino: int, flags: u64, creds: Creds) -> Optio
         Some(EROFS)
     } else if !super::perm::permitted(n.mode, n.uid, n.gid, creds, may_mask(flags)) {
         Some(EACCES)
-    } else if n.kind == Kind::CharDevice && !console(fs, ino) {
+    } else if n.kind == Kind::CharDevice && !console(fs, ino) && !(null(fs, ino) && !wants_write(
+        flags,
+    )) {
         Some(ENXIO)
     } else {
         None
@@ -914,7 +929,8 @@ fn check(fs: &Fs, ino: usize, flags: u64, creds: Creds) -> (r: Option<i64>)
         Some(EROFS)
     } else if !permission(n.mode, n.uid, n.gid, creds, mask) {
         Some(EACCES)
-    } else if matches!(n.kind, Kind::CharDevice) && !is_console(n) {
+    } else if matches!(n.kind, Kind::CharDevice) && !is_console(n) && !(n.rdev_major == NULL_MAJOR
+        && n.rdev_minor == NULL_MINOR && !write) {
         Some(ENXIO)
     } else {
         None

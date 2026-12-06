@@ -10948,6 +10948,7 @@ mod tests {
             ("bin/script", 0o100755, &[b'#'; 100]),
             ("dev", 0o040755, b""),
             ("dev/console", 0o020600, b""),
+            ("dev/null", 0o020666, b""),
             ("etc", 0o040755, b""),
             ("etc/passwd", 0o100644, b"root:x:0:0:root:/root:/bin/sh\n"),
         ]);
@@ -11417,6 +11418,25 @@ mod tests {
                 Action::SyncTables,
                 Action::Return(0)
             ]
+        );
+    }
+
+    #[test]
+    fn dev_null_opens_to_read_and_gives_end_of_file() {
+        let (mut state, _) = exec_state();
+        let open = |state: &mut KernelState, flags: u64| {
+            syscall(state, SYS_OPENAT, [AT_FDCWD, 0x1000, flags, 0, 0, 0]);
+            copied_in(state, b"/dev/null\0")
+        };
+        assert_eq!(open(&mut state, file::O_RDONLY), [Action::Return(3)]);
+        assert_eq!(
+            syscall(&mut state, SYS_READ, [3, 0x2000, 10, 0, 0, 0]),
+            [Action::Return(0)]
+        );
+        // Writes reach only the console, for now.
+        assert_eq!(
+            open(&mut state, file::O_WRONLY),
+            [Action::Return(-file::ENXIO)]
         );
     }
 }

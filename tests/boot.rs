@@ -175,7 +175,7 @@ fn runs_init_in_user_mode() {
          toykernel: memory: 256 MiB\n\
          toykernel: heap ok\n\
          toykernel: kernel page tables on: 134 tables\n\
-         toykernel: initramfs: 16 inodes\n\
+         toykernel: initramfs: 17 inodes\n\
          hello from EL0\n\
          ok\n\
          toykernel: unimplemented syscall 999\n\
