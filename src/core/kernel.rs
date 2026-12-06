@@ -3451,13 +3451,13 @@ pub open spec fn copied_in_spec(
             } else {
                 &&& actions == seq![Action::Return(0)]
                 &&& tty::termios_bytes(u.settings()) == bytes.take(TERMIOS_SIZE as int)
-                &&& u.window() == t.window()
-                &&& u.cooked() == t.cooked()
                 &&& if flush {
-                    u.line().len() == 0 && u.lines().len() == 0 && u.taken() == t.taken()
-                        + tty::flat(t.lines())
+                    // Flushed before the settings change, as Linux does.
+                    &&& u.window() == t.window() && u.cooked() == t.cooked()
+                    &&& u.line().len() == 0 && u.lines().len() == 0
+                    &&& u.taken() == t.taken() + tty::flat(t.lines())
                 } else {
-                    u.line() == t.line() && u.lines() == t.lines() && u.taken() == t.taken()
+                    tty::retuned(t, u)
                 }
             }
         },
@@ -9601,10 +9601,10 @@ fn copied_in(state: &mut KernelState, bytes: &[u8]) -> (actions: Vec<Action>)
         if bytes.len() < TERMIOS_SIZE {
             actions.push(Action::Return(-EFAULT));
         } else {
-            state.tty.set_termios(tty::termios_from_bytes(bytes));
             if flush {
                 state.tty.flush();
             }
+            state.tty.set_termios(tty::termios_from_bytes(bytes));
             actions.push(Action::Return(0));
         }
         return actions;

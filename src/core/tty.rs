@@ -491,6 +491,23 @@ proof fn lemma_flat_push(lines: Seq<Seq<u8>>, line: Seq<u8>)
 ///   own.
 ///
 /// shortcut: `ISIG`'s characters are ordinary; step 7d brings signals.
+/// Whether terminal `u` is `t` with new settings: if they turn `ICANON` on
+/// or off, the line being edited, unless empty, joins the completed lines,
+/// as Linux's `n_tty_set_termios` makes every unread byte readable;
+/// shortcut: with `MAX_LINES` lines already, it stays being edited, until a
+/// read makes room. Nothing else changes.
+pub open spec fn retuned(t: Tty, u: Tty) -> bool {
+    &&& u.window() == t.window() && u.taken() == t.taken()
+    &&& if (t.settings().lflag ^ u.settings().lflag) & ICANON != 0 && t.line().len() > 0
+        && t.lines().len() < MAX_LINES {
+        &&& u.line().len() == 0
+        &&& u.lines() == t.lines().push(t.line())
+        &&& u.cooked() == t.cooked() + t.line()
+    } else {
+        u.line() == t.line() && u.lines() == t.lines() && u.cooked() == t.cooked()
+    }
+}
+
 pub open spec fn cook(t: Termios, canon: u32, line: Seq<u8>, lines: Seq<Seq<u8>>, c0: u8) -> (
     Seq<u8>,
     Seq<Seq<u8>>,
@@ -977,20 +994,20 @@ impl Tty {
         self.winsize
     }
 
-    /// Changes the settings, and nothing else.
+    /// Changes the settings to `t`, as [`retuned`] says.
     pub(in crate::core) fn set_termios(&mut self, t: Termios)
         requires
             old(self).wf(),
         ensures
             final(self).wf(),
             final(self).settings() == t,
-            final(self).window() == old(self).window(),
-            final(self).line() == old(self).line(),
-            final(self).lines() == old(self).lines(),
-            final(self).cooked() == old(self).cooked(),
-            final(self).taken() == old(self).taken(),
+            retuned(*old(self), *final(self)),
     {
+        let toggled = (self.termios.lflag ^ t.lflag) & ICANON != 0;
         self.termios = t;
+        if toggled && self.line.len() > 0 && self.lines.len() < MAX_LINES {
+            self.complete();
+        }
     }
 
     /// Changes the window size, and nothing else.
@@ -1360,6 +1377,7 @@ impl Tty {
             final(self).settings() == old(self).settings(),
             final(self).window() == old(self).window(),
             final(self).taken() == old(self).taken(),
+            final(self).cooked() == old(self).cooked() + old(self).line(),
             final(self).column() == old(self).column(),
             final(self).canon() == old(self).canon(),
     {
@@ -1981,9 +1999,14 @@ mod tests {
         let mut t = tty.get_termios();
         t.lflag &= !ICANON;
         tty.set_termios(t);
-        // The next byte delivers the line with it.
+        // It is readable at once, before another byte.
+        assert_eq!(tty.read(10), Some(b"ab".to_vec()));
         type_in(&mut tty, b"c");
-        assert_eq!(tty.read(10), Some(b"abc".to_vec()));
+        assert_eq!(tty.read(10), Some(b"c".to_vec()));
+        // Going back to canonical mode leaves nothing being edited behind.
+        t.lflag |= ICANON;
+        tty.set_termios(t);
+        assert!(!tty.has_line());
     }
 
     #[test]
