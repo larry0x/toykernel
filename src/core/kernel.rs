@@ -7709,34 +7709,38 @@ fn wait4(state: &mut KernelState, args: [u64; 6]) -> (actions: Vec<Action>)
     block(state, Some(WaitFor { want, status, rusage }))
 }
 
-/// Ends the running process, which is not init, with `code`: it becomes a
-/// zombie, its children go to init, and the first process that may run
-/// runs; with none, halts.
-fn exit_process(state: &mut KernelState, status: u16) -> (actions: Vec<Action>)
+/// Whether `b` is `a` once its running process, which is not init, ends
+/// with `status`, and process `k` runs in its place: the running process
+/// becomes a zombie, its children go to init, its memory and descriptors
+/// go, and the console no longer controls its session if it led it.
+pub open spec fn retired(a: KernelState, b: KernelState, k: int, status: u16) -> bool {
+    let zs = procs::adopt_zombies(a.zombies(), a.pid()).push(
+        Zombie { pid: a.pid(), ppid: a.ppid(), status, pgid: a.job().pgid },
+    );
+    let rp = procs::adopt_procs(a.procs(), a.pid());
+    &&& runs(b, rp[k]) && b.procs() == rp.remove(k) && b.zombies() == zs
+    &&& b.next_pid() == a.next_pid() && b.ctty() == released(a)
+    &&& b.pending() == Pending::Nothing && b.ticks() == 0
+}
+
+/// Ends the running process with `status`, and runs process `k` in its
+/// place, as [`retired`] says; returns what process `k` waits on.
+fn retire(state: &mut KernelState, k: usize, status: u16) -> (w: Option<WaitFor>)
     requires
         old(state).wf(),
         old(state).pid() != INIT,
+        k < old(state).procs().len(),
     ensures
         final(state).wf(),
         same_fs(*old(state), *final(state)),
         final(state).tty() == old(state).tty(),
-        exit_spec(*old(state), *final(state), status, actions@),
+        retired(*old(state), *final(state), k as int, status),
+        w == old(state).procs()[k as int].wait,
 {
-    let mut zs = procs::adopt_zombies_of(state.zombies.as_slice(), state.pid);
-    zs.push(Zombie { pid: state.pid, ppid: state.ppid, status, pgid: state.job.pgid });
-    let k = match procs::first_runnable(state.procs.as_slice(), zs.as_slice()) {
-        Some(k) => k,
-        None => {
-            let mut actions = Vec::new();
-            actions.push(Action::Halt);
-            proof {
-                assert(actions@ =~= seq![Action::Halt]);
-                assert(zs@ =~= procs::adopt_zombies(state.zombies@, state.pid).push(
-                    Zombie { pid: state.pid, ppid: state.ppid, status, pgid: state.job.pgid },
-                ));
-            }
-            return actions;
-        },
+    let zs = {
+        let mut zs = procs::adopt_zombies_of(state.zombies.as_slice(), state.pid);
+        zs.push(Zombie { pid: state.pid, ppid: state.ppid, status, pgid: state.job.pgid });
+        zs
     };
     let ghost a = *state;
     proof {
@@ -7839,9 +7843,48 @@ fn exit_process(state: &mut KernelState, status: u16) -> (actions: Vec<Action>)
             == files1.file(i) by {}
         assert(rp[k as int] == procs::adopted(a.procs@[k as int], a.pid));
         assert(wait == a.procs@[k as int].wait && pid == a.procs@[k as int].pid);
-        assert(procs::runnable(a.procs@[k as int], state.zombies@));
         assert(file::files_ok(state.fs, state.files));
     }
+    proof {
+        let rps = procs::adopt_procs(a.procs@, a.pid);
+        assert(rps == rp);
+        assert(runs(*state, rps[k as int]));
+    }
+    wait
+}
+
+/// Ends the running process, which is not init, with `status`: it becomes
+/// a zombie, its children go to init, and the first process that may run
+/// runs; with none, halts.
+fn exit_process(state: &mut KernelState, status: u16) -> (actions: Vec<Action>)
+    requires
+        old(state).wf(),
+        old(state).pid() != INIT,
+    ensures
+        final(state).wf(),
+        same_fs(*old(state), *final(state)),
+        final(state).tty() == old(state).tty(),
+        exit_spec(*old(state), *final(state), status, actions@),
+{
+    let mut zs = procs::adopt_zombies_of(state.zombies.as_slice(), state.pid);
+    zs.push(Zombie { pid: state.pid, ppid: state.ppid, status, pgid: state.job.pgid });
+    let k = match procs::first_runnable(state.procs.as_slice(), zs.as_slice()) {
+        Some(k) => k,
+        None => {
+            let mut actions = Vec::new();
+            actions.push(Action::Halt);
+            proof {
+                assert(actions@ =~= seq![Action::Halt]);
+                assert(zs@ =~= procs::adopt_zombies(state.zombies@, state.pid).push(
+                    Zombie { pid: state.pid, ppid: state.ppid, status, pgid: state.job.pgid },
+                ));
+            }
+            return actions;
+        },
+    };
+    let ghost a = *state;
+    let pid = state.procs[k].pid;
+    let wait = retire(state, k, status);
     let ghost mid = *state;
     let mut actions = Vec::new();
     actions.push(Action::Switch { pid, save: false });
@@ -7849,23 +7892,13 @@ fn exit_process(state: &mut KernelState, status: u16) -> (actions: Vec<Action>)
     let ghost r = rest@;
     actions.append(&mut rest);
     proof {
-        let zs = procs::adopt_zombies(a.zombies@, a.pid).push(
-            Zombie { pid: a.pid, ppid: a.ppid, status, pgid: a.job.pgid },
-        );
-        let rps = procs::adopt_procs(a.procs@, a.pid);
-        assert(actions@.drop_first() =~= r);
-        assert(mid.zombies@ == zs);
-        assert(rps == rp);
-        assert(procs::chosen(a.procs@, zs, k as int));
-        assert(runs(*state, rps[k as int]));
-        assert(state.procs@ == rps.remove(k as int));
-        assert(actions@[0] == Action::Switch { pid: rps[k as int].pid, save: false });
-        assert(resumed(zs, rps[k as int].pid, rps[k as int].wait, *state, actions@.drop_first()));
         let rpa = procs::adopt_procs(a.procs(), a.pid());
         let zsa = procs::adopt_zombies(a.zombies(), a.pid()).push(
             Zombie { pid: a.pid(), ppid: a.ppid(), status, pgid: a.job().pgid },
         );
-        assert(rpa == rps && zsa == zs);
+        assert(zs@ == zsa);
+        assert(actions@.drop_first() =~= r);
+        assert(rpa[k as int] == procs::adopted(a.procs()[k as int], a.pid()));
         assert(procs::chosen(a.procs(), zsa, k as int));
         assert(!(forall|j: int|
             0 <= j < a.procs().len() ==> !procs::runnable(#[trigger] a.procs()[j], zsa)));
@@ -10712,6 +10745,7 @@ fn open_done(state: &mut KernelState, dirfd: u64, flags: u64, bytes: &[u8]) -> (
 }
 
 /// Completes a `newfstatat` whose path was copied in as `bytes`.
+#[verifier::spinoff_prover]
 fn stat_done(state: &mut KernelState, dirfd: u64, flags: u64, buf: u64, bytes: &[u8]) -> (actions:
     Vec<Action>)
     requires
