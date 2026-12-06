@@ -85,6 +85,46 @@ impl FrameAllocator {
         r
     }
 
+    /// An allocator for the `count` frames from frame `first`, all
+    /// unallocated; `None` if their numbers would wrap around.
+    pub fn checked(first: u64, count: usize) -> (r: Option<Self>)
+        ensures
+            r matches Some(a) ==> {
+                &&& a.wf()
+                &&& a.allocated() == ISet::<u64>::empty()
+                &&& forall|f: u64| a.frames().contains(f) <==> first <= f < first + count
+            },
+    {
+        if count as u64 > u64::MAX - first {
+            return None;
+        }
+        Some(FrameAllocator::new(first, count))
+    }
+
+    /// Whether every frame of the range is below `limit`.
+    pub fn below(&self, limit: u64) -> (r: bool)
+        requires
+            self.wf(),
+        ensures
+            r == forall|f: u64| self.frames().contains(f) ==> f < limit,
+    {
+        let r = self.used.len() == 0 || (self.first <= limit && self.used.len() as u64 <= limit
+            - self.first);
+        proof {
+            if !r {
+                if self.first > limit {
+                    // The range's first frame is not below the limit.
+                    assert(self.frames().contains(self.first));
+                } else {
+                    // Nor its last.
+                    let last = (self.first + self.used@.len() - 1) as u64;
+                    assert(self.frames().contains(last));
+                }
+            }
+        }
+        r
+    }
+
     /// Marks frame `f` allocated, whether it was or not: for the frames the
     /// kernel already uses when it starts, such as its own image. A frame
     /// outside the range is ignored.
@@ -205,5 +245,14 @@ mod tests {
         assert_eq!(frames.free(100), Err(FreeError::NotAllocated));
         assert_eq!(frames.free(200), Err(FreeError::NotAllocated));
         assert_eq!(frames.alloc(), Some(100));
+    }
+
+    #[test]
+    fn refuses_frame_numbers_that_wrap_and_checks_a_limit() {
+        assert!(FrameAllocator::checked(u64::MAX - 1, 2).is_none());
+        let frames = FrameAllocator::checked(100, 3).unwrap();
+        assert!(frames.below(103) && !frames.below(102));
+        // An empty range has no frame at or past any limit.
+        assert!(FrameAllocator::checked(500, 0).unwrap().below(0));
     }
 }
