@@ -8466,8 +8466,15 @@ fn writev_done(state: &mut KernelState, bytes: &[u8], next: usize, off: u64, don
         lemma_total_split(state.segments@, next as int, state.segments@.len() as int);
         lemma_total_nonnegative(state.segments@, next as int + 1, state.segments@.len() as int);
     }
+    let ghost a = *state;
     let mut actions = Vec::new();
     actions.push(send(state, bytes, got as usize));
+    proof {
+        // Sending changed the terminal alone: the writev's segments, and
+        // what it has done, are as they were.
+        assert(state.segments@ == a.segments@);
+        assert(writev_ok(state.segments@, next as int, done));
+    }
     let total = done + off + got;
     let off2 = off + got;
     let last = next + 1 == state.segments.len();
@@ -8484,6 +8491,9 @@ fn writev_done(state: &mut KernelState, bytes: &[u8], next: usize, off: u64, don
         );
     } else if off2 < segment.1 {
         let left = segment.1 - off2;
+        proof {
+            assert(off2 < state.segments@[next as int].1);
+        }
         state.pending = Pending::WritevData { next, off: off2, done };
         actions.push(
             Action::CopyFromUser {
@@ -8509,6 +8519,12 @@ fn writev_done(state: &mut KernelState, bytes: &[u8], next: usize, off: u64, don
         );
     } else {
         let following = state.segments[next + 1];
+        proof {
+            // The segment is done: what is left fits as it did.
+            assert(off2 == segment.1 && total == done + segment.1);
+            assert(writev_ok(state.segments@, next + 1, total));
+            assert(0 < state.segments@[next + 1].1);
+        }
         state.pending = Pending::WritevData { next: next + 1, off: 0, done: total };
         actions.push(
             Action::CopyFromUser {
