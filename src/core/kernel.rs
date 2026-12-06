@@ -10990,6 +10990,22 @@ mod tests {
         syscall(&mut state, SYS_RT_SIGACTION, [2, 0x1000, 0, 8, 0, 0]);
         assert_eq!(copied_in(&mut state, &new[..31]), [Action::Return(-EFAULT)]);
         assert_eq!(state.sigactions[1].handler, 0x40_1234);
+        // The old action's write faults: EFAULT, but the new action stays, as
+        // Linux keeps it.
+        syscall(&mut state, SYS_RT_SIGACTION, [2, 0x1000, 0x2000, 8, 0, 0]);
+        let newer = action_bytes(0x40_9999, 0, 0, 0);
+        copied_in(&mut state, &newer);
+        assert_eq!(
+            step(&mut state, Event::Copied { len: 10 }),
+            [Action::Return(-EFAULT)]
+        );
+        assert_eq!(
+            syscall(&mut state, SYS_RT_SIGACTION, [2, 0, 0x2000, 8, 0, 0]),
+            [Action::CopyToUser {
+                address: 0x2000,
+                bytes: newer
+            }]
+        );
     }
 
     /// Sets the action of signal `sig` to `handler`.
