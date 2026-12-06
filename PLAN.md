@@ -197,7 +197,12 @@ Prove that the MMU's four-level walk over the descriptors the HAL writes to the 
 
 ### Step 6b2: open files shared between descriptor tables
 
-- **Delivers:** a system-wide table of open files, which descriptor tables refer to, so that a forked process shares its parent's open files and their offsets.
+- **Delivers:** a system-wide table of open files, which descriptor tables refer to, so that a forked process shares its parent's open files and their offsets. Each open file counts the descriptors referring to it, in every process, and closing the last frees it. `Files` holds the running process's descriptors beside the open files; `Files::fork` copies the descriptors for a child, and `Files::switch` swaps in another process's.
+- **Proofs:**
+  - An open file's count is the running process's references to it plus the other processes' (`Files::others`), of which there are at most `MAX_SHARED`; an open file is one whose count is positive, so none is lost.
+  - Every descriptor operation, and every file syscall (`openat`, `close`, `dup`, `dup3`, `fcntl`, `lseek`, and the end of `read`), leaves the other processes' references as they were. `close` and `dup3` free an open file exactly when no other descriptor, in any process, refers to it.
+  - `fork` returns the running process's descriptors, unchanged, and adds the copy's references to the other processes'. `switch` makes the given descriptors the running process's, and returns the old ones; the other processes' references gain the old ones' and lose the new ones'.
+- **Checks:** unit tests fork, seek and close in the child, and find the parent's file open at the child's offset; and close the parent's descriptor while the child holds the file, which stays open until the child's last reference goes. As controls, `close` freeing an open file that other descriptors refer to, or `fork` not counting the copy's references, makes Verus reject the code.
 
 ### Step 6b3: processes in the core
 
@@ -254,7 +259,7 @@ Prove that the MMU's four-level walk over the descriptors the HAL writes to the 
 | 5c: terminal input | done |
 | 6a: time and identity | done |
 | 6b1: a shared frame allocator | done |
-| 6b2: shared open files | not started |
+| 6b2: shared open files | done |
 | 6b3: processes in the core | not started |
 | 6b4: context switching | not started |
 | 6c: `execve` | not started |
