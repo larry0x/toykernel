@@ -55,8 +55,9 @@ static INITRAMFS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/initramfs.cp
 struct Start {
     entry: u64,
     sp: u64,
-    /// The process's memory, which holds every frame the kernel did not
-    /// take before it.
+    /// The frame allocator, and the process's memory, whose frames it
+    /// allocated.
+    frames: FrameAllocator,
     memory: Memory,
 }
 
@@ -200,12 +201,12 @@ extern "C" fn kmain() -> ! {
     };
     write_tables(start.memory.tables());
     let root = start.memory.tables().table_frame(0) * PAGE_SIZE;
-    let (entry, sp, memory) = (start.entry, start.sp, start.memory);
+    let (entry, sp, frames, memory) = (start.entry, start.sp, start.frames, start.memory);
 
     // SAFETY: no reference to the kernel's state exists yet.
     unsafe {
         (&raw mut KERNEL).write(Some(Kernel {
-            state: KernelState::new(memory, fs, INITRAMFS.len()),
+            state: KernelState::new(frames, memory, fs, INITRAMFS.len()),
             _kernel_tables: kernel_tables,
             epoch,
         }));
@@ -217,11 +218,11 @@ extern "C" fn kmain() -> ! {
 
 /// Sets up the built-in test program from init.s: its code, copied into a
 /// page, and a page of stack.
-fn start_test_program(frames: FrameAllocator) -> Start {
-    let mut memory = Memory::new(frames, (INIT_CODE_VPN + 1) * PAGE_SIZE)
+fn start_test_program(mut frames: FrameAllocator) -> Start {
+    let mut memory = Memory::new(&mut frames, (INIT_CODE_VPN + 1) * PAGE_SIZE)
         .expect("a frame for init's page tables");
-    let (code, stack) =
-        process::load_test_program(&mut memory).expect("frames for init's code and stack");
+    let (code, stack) = process::load_test_program(&mut memory, &mut frames)
+        .expect("frames for init's code and stack");
     let program = arch::init_program();
     fill_frame(code, program);
     fill_frame(stack, &[]);
@@ -229,6 +230,7 @@ fn start_test_program(frames: FrameAllocator) -> Start {
     Start {
         entry: INIT_CODE_VPN * PAGE_SIZE,
         sp: (INIT_STACK_VPN + 1) * PAGE_SIZE,
+        frames,
         memory,
     }
 }
@@ -236,7 +238,7 @@ fn start_test_program(frames: FrameAllocator) -> Start {
 /// Sets up the executable `file` as init, with the arguments and
 /// environment the command line gives: its segments, and a stack laid out
 /// as Linux does.
-fn start_executable(frames: FrameAllocator, file: &[u8], init: &cmdline::InitCommand) -> Start {
+fn start_executable(mut frames: FrameAllocator, file: &[u8], init: &cmdline::InitCommand) -> Start {
     let exe = elf::parse(file).unwrap_or_else(|error| panic!("init's executable: {error:?}"));
     // The heap starts on the page after the last segment's end.
     let end = exe
@@ -245,9 +247,9 @@ fn start_executable(frames: FrameAllocator, file: &[u8], init: &cmdline::InitCom
         .map(|s| s.vaddr + s.memsz)
         .max()
         .unwrap_or(0);
-    let mut memory = Memory::new(frames, end.div_ceil(PAGE_SIZE) * PAGE_SIZE)
+    let mut memory = Memory::new(&mut frames, end.div_ceil(PAGE_SIZE) * PAGE_SIZE)
         .expect("init's heap starts below MMAP_BASE, and a frame for its tables");
-    let fills = process::load(&mut memory, &exe, file.len() as u64)
+    let fills = process::load(&mut memory, &mut frames, &exe, file.len() as u64)
         .expect("frames for init's address space");
     for fill in &fills {
         let start = fill.offset as usize;
@@ -297,6 +299,7 @@ fn start_executable(frames: FrameAllocator, file: &[u8], init: &cmdline::InitCom
     Start {
         entry: exe.entry,
         sp: image.sp,
+        frames,
         memory,
     }
 }

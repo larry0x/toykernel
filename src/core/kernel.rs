@@ -15,6 +15,7 @@ use super::{
         self, AT_EMPTY_PATH, AT_FDCWD, AT_NO_AUTOMOUNT, AT_SYMLINK_NOFOLLOW, O_RDWR, ReadStart,
     },
     files::{Files, MAX_FDS, OpenFile},
+    frames::FrameAllocator,
     fs::{ENOTDIR, Fs, PATH_MAX, ROOT},
     memory::{HEAP, Memory},
     meta::{self, STAT_SIZE},
@@ -282,6 +283,9 @@ pub struct KernelState {
     egid: u32,
     /// The blocked signals: bit `n - 1` for signal `n`.
     blocked: u64,
+    /// The frame allocator, and the process's memory, whose frames it
+    /// allocated.
+    frames: FrameAllocator,
     memory: Memory,
     /// The segments of the `writev` in progress, each an address and a
     /// length.
@@ -484,6 +488,7 @@ fn le_bytes_of(v: u64) -> (r: Vec<u8>)
 impl KernelState {
     pub closed spec fn wf(&self) -> bool {
         &&& self.memory.wf()
+        &&& self.memory.fits(self.frames)
         &&& self.segments@.len() <= UIO_MAXIOV
         &&& self.pending matches Pending::Write { address, asked, done } ==> asked <= MAX_RW_COUNT && done < asked
             && user_range(address, asked)
@@ -555,19 +560,26 @@ impl KernelState {
         self.memory
     }
 
+    /// The frame allocator.
+    pub closed spec fn frames(&self) -> FrameAllocator {
+        self.frames
+    }
+
     /// The real and effective user and group IDs.
     pub closed spec fn ids(&self) -> (u32, u32, u32, u32) {
         (self.uid, self.euid, self.gid, self.egid)
     }
 
     /// The state of a process running as root, with no signal blocked,
-    /// with `memory`, and the file tree `fs` from an initramfs of
+    /// with `memory`, whose frames `frames` allocated, and the file tree
+    /// `fs` from an initramfs of
     /// `initramfs_len` bytes. Its current directory is the root, and, as
     /// Linux does for init, it has `/dev/console` open for reading and
     /// writing on descriptors 0, 1, and 2, if the tree has it.
-    pub fn new(memory: Memory, fs: Fs, initramfs_len: usize) -> (r: Self)
+    pub fn new(frames: FrameAllocator, memory: Memory, fs: Fs, initramfs_len: usize) -> (r: Self)
         requires
             memory.wf(),
+            memory.fits(frames),
             fs.wf(),
             fs.named_all(),
             fs.files_in(initramfs_len as int),
@@ -595,6 +607,7 @@ impl KernelState {
             gid: 0,
             egid: 0,
             blocked: 0,
+            frames,
             memory,
             segments: Vec::new(),
             fs,
@@ -2177,7 +2190,7 @@ fn memory_syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> (acti
     let mut actions = Vec::new();
     if number == SYS_BRK {
         let ghost before = state.memory;
-        let (value, frames) = state.memory.brk(args[0]);
+        let (value, frames) = state.memory.brk(&mut state.frames, args[0]);
         let actions = zero_sync_return(&frames, value as i64);
         proof {
             let (old_end, new_end) = (super::memory::heap_end(before.brk_value()), super::memory::heap_end(args[0]));
@@ -2199,7 +2212,7 @@ fn memory_syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> (acti
             actions.push(Action::Return(-EINVAL));
             return actions;
         }
-        if !state.memory.munmap(address / PAGE, (len + PAGE - 1) / PAGE) {
+        if !state.memory.munmap(&mut state.frames, address / PAGE, (len + PAGE - 1) / PAGE) {
             // Splitting a reservation would pass the most ranges allowed.
             actions.push(Action::Return(-ENOMEM));
             assert(actions@ =~= seq![Action::Return((-ENOMEM) as i64)]);
@@ -2236,7 +2249,7 @@ fn memory_syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> (acti
         } else {
             Some(Flags { writable: prot & PROT_WRITE != 0, executable: prot & PROT_EXEC != 0, user: true, device: false })
         };
-        match state.memory.mmap(pages, mapping) {
+        match state.memory.mmap(&mut state.frames, pages, mapping) {
             Some((address, frames)) => {
                 let actions = zero_sync_return(&frames, address as i64);
                 proof {
@@ -3302,7 +3315,7 @@ fn copied_in(state: &mut KernelState, bytes: &[u8]) -> (actions: Vec<Action>)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::{frames::FrameAllocator, fs};
+    use crate::core::fs;
     use alloc::vec;
 
     /// A process with no memory mapped, room for 32 frames, and a file tree
@@ -3312,7 +3325,7 @@ mod tests {
     }
 
     /// The same, with `frames`.
-    fn state_with(frames: FrameAllocator) -> KernelState {
+    fn state_with(mut frames: FrameAllocator) -> KernelState {
         let archive = crate::core::cpio::tests::archive(&[
             ("dev", 0o040755, b""),
             ("dev/console", 0o020600, b""),
@@ -3322,8 +3335,8 @@ mod tests {
             ("secret", 0o100040, b""),
         ]);
         let fs = Fs::from_archive(&archive).unwrap();
-        let memory = Memory::new(frames, 0x56_2000).unwrap();
-        KernelState::new(memory, fs, archive.len())
+        let memory = Memory::new(&mut frames, 0x56_2000).unwrap();
+        KernelState::new(frames, memory, fs, archive.len())
     }
 
     fn syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> Vec<Action> {

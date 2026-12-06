@@ -7,6 +7,7 @@
 )]
 use super::{
     elf::{Executable, PAGE, Segment},
+    frames::FrameAllocator,
     memory::Memory,
     paging::{Flags, Mapping, VPN_LIMIT},
 };
@@ -41,12 +42,16 @@ pub const STACK_BOTTOM: u64 = STACK_TOP - STACK_PAGES * PAGE;
 /// Maps the built-in test program's code page, executable by user code, and
 /// its stack page, writable by user code, into the empty `memory`. Returns
 /// their frames; afterwards nothing else is mapped.
-pub fn load_test_program(memory: &mut Memory) -> (r: Option<(u64, u64)>)
+pub fn load_test_program(memory: &mut Memory, frames: &mut FrameAllocator) -> (r: Option<(u64, u64)>)
     requires
         old(memory).wf(),
+        old(memory).fits(*old(frames)),
         forall|v: u64| #[trigger] old(memory).translate(v) is None,
     ensures
         final(memory).wf(),
+        final(memory).fits(*final(frames)),
+        final(memory).others(*final(frames)) == old(memory).others(*old(frames)),
+        final(frames).frames() == old(frames).frames(),
         final(memory).brk_value() == old(memory).brk_value(),
         r matches Some((code, stack)) ==> {
             &&& final(memory).translate(INIT_CODE_VPN) == Some(Mapping { frame: code, flags: USER_CODE })
@@ -56,11 +61,11 @@ pub fn load_test_program(memory: &mut Memory) -> (r: Option<(u64, u64)>)
                     == None::<Mapping>
         },
 {
-    let code = match memory.map_page(INIT_CODE_VPN, USER_CODE) {
+    let code = match memory.map_page(frames, INIT_CODE_VPN, USER_CODE) {
         Some(frame) => frame,
         None => return None,
     };
-    let stack = match memory.map_page(INIT_STACK_VPN, USER_DATA) {
+    let stack = match memory.map_page(frames, INIT_STACK_VPN, USER_DATA) {
         Some(frame) => frame,
         None => return None,
     };
@@ -109,12 +114,16 @@ pub open spec fn fills_ok(memory: Memory, fills: Seq<PageFill>, file_len: u64) -
 /// how to fill each page: no copy runs past its frame or past the file,
 /// which is `file_len` bytes long.
 #[allow(unused_variables, reason = "only the specification reads file_len")]
-pub fn load(memory: &mut Memory, exe: &Executable, file_len: u64) -> (r: Option<Vec<PageFill>>)
+pub fn load(memory: &mut Memory, frames: &mut FrameAllocator, exe: &Executable, file_len: u64) -> (r: Option<Vec<PageFill>>)
     requires
         old(memory).wf(),
+        old(memory).fits(*old(frames)),
         forall|i: int| 0 <= i < exe.segments@.len() ==> super::elf::segment_ok(#[trigger] exe.segments@[i], file_len as int),
     ensures
         final(memory).wf(),
+        final(memory).fits(*final(frames)),
+        final(memory).others(*final(frames)) == old(memory).others(*old(frames)),
+        final(frames).frames() == old(frames).frames(),
         final(memory).brk_value() == old(memory).brk_value(),
         r matches Some(fills) ==> fills_ok(*final(memory), fills@, file_len),
 {
@@ -123,6 +132,9 @@ pub fn load(memory: &mut Memory, exe: &Executable, file_len: u64) -> (r: Option<
     while i < exe.segments.len()
         invariant
             memory.wf(),
+            memory.fits(*frames),
+            memory.others(*frames) == old(memory).others(*old(frames)),
+            frames.frames() == old(frames).frames(),
             memory.brk_value() == old(memory).brk_value(),
             forall|i: int| 0 <= i < exe.segments@.len() ==> super::elf::segment_ok(#[trigger] exe.segments@[i], file_len as int),
             fills_ok(*memory, fills@, file_len),
@@ -138,6 +150,9 @@ pub fn load(memory: &mut Memory, exe: &Executable, file_len: u64) -> (r: Option<
         while vpn < end
             invariant
                 memory.wf(),
+                memory.fits(*frames),
+                memory.others(*frames) == old(memory).others(*old(frames)),
+                frames.frames() == old(frames).frames(),
                 memory.brk_value() == old(memory).brk_value(),
                 super::elf::segment_ok(segment, file_len as int),
                 file_end == segment.vaddr + segment.filesz,
@@ -146,7 +161,7 @@ pub fn load(memory: &mut Memory, exe: &Executable, file_len: u64) -> (r: Option<
             decreases end - vpn,
         {
             let ghost before = *memory;
-            let frame = match memory.map_page(vpn, flags) {
+            let frame = match memory.map_page(frames, vpn, flags) {
                 Some(frame) => frame,
                 None => return None,
             };
@@ -181,12 +196,15 @@ pub fn load(memory: &mut Memory, exe: &Executable, file_len: u64) -> (r: Option<
     while vpn < STACK_TOP / PAGE
         invariant
             memory.wf(),
+            memory.fits(*frames),
+            memory.others(*frames) == old(memory).others(*old(frames)),
+            frames.frames() == old(frames).frames(),
             memory.brk_value() == old(memory).brk_value(),
             fills_ok(*memory, fills@, file_len),
         decreases STACK_TOP / PAGE - vpn,
     {
         let ghost before = *memory;
-        let frame = match memory.map_page(vpn, USER_DATA) {
+        let frame = match memory.map_page(frames, vpn, USER_DATA) {
             Some(frame) => frame,
             None => return None,
         };
@@ -212,8 +230,9 @@ mod tests {
 
     #[test]
     fn maps_the_code_and_the_stack_and_nothing_else() {
-        let mut memory = Memory::new(FrameAllocator::new(100, 10), 0x40_1000).unwrap();
-        let (code, stack) = load_test_program(&mut memory).unwrap();
+        let mut frames = FrameAllocator::new(100, 10);
+        let mut memory = Memory::new(&mut frames, 0x40_1000).unwrap();
+        let (code, stack) = load_test_program(&mut memory, &mut frames).unwrap();
         let tables = memory.tables();
         assert_eq!(
             tables.lookup(INIT_CODE_VPN),
