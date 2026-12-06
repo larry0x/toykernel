@@ -449,8 +449,10 @@ pub enum Pending {
     /// A `ppoll` waiting for one of its entries to be ready, until the time
     /// since boot reaches `end` nanoseconds, or with no end if `None`.
     Polling { fds: u64, end: Option<u64> },
-    /// A `ppoll` writing its entries back, after which it returns `count`.
-    PollOut { count: u64 },
+    /// A `ppoll` writing back the returned events of entry `entry` of those at
+    /// `fds`, which the state keeps with them, after which it writes the
+    /// next entry's, or returns `count`.
+    PollOut { fds: u64, count: u64, entry: u64 },
 }
 
 /// What a path copied in is for.
@@ -1006,7 +1008,15 @@ impl KernelState {
             && done < asked && user_range(address, asked)
         &&& self.pending matches Pending::WritevSegments { count } ==> 1 <= count <= UIO_MAXIOV
         &&& self.pending matches Pending::PollTimeout { nfds, bad, .. } ==> bad || nfds <= MAX_FDS
-        &&& self.pending matches Pending::PollFds { nfds, .. } ==> nfds <= MAX_FDS
+        &&& self.pending matches Pending::PollFds { fds, nfds, .. } ==> nfds <= MAX_FDS
+            && user_range(fds, (8 * nfds) as u64)
+        &&& self.pollfds@.len() <= 8 * MAX_FDS
+        &&& self.pending matches Pending::PollClock { fds, .. } ==> self.pollfds@.len() == 0
+            || user_range(fds, self.pollfds@.len() as u64)
+        &&& self.pending matches Pending::Polling { fds, .. } ==> self.pollfds@.len() == 0
+            || user_range(fds, self.pollfds@.len() as u64)
+        &&& self.pending matches Pending::PollOut { fds, entry, .. } ==> 8 * entry + 8
+            <= self.pollfds@.len() && user_range(fds, self.pollfds@.len() as u64)
         &&& self.pending matches Pending::WritevData { next, off, done } ==> writev_ok(
             self.segments@,
             next as int,
@@ -1967,7 +1977,6 @@ pub open spec fn input_spec(
             // A `ppoll` is done once an entry returns events; otherwise it
             // goes on.
             &&& b.tty().typing() == typed && b.tty().taken() == t.taken()
-            &&& b.pollfds() == a.pollfds()
             &&& poll_goes_on(a, b, fds, end, actions.drop_first())
         },
         _ => {
@@ -2229,23 +2238,19 @@ pub open spec fn time_spec(
         },
         Pending::PollClock { fds, ns } => {
             let end = deadline(ns, false, false, monotonic, realtime);
-            &&& b.pollfds() == a.pollfds()
-            &&& if end <= monotonic {
-                poll_done(b, fds, actions)
+            if end <= monotonic {
+                poll_done(a.pollfds(), b, fds, actions)
             } else {
-                actions == seq![Action::SleepUntil(end)] && b.pending() == Pending::Polling {
-                    fds,
-                    end: Some(end),
-                }
+                &&& actions == seq![Action::SleepUntil(end)]
+                &&& b.pending() == Pending::Polling { fds, end: Some(end) }
+                &&& b.pollfds() == a.pollfds()
             }
         },
-        Pending::Polling { fds, end: Some(end) } => {
-            &&& b.pollfds() == a.pollfds()
-            &&& if end <= monotonic {
-                poll_done(b, fds, actions)
-            } else {
-                actions == seq![Action::SleepUntil(end)] && b.pending() == a.pending()
-            }
+        Pending::Polling { fds, end: Some(end) } => if end <= monotonic {
+            poll_done(a.pollfds(), b, fds, actions)
+        } else {
+            actions == seq![Action::SleepUntil(end)] && b.pending() == a.pending() && b.pollfds()
+                == a.pollfds()
         },
         _ => actions == Seq::<Action>::empty() && b.pending() == a.pending(),
     }
@@ -2324,40 +2329,67 @@ pub open spec fn poll_count(files: Files, fs: Fs, readable: bool, bytes: Seq<u8>
     }
 }
 
-/// The entries of the `ppoll` in progress in `b`, with their returned
-/// events, and how many return events.
-pub open spec fn poll_ready(b: KernelState) -> (Seq<u8>, int) {
-    let readable = b.tty().lines().len() > 0;
-    let n = b.pollfds().len() as int / 8;
-    (
-        poll_out(b.files(), b.fs(), readable, b.pollfds(), n),
-        poll_count(b.files(), b.fs(), readable, b.pollfds(), n),
-    )
+/// How many of `entries` return events, with `b`'s descriptors and
+/// terminal.
+pub open spec fn poll_ready(b: KernelState, entries: Seq<u8>) -> int {
+    poll_count(b.files(), b.fs(), b.tty().lines().len() > 0, entries, entries.len() as int / 8)
 }
 
-/// Whether the `ppoll` in progress in `b` writes its entries back to `fds`,
-/// with their returned events, to return how many return events.
-pub open spec fn poll_done(b: KernelState, fds: u64, actions: Seq<Action>) -> bool {
-    let (out, count) = poll_ready(b);
-    &&& actions.len() == 1
-    &&& actions[0] matches Action::CopyToUser { address, bytes } && address == fds && bytes@ == out
-    &&& b.pending() == Pending::PollOut { count: count as u64 }
+/// Whether the `ppoll` of `entries` at `fds` ends as `b` and `actions` say:
+/// the state keeps the entries with their returned events, with `b`'s
+/// descriptors and terminal, and the call writes back the first entry's,
+/// its last two bytes; Linux writes nothing else. With no entry, it returns
+/// 0, or `EFAULT` for `fds` outside user space, which Linux's
+/// `user_write_access_begin` checks even then.
+pub open spec fn poll_done(
+    entries: Seq<u8>,
+    b: KernelState,
+    fds: u64,
+    actions: Seq<Action>,
+) -> bool {
+    let out = poll_out(
+        b.files(),
+        b.fs(),
+        b.tty().lines().len() > 0,
+        entries,
+        entries.len() as int / 8,
+    );
+    &&& b.pollfds() == out
+    &&& if entries.len() < 8 {
+        &&& actions == seq![
+            Action::Return(
+                if user_range(fds, 0) {
+                    0
+                } else {
+                    (-EFAULT) as i64
+                },
+            ),
+        ]
+        &&& b.pending() == Pending::Nothing
+    } else {
+        &&& actions.len() == 1
+        &&& actions[0] matches Action::CopyToUser { address, bytes } && address as int == fds + 6
+            && bytes@ == out.subrange(6, 8)
+        &&& b.pending() == Pending::PollOut { fds, count: poll_ready(b, entries) as u64, entry: 0 }
+    }
 }
 
-/// What the `ppoll` in progress in `b`, its entries copied, does: it is done
-/// if one returns events, or if `timeout` is 0; otherwise it waits, with no
-/// end if `timeout` is `None`, or until `timeout` nanoseconds from the time
-/// it asks for.
+/// What a `ppoll` of `entries` at `fds` does once it has them: it is done
+/// if one returns events, or if `timeout` is 0; otherwise it waits, keeping
+/// them, with no end if `timeout` is `None`, or until `timeout` nanoseconds
+/// from the time it asks for.
 pub open spec fn polled(
+    entries: Seq<u8>,
     b: KernelState,
     fds: u64,
     timeout: Option<u64>,
     actions: Seq<Action>,
 ) -> bool {
-    if poll_ready(b).1 > 0 || timeout == Some(0u64) {
-        poll_done(b, fds, actions)
+    if poll_ready(b, entries) > 0 || timeout == Some(0u64) {
+        poll_done(entries, b, fds, actions)
     } else {
-        match timeout {
+        &&& b.pollfds() == entries
+        &&& match timeout {
             None => actions == seq![Action::Block] && b.pending() == Pending::Polling {
                 fds,
                 end: None,
@@ -2379,10 +2411,11 @@ pub open spec fn poll_goes_on(
     end: Option<u64>,
     actions: Seq<Action>,
 ) -> bool {
-    if poll_ready(b).1 > 0 {
-        poll_done(b, fds, actions)
+    if poll_ready(b, a.pollfds()) > 0 {
+        poll_done(a.pollfds(), b, fds, actions)
     } else {
         &&& b.pending() == a.pending()
+        &&& b.pollfds() == a.pollfds()
         &&& actions == seq![
             match end {
                 None => Action::Block,
@@ -2393,9 +2426,9 @@ pub open spec fn poll_goes_on(
 }
 
 /// What a `ppoll` of `nfds` entries at `fds`, which waits up to `timeout`,
-/// does once its timeout and signal mask pass: `EFAULT` if the entries do not
-/// lie in user space; otherwise it asks for them, or, with none, goes on as
-/// [`polled`] says.
+/// does once its timeout and signal mask pass: with no entry, it goes on as
+/// [`polled`] says; otherwise `EFAULT` if the entries do not lie in user
+/// space, or it asks for them.
 pub open spec fn poll_fds_spec(
     a: KernelState,
     b: KernelState,
@@ -2404,10 +2437,10 @@ pub open spec fn poll_fds_spec(
     timeout: Option<u64>,
     actions: Seq<Action>,
 ) -> bool {
-    if !user_range(fds, (8 * nfds) as u64) {
+    if nfds == 0 {
+        polled(Seq::empty(), b, fds, timeout, actions)
+    } else if !user_range(fds, (8 * nfds) as u64) {
         actions == seq![Action::Return((-EFAULT) as i64)] && b.pending() == Pending::Nothing
-    } else if nfds == 0 {
-        b.pollfds().len() == 0 && polled(b, fds, timeout, actions)
     } else {
         &&& actions == seq![
             Action::CopyFromUser { address: fds, len: (8 * nfds) as u64, to: Sink::Kernel },
@@ -3232,17 +3265,21 @@ pub open spec fn copied_spec(
                 )
             }
         },
-        Pending::PollOut { count } => {
-            &&& actions == seq![
-                Action::Return(
-                    if len < a.pollfds().len() {
-                        (-EFAULT) as i64
-                    } else {
-                        count as i64
-                    },
-                ),
-            ]
-            &&& b.pending() == Pending::Nothing
+        Pending::PollOut { fds, count, entry } => {
+            // Each entry's returned events, in turn; EFAULT at a fault.
+            let out = a.pollfds();
+            let at = 8 * (entry + 1);
+            &&& b.pollfds() == out
+            &&& if len < 2 {
+                actions == seq![Action::Return((-EFAULT) as i64)] && b.pending() == Pending::Nothing
+            } else if at + 8 <= out.len() {
+                &&& actions.len() == 1
+                &&& actions[0] matches Action::CopyToUser { address, bytes } && address as int
+                    == fds + at + 6 && bytes@ == out.subrange(at + 6, at + 8)
+                &&& b.pending() == Pending::PollOut { fds, count, entry: (entry + 1) as u64 }
+            } else {
+                actions == seq![Action::Return(count as i64)] && b.pending() == Pending::Nothing
+            }
         },
         Pending::Read { fd, offset, asked } => {
             &&& actions.len() == 1
@@ -3361,7 +3398,7 @@ pub open spec fn copied_in_spec(
         Pending::PollFds { fds, nfds, timeout } => if bytes.len() < 8 * nfds {
             actions == seq![Action::Return((-EFAULT) as i64)] && b.pending() == Pending::Nothing
         } else {
-            b.pollfds() == bytes.take(8 * nfds as int) && polled(b, fds, timeout, actions)
+            polled(bytes.take(8 * nfds as int), b, fds, timeout, actions)
         },
         Pending::Write { address, asked, done } => {
             let want = chunk((asked - done) as u64) as int;
@@ -8295,17 +8332,24 @@ fn copied(state: &mut KernelState, len: u64) -> (actions: Vec<Action>)
 {
     let mut actions = Vec::new();
     match state.pending {
-        Pending::PollOut { count } => {
-            state.pending = Pending::Nothing;
-            actions.push(
-                Action::Return(
-                    if len < state.pollfds.len() as u64 {
-                        -EFAULT
-                    } else {
-                        count as i64
-                    },
-                ),
-            );
+        Pending::PollOut { fds, count, entry } => {
+            let at = (8 * (entry + 1)) as usize;
+            if len < 2 {
+                state.pending = Pending::Nothing;
+                actions.push(Action::Return(-EFAULT));
+            } else if at + 8 <= state.pollfds.len() {
+                let mut bytes = Vec::new();
+                bytes.push(state.pollfds[at + 6]);
+                bytes.push(state.pollfds[at + 7]);
+                proof {
+                    assert(bytes@ =~= state.pollfds@.subrange(at + 6, at + 8));
+                }
+                state.pending = Pending::PollOut { fds, count, entry: entry + 1 };
+                actions.push(Action::CopyToUser { address: fds + at as u64 + 6, bytes });
+            } else {
+                state.pending = Pending::Nothing;
+                actions.push(Action::Return(count as i64));
+            }
         },
         Pending::WaitStatus { pid, rusage } => {
             if len < 4 {
@@ -8767,6 +8811,8 @@ fn poll_scan(files: &Files, fs: &Fs, readable: bool, bytes: &[u8]) -> (r: (Vec<u
     ensures
         r.0@ == poll_out(*files, *fs, readable, bytes@, bytes@.len() as int / 8),
         r.1 as int == poll_count(*files, *fs, readable, bytes@, bytes@.len() as int / 8),
+        r.0@.len() <= bytes@.len(),
+        bytes@.len() >= 8 ==> r.0@.len() >= 8,
 {
     let n = bytes.len() / 8;
     let mut out = Vec::new();
@@ -8781,6 +8827,7 @@ fn poll_scan(files: &Files, fs: &Fs, readable: bool, bytes: &[u8]) -> (r: (Vec<u
             fs.wf(),
             file::files_ok(*fs, *files),
             out@ == poll_out(*files, *fs, readable, bytes@, k as int),
+            out@.len() == 8 * k,
             count as int == poll_count(*files, *fs, readable, bytes@, k as int),
         decreases n - k,
     {
@@ -8814,22 +8861,44 @@ fn poll_scan(files: &Files, fs: &Fs, readable: bool, bytes: &[u8]) -> (r: (Vec<u
     (out, count)
 }
 
-/// Ends the `ppoll` in progress, writing its entries back to `fds`.
+/// Ends the `ppoll` in progress, of the entries the state keeps at `fds`,
+/// as [`poll_done`] says.
 fn poll_finish(state: &mut KernelState, fds: u64) -> (actions: Vec<Action>)
     requires
         old(state).wf(),
+        old(state).pollfds().len() == 0 || user_range(fds, old(state).pollfds().len() as u64),
     ensures
         final(state).wf(),
         same_tree(*old(state), *final(state)),
         final(state).files() == old(state).files(),
         final(state).tty() == old(state).tty(),
-        final(state).pollfds() == old(state).pollfds(),
-        poll_done(*final(state), fds, actions@),
+        poll_done(old(state).pollfds(), *final(state), fds, actions@),
 {
     let (out, count) = poll_scan(&state.files, &state.fs, state.tty.has_line(), &state.pollfds);
-    state.pending = Pending::PollOut { count };
     let mut actions = Vec::new();
-    actions.push(Action::CopyToUser { address: fds, bytes: out });
+    if state.pollfds.len() < 8 {
+        state.pollfds = out;
+        state.pending = Pending::Nothing;
+        actions.push(
+            Action::Return(
+                if fds <= USER_LIMIT {
+                    0
+                } else {
+                    -EFAULT
+                },
+            ),
+        );
+    } else {
+        let mut first = Vec::new();
+        first.push(out[6]);
+        first.push(out[7]);
+        proof {
+            assert(first@ =~= out@.subrange(6, 8));
+        }
+        state.pollfds = out;
+        state.pending = Pending::PollOut { fds, count, entry: 0 };
+        actions.push(Action::CopyToUser { address: fds + 6, bytes: first });
+    }
     actions
 }
 
@@ -8844,7 +8913,6 @@ fn poll_input(state: &mut KernelState, fds: u64, end: Option<u64>) -> (actions: 
         same_tree(*old(state), *final(state)),
         final(state).files() == old(state).files(),
         final(state).tty() == old(state).tty(),
-        final(state).pollfds() == old(state).pollfds(),
         poll_goes_on(*old(state), *final(state), fds, end, actions@),
 {
     let (_, count) = poll_scan(&state.files, &state.fs, state.tty.has_line(), &state.pollfds);
@@ -8866,13 +8934,13 @@ fn poll_input(state: &mut KernelState, fds: u64, end: Option<u64>) -> (actions: 
 fn poll_wait(state: &mut KernelState, fds: u64, timeout: Option<u64>) -> (actions: Vec<Action>)
     requires
         old(state).wf(),
+        old(state).pollfds().len() == 0 || user_range(fds, old(state).pollfds().len() as u64),
     ensures
         final(state).wf(),
         same_tree(*old(state), *final(state)),
         final(state).files() == old(state).files(),
         final(state).tty() == old(state).tty(),
-        final(state).pollfds() == old(state).pollfds(),
-        polled(*final(state), fds, timeout, actions@),
+        polled(old(state).pollfds(), *final(state), fds, timeout, actions@),
 {
     let (_, count) = poll_scan(&state.files, &state.fs, state.tty.has_line(), &state.pollfds);
     if count > 0 || matches!(timeout, Some(0)) {
@@ -8908,12 +8976,13 @@ fn poll_fds(state: &mut KernelState, fds: u64, nfds: u64, timeout: Option<u64>) 
         poll_fds_spec(*old(state), *final(state), fds, nfds, timeout, actions@),
 {
     let mut actions = Vec::new();
-    if fds > USER_LIMIT - 8 * nfds {
+    if nfds == 0 {
         state.pending = Pending::Nothing;
-        actions.push(Action::Return(-EFAULT));
-    } else if nfds == 0 {
         state.pollfds = Vec::new();
         return poll_wait(state, fds, timeout);
+    } else if fds > USER_LIMIT - 8 * nfds {
+        state.pending = Pending::Nothing;
+        actions.push(Action::Return(-EFAULT));
     } else {
         state.pending = Pending::PollFds { fds, nfds, timeout };
         actions.push(Action::CopyFromUser { address: fds, len: 8 * nfds, to: Sink::Kernel });
@@ -12369,6 +12438,15 @@ mod tests {
         bytes
     }
 
+    /// The write back of entry `k`'s returned events `r`, of entries at
+    /// 0x2000: its last two bytes.
+    fn revents_out(k: u64, r: u16) -> Action {
+        Action::CopyToUser {
+            address: 0x2000 + 8 * k + 6,
+            bytes: r.to_le_bytes().to_vec(),
+        }
+    }
+
     #[test]
     fn ppoll_reports_each_entrys_events() {
         let mut state = state();
@@ -12392,34 +12470,59 @@ mod tests {
             (-1, POLLIN, 0x7777),
             (1, POLLIN, 0x7777),
         ]);
+        // Only each entry's returned events are written back, in turn.
         assert_eq!(
             step(&mut state, Event::CopiedIn { bytes: asked }),
-            [Action::CopyToUser {
-                address: 0x2000,
-                bytes: pollfds(&[
-                    (0, POLLIN | POLLOUT, POLLOUT),
-                    (3, POLLIN, POLLIN),
-                    (7, 0, POLLNVAL),
-                    (-1, POLLIN, 0),
-                    (1, POLLIN, 0),
-                ])
-            }]
+            [revents_out(0, POLLOUT)]
         );
+        for (k, r) in [(1, POLLIN), (2, POLLNVAL), (3, 0), (4, 0)] {
+            assert_eq!(
+                step(&mut state, Event::Copied { len: 2 }),
+                [revents_out(k, r)]
+            );
+        }
         assert_eq!(
-            step(&mut state, Event::Copied { len: 40 }),
+            step(&mut state, Event::Copied { len: 2 }),
             [Action::Return(3)]
         );
-        // Entries that cannot be written back give EFAULT.
-        syscall(&mut state, SYS_PPOLL, [0x2000, 1, 0, 0, 0, 0]);
+        // Returned events that cannot be written back give EFAULT, at the
+        // entry that faults.
+        syscall(&mut state, SYS_PPOLL, [0x2000, 2, 0, 0, 0, 0]);
         step(
             &mut state,
             Event::CopiedIn {
-                bytes: pollfds(&[(3, POLLIN, 0)]),
+                bytes: pollfds(&[(3, POLLIN, 0), (3, POLLIN, 0)]),
             },
         );
         assert_eq!(
-            step(&mut state, Event::Copied { len: 7 }),
+            step(&mut state, Event::Copied { len: 2 }),
+            [revents_out(1, POLLIN)]
+        );
+        assert_eq!(
+            step(&mut state, Event::Copied { len: 1 }),
             [Action::Return(-EFAULT)]
+        );
+        // With no entry, the address is checked only at the end, after the
+        // wait: Linux checks it before writing back nothing.
+        syscall(&mut state, SYS_PPOLL, [USER_LIMIT + 1, 0, 0x3000, 0, 0, 0]);
+        assert_eq!(
+            step(
+                &mut state,
+                Event::CopiedIn {
+                    bytes: timespec(0, 0)
+                }
+            ),
+            [Action::Return(-EFAULT)]
+        );
+        syscall(&mut state, SYS_PPOLL, [USER_LIMIT, 0, 0x3000, 0, 0, 0]);
+        assert_eq!(
+            step(
+                &mut state,
+                Event::CopiedIn {
+                    bytes: timespec(0, 0)
+                }
+            ),
+            [Action::Return(0)]
         );
     }
 
@@ -12454,16 +12557,10 @@ mod tests {
                     bytes: b"\n".to_vec()
                 }
             ),
-            [
-                Action::Console(b"\r\n".to_vec()),
-                Action::CopyToUser {
-                    address: 0x2000,
-                    bytes: pollfds(&[(0, POLLIN, POLLIN)])
-                }
-            ]
+            [Action::Console(b"\r\n".to_vec()), revents_out(0, POLLIN)]
         );
         assert_eq!(
-            step(&mut state, Event::Copied { len: 8 }),
+            step(&mut state, Event::Copied { len: 2 }),
             [Action::Return(1)]
         );
         // In non-canonical mode, a byte alone is.
@@ -12485,13 +12582,7 @@ mod tests {
                     bytes: b"a".to_vec()
                 }
             ),
-            [
-                Action::Console(b"a".to_vec()),
-                Action::CopyToUser {
-                    address: 0x2000,
-                    bytes: pollfds(&[(0, POLLIN, POLLIN)])
-                }
-            ]
+            [Action::Console(b"a".to_vec()), revents_out(0, POLLIN)]
         );
     }
 
@@ -12546,15 +12637,9 @@ mod tests {
             ]
         );
         assert_eq!(step(&mut state, at(400)), [Action::SleepUntil(50_000_100)]);
+        assert_eq!(step(&mut state, at(50_000_100)), [revents_out(0, 0)]);
         assert_eq!(
-            step(&mut state, at(50_000_100)),
-            [Action::CopyToUser {
-                address: 0x2000,
-                bytes: pollfds(&[(0, POLLIN, 0)])
-            }]
-        );
-        assert_eq!(
-            step(&mut state, Event::Copied { len: 8 }),
+            step(&mut state, Event::Copied { len: 2 }),
             [Action::Return(0)]
         );
         // A timeout of 0 does not wait.
@@ -12572,12 +12657,9 @@ mod tests {
                     bytes: pollfds(&[(0, POLLIN, 0)])
                 }
             ),
-            [Action::CopyToUser {
-                address: 0x2000,
-                bytes: pollfds(&[(0, POLLIN, 0)])
-            }]
+            [revents_out(0, 0)]
         );
-        step(&mut state, Event::Copied { len: 8 });
+        step(&mut state, Event::Copied { len: 2 });
         // No entries make it a sleep.
         syscall(&mut state, SYS_PPOLL, [0, 0, 0x3000, 0, 0, 0]);
         assert_eq!(
@@ -12589,6 +12671,8 @@ mod tests {
             ),
             [Action::ReadClock]
         );
+        assert_eq!(step(&mut state, at(0)), [Action::SleepUntil(NSEC_PER_SEC)]);
+        assert_eq!(step(&mut state, at(NSEC_PER_SEC)), [Action::Return(0)]);
     }
 
     #[test]
