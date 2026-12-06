@@ -122,6 +122,8 @@ pub struct Proc {
     pub cwd: usize,
     pub sigactions: SigActions,
     pub job: Job,
+    /// The pending signals: bit `n - 1` for signal `n`.
+    pub signals: u64,
 }
 
 /// A process that exited with status `code`, which its parent has not
@@ -249,6 +251,7 @@ pub open spec fn adopted(p: Proc, pid: u32) -> Proc {
             cwd: p.cwd,
             sigactions: p.sigactions,
             job: p.job,
+            signals: p.signals,
         }
     } else {
         p
@@ -698,6 +701,7 @@ pub(in crate::core) fn adopt(procs: &mut Vec<Proc>, pid: u32)
                 cwd: p.cwd,
                 sigactions: p.sigactions,
                 job: p.job,
+                signals: p.signals,
             };
             procs.insert(k, q);
         }

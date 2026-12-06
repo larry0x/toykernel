@@ -132,6 +132,25 @@ pub const SYS_GETPPID: u64 = 173;
 
 pub const SYS_SETPGID: u64 = 154;
 
+pub const SYS_KILL: u64 = 129;
+
+pub const SYS_TKILL: u64 = 130;
+
+pub const SYS_TGKILL: u64 = 131;
+
+/// Signals the kernel treats apart, and the highest signal.
+pub const SIGKILL: u64 = 9;
+
+pub const SIGCONT: u64 = 18;
+
+pub const SIGSTOP: u64 = 19;
+
+pub const SIGURG: u64 = 23;
+
+pub const SIGWINCH: u64 = 28;
+
+pub const NSIG: u64 = 64;
+
 pub const SYS_GETPGID: u64 = 155;
 
 pub const SYS_GETSID: u64 = 156;
@@ -541,6 +560,8 @@ pub struct KernelState {
     job: Job,
     /// The session the console controls, if any.
     ctty: Option<Ctty>,
+    /// The running process's pending signals: bit `n - 1` for signal `n`.
+    signals: u64,
     /// The ticks of its time slice the running process has used.
     ticks: u64,
 }
@@ -1178,6 +1199,11 @@ impl KernelState {
         KernelState { ticks, ..self }
     }
 
+    /// The running process's pending signals.
+    pub closed spec fn signals(&self) -> u64 {
+        self.signals
+    }
+
     /// The session the console controls, and its foreground process group.
     pub closed spec fn ctty(&self) -> Option<Ctty> {
         self.ctty
@@ -1263,6 +1289,7 @@ impl KernelState {
             // Opening the console gives no process a controlling terminal,
             // as on Linux.
             ctty: None,
+            signals: 0,
             ticks: 0,
             exec: ExecCopy {
                 ino: 0,
@@ -1354,6 +1381,7 @@ pub open spec fn clone_spec(
         &&& child.blocked == a.blocked() && child.cwd == a.cwd()
         &&& child.sigactions@ == a.sigactions() && b.sigactions() == a.sigactions()
         &&& child.job == (Job { execed: false, ..a.job() }) && b.job() == a.job()
+        &&& child.signals == 0 && b.signals() == a.signals()
         &&& forall|v: u64|
             v < VPN_LIMIT ==> (#[trigger] child.memory.translate(v) is Some
                 <==> a.memory().translate(v) is Some)
@@ -1431,6 +1459,7 @@ pub open spec fn same_running(a: KernelState, b: KernelState) -> bool {
     &&& b.sigactions() == a.sigactions()
     &&& b.job() == a.job()
     &&& b.ctty() == a.ctty()
+    &&& b.signals() == a.signals()
     &&& b.ticks() == a.ticks()
 }
 
@@ -1445,6 +1474,7 @@ pub open spec fn runs(b: KernelState, p: Proc) -> bool {
     &&& b.cwd() == p.cwd
     &&& b.sigactions() == p.sigactions@
     &&& b.job() == p.job
+    &&& b.signals() == p.signals
     &&& forall|d: int| 0 <= d < MAX_FDS ==> #[trigger] b.files().fd(d) == p.fds.fd(d)
 }
 
@@ -2859,6 +2889,165 @@ pub open spec fn released(a: KernelState) -> Option<Ctty> {
     }
 }
 
+/// Whether signal `sig`'s default action is to ignore it: `SIGCHLD`,
+/// `SIGCONT`, `SIGURG`, and `SIGWINCH`, as Linux's `sig_kernel_ignore` says.
+pub open spec fn ignored_by_default(sig: u64) -> bool {
+    sig == SIGCHLD || sig == SIGCONT || sig == SIGURG || sig == SIGWINCH
+}
+
+/// Bit `sig - 1`, for signal `sig`, 1 to 64.
+pub open spec fn sig_bit(sig: u64) -> u64 {
+    1u64 << ((sig - 1) as u64)
+}
+
+/// Whether a process that blocks `blocked`, with `actions`, init if `init`,
+/// discards signal `sig`, 1 to 64, sent to it, as Linux's `sig_ignored`
+/// says: never while it blocks it; init discards `SIGKILL`, `SIGSTOP`, and
+/// any signal with the default action; any process, a signal it ignores,
+/// or whose default action ignores it.
+pub open spec fn discards(blocked: u64, actions: Seq<SigAction>, init: bool, sig: u64) -> bool {
+    let h = actions[sig - 1].handler;
+    if blocked & sig_bit(sig) != 0 {
+        false
+    } else if init && (sig == SIGKILL || sig == SIGSTOP || h == SIG_DFL.handler) {
+        true
+    } else {
+        h == SIG_IGN || (h == SIG_DFL.handler && ignored_by_default(sig))
+    }
+}
+
+/// The pending signals `signals`, once `sig` is sent to a process that
+/// discards it if `drop`: signal 0 is none.
+/// shortcut: a real-time signal sent again while pending is not queued
+/// again, as a standard one is not.
+pub open spec fn sent(signals: u64, drop: bool, sig: u64) -> u64 {
+    if sig == 0 || drop {
+        signals
+    } else {
+        signals | sig_bit(sig)
+    }
+}
+
+/// Whether the running process of `a` may signal a process with real and
+/// effective user IDs `uid` and `euid`, as Linux's `kill_ok_by_cred` says:
+/// as root, or with a real or effective user ID equal to its real or saved
+/// one.
+/// shortcut: no saved user ID is kept; the effective one stands for it.
+pub open spec fn may_signal(a: KernelState, uid: u32, euid: u32) -> bool {
+    a.ids().1 == 0 || a.ids().1 == uid || a.ids().1 == euid || a.ids().0 == uid || a.ids().0 == euid
+}
+
+/// Whether `kill`'s `pid` argument `target`, from the running process of
+/// `a`, selects a process with ID `pid` in process group `pgid`: that one
+/// above 0; the caller's process group for 0; every process but init and
+/// the caller for -1; process group `-target` below -1.
+pub open spec fn kill_selects(a: KernelState, target: i32, pid: u32, pgid: u32) -> bool {
+    if target > 0 {
+        pid as int == target as int
+    } else if target == 0 {
+        pgid == a.job().pgid
+    } else if target == -1 {
+        pid > 1 && pid != a.pid()
+    } else {
+        pgid as int == -(target as int)
+    }
+}
+
+/// Process `p`, once `kill(target, sig)` from the running process of `a`
+/// reaches it, if it selects it and may signal it.
+pub open spec fn signalled(a: KernelState, target: i32, sig: u64, p: Proc) -> Proc {
+    if kill_selects(a, target, p.pid, p.job.pgid) && may_signal(a, p.uid, p.euid) {
+        Proc {
+            signals: sent(p.signals, discards(p.blocked, p.sigactions@, p.pid == INIT, sig), sig),
+            ..p
+        }
+    } else {
+        p
+    }
+}
+
+/// `kill(target, sig)`, as Linux's `kill_something_info` says: `ESRCH` for
+/// the most negative `int`, or if `target` selects no process; `EINVAL` for
+/// a signal above 64; for a process or a process group, `EPERM` unless the
+/// caller may signal one of them; otherwise each selected process the
+/// caller may signal gets the signal, as [`sent`] says, and the call
+/// returns 0, for -1 even if it may signal none.
+/// shortcut: zombies are not found, where Linux finds them, and signals
+/// them to no effect.
+pub open spec fn kill_spec(
+    a: KernelState,
+    b: KernelState,
+    target: i32,
+    sig: u64,
+    actions: Seq<Action>,
+) -> bool {
+    let me = kill_selects(a, target, a.pid(), a.job().pgid);
+    let some = me || exists|k: int|
+        0 <= k < a.procs().len() && #[trigger] kill_selects(
+            a,
+            target,
+            a.procs()[k].pid,
+            a.procs()[k].job.pgid,
+        );
+    let ok = (me && may_signal(a, a.ids().0, a.ids().1)) || exists|k: int|
+        0 <= k < a.procs().len() && #[trigger] kill_selects(
+            a,
+            target,
+            a.procs()[k].pid,
+            a.procs()[k].job.pgid,
+        ) && may_signal(a, a.procs()[k].uid, a.procs()[k].euid);
+    if target == i32::MIN || !some {
+        refused(a, b, ESRCH, actions)
+    } else if sig > NSIG {
+        refused(a, b, EINVAL, actions)
+    } else if target != -1 && !ok {
+        refused(a, b, EPERM, actions)
+    } else {
+        &&& actions == seq![Action::Return(0)]
+        &&& b.signals() == if me {
+            sent(a.signals(), discards(a.blocked(), a.sigactions(), a.pid() == INIT, sig), sig)
+        } else {
+            a.signals()
+        }
+        &&& b.procs() == a.procs().map_values(|p: Proc| signalled(a, target, sig, p))
+        &&& b.pending() == a.pending() && b.ids() == a.ids() && b.blocked() == a.blocked()
+        &&& b.memory() == a.memory() && b.pid() == a.pid() && b.ppid() == a.ppid()
+        &&& b.zombies() == a.zombies() && b.next_pid() == a.next_pid()
+        &&& b.sigactions() == a.sigactions() && b.job() == a.job() && b.ctty() == a.ctty()
+    }
+}
+
+/// What `kill`, `tkill`, and `tgkill` do. `tkill(tid, sig)` is
+/// `kill(tid, sig)` but `EINVAL` for a `tid` not above 0;
+/// `tgkill(tgid, tid, sig)` too, `EINVAL` for a `tgid` not above 0, and
+/// `ESRCH` unless `tgid` is `tid`, as each process has one thread.
+#[verifier::opaque]
+pub open spec fn signal_spec(
+    a: KernelState,
+    b: KernelState,
+    number: u64,
+    args: [u64; 6],
+    actions: Seq<Action>,
+) -> bool {
+    if number == SYS_KILL {
+        kill_spec(a, b, args[0] as i32, args[1] & 0xffff_ffff, actions)
+    } else if number == SYS_TKILL {
+        if args[0] as i32 <= 0 {
+            refused(a, b, EINVAL, actions)
+        } else {
+            kill_spec(a, b, args[0] as i32, args[1] & 0xffff_ffff, actions)
+        }
+    } else {
+        if args[0] as i32 <= 0 || args[1] as i32 <= 0 {
+            refused(a, b, EINVAL, actions)
+        } else if args[0] as i32 != args[1] as i32 {
+            refused(a, b, ESRCH, actions)
+        } else {
+            kill_spec(a, b, args[1] as i32, args[2] & 0xffff_ffff, actions)
+        }
+    }
+}
+
 /// What `getpgid`, or else `getsid`, returns of `job`.
 pub open spec fn job_id(number: u64, job: Job) -> i64 {
     if number == SYS_GETPGID {
@@ -2985,6 +3174,8 @@ pub open spec fn syscall_spec(
     } else if number == SYS_SETPGID || number == SYS_SETSID || number == SYS_GETPGID || number
         == SYS_GETSID {
         job_spec(a, b, number, args, actions)
+    } else if number == SYS_KILL || number == SYS_TKILL || number == SYS_TGKILL {
+        signal_spec(a, b, number, args, actions)
     } else if number == SYS_CLOCK_GETTIME || number == SYS_GETTIMEOFDAY || number == SYS_NANOSLEEP
         || number == SYS_CLOCK_NANOSLEEP || number == SYS_PPOLL {
         clock_spec(a, b, number, args, actions)
@@ -4124,6 +4315,8 @@ fn syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> (actions: Ve
         actions.push(Action::Return(state.pid as i64));
     } else if number == SYS_GETPPID {
         actions.push(Action::Return(state.ppid as i64));
+    } else if number == SYS_KILL || number == SYS_TKILL || number == SYS_TGKILL {
+        return signal_syscall(state, number, args);
     } else if number == SYS_SETPGID || number == SYS_SETSID || number == SYS_GETPGID || number
         == SYS_GETSID {
         return job_syscall(state, number, args);
@@ -4523,6 +4716,236 @@ fn clock_syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> (actio
             actions.push(Action::CopyFromUser { address: req, len: 16, to: Sink::Kernel });
         }
     }
+    actions
+}
+
+/// [`discards`], computed.
+fn discards_of(blocked: u64, actions: &SigActions, init: bool, sig: u64) -> (r: bool)
+    requires
+        1 <= sig <= NSIG,
+    ensures
+        r == discards(blocked, actions@, init, sig),
+{
+    let h = actions[(sig - 1) as usize].handler;
+    if blocked & (1u64 << (sig - 1)) != 0 {
+        false
+    } else if init && (sig == SIGKILL || sig == SIGSTOP || h == SIG_DFL.handler) {
+        true
+    } else {
+        h == SIG_IGN || (h == SIG_DFL.handler && (sig == SIGCHLD || sig == SIGCONT || sig == SIGURG
+            || sig == SIGWINCH))
+    }
+}
+
+/// [`sent`], computed.
+fn sent_of(signals: u64, drop: bool, sig: u64) -> (r: u64)
+    requires
+        sig <= NSIG,
+    ensures
+        r == sent(signals, drop, sig),
+{
+    if sig == 0 || drop {
+        signals
+    } else {
+        signals | (1u64 << (sig - 1))
+    }
+}
+
+/// [`may_signal`], computed.
+fn may_signal_of(state: &KernelState, uid: u32, euid: u32) -> (r: bool)
+    ensures
+        r == may_signal(*state, uid, euid),
+{
+    state.euid == 0 || state.euid == uid || state.euid == euid || state.uid == uid || state.uid
+        == euid
+}
+
+/// [`kill_selects`], computed.
+fn kill_selects_of(state: &KernelState, target: i32, pid: u32, pgid: u32) -> (r: bool)
+    ensures
+        r == kill_selects(*state, target, pid, pgid),
+{
+    if target > 0 {
+        pid as i64 == target as i64
+    } else if target == 0 {
+        pgid == state.job.pgid
+    } else if target == -1 {
+        pid > 1 && pid != state.pid
+    } else {
+        pgid as i64 == -(target as i64)
+    }
+}
+
+/// `kill`, `tkill`, and `tgkill`, as [`signal_spec`] says.
+fn signal_syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> (actions: Vec<Action>)
+    requires
+        old(state).wf(),
+        number == SYS_KILL || number == SYS_TKILL || number == SYS_TGKILL,
+    ensures
+        final(state).wf(),
+        same_tree(*old(state), *final(state)),
+        final(state).tty() == old(state).tty(),
+        final(state).files() == old(state).files(),
+        signal_spec(*old(state), *final(state), number, args, actions@),
+{
+    reveal(signal_spec);
+    let mut actions = Vec::new();
+    if number == SYS_KILL {
+        return kill(state, args[0] as i32, args[1] & 0xffff_ffff);
+    } else if number == SYS_TKILL {
+        if args[0] as i32 <= 0 {
+            actions.push(Action::Return(-EINVAL));
+            return actions;
+        }
+        return kill(state, args[0] as i32, args[1] & 0xffff_ffff);
+    } else {
+        if args[0] as i32 <= 0 || args[1] as i32 <= 0 {
+            actions.push(Action::Return(-EINVAL));
+        } else if args[0] as i32 != args[1] as i32 {
+            actions.push(Action::Return(-ESRCH));
+        } else {
+            return kill(state, args[1] as i32, args[2] & 0xffff_ffff);
+        }
+    }
+    actions
+}
+
+/// `kill(target, sig)`, as [`kill_spec`] says.
+fn kill(state: &mut KernelState, target: i32, sig: u64) -> (actions: Vec<Action>)
+    requires
+        old(state).wf(),
+    ensures
+        final(state).wf(),
+        same_tree(*old(state), *final(state)),
+        final(state).tty() == old(state).tty(),
+        final(state).files() == old(state).files(),
+        kill_spec(*old(state), *final(state), target, sig, actions@),
+{
+    let ghost a = *old(state);
+    let mut actions = Vec::new();
+    if target == i32::MIN {
+        actions.push(Action::Return(-ESRCH));
+        return actions;
+    }
+    // Which processes it selects, and which of those it may signal.
+
+    let me = kill_selects_of(state, target, state.pid, state.job.pgid);
+    let mut some = me;
+    let mut ok = me && may_signal_of(state, state.uid, state.euid);
+    let mut k = 0;
+    while k < state.procs.len()
+        invariant
+            *state == a,
+            k <= a.procs().len(),
+            some == (me || exists|j: int|
+                0 <= j < k && #[trigger] kill_selects(
+                    a,
+                    target,
+                    a.procs()[j].pid,
+                    a.procs()[j].job.pgid,
+                )),
+            ok == ((me && may_signal(a, a.ids().0, a.ids().1)) || exists|j: int|
+                0 <= j < k && #[trigger] kill_selects(
+                    a,
+                    target,
+                    a.procs()[j].pid,
+                    a.procs()[j].job.pgid,
+                ) && may_signal(a, a.procs()[j].uid, a.procs()[j].euid)),
+        decreases a.procs().len() - k,
+    {
+        let p = &state.procs[k];
+        if kill_selects_of(state, target, p.pid, p.job.pgid) {
+            some = true;
+            if may_signal_of(state, p.uid, p.euid) {
+                ok = true;
+            }
+        }
+        k += 1;
+    }
+    if !some {
+        actions.push(Action::Return(-ESRCH));
+        return actions;
+    }
+    if sig > NSIG {
+        actions.push(Action::Return(-EINVAL));
+        return actions;
+    }
+    if target != -1 && !ok {
+        actions.push(Action::Return(-EPERM));
+        return actions;
+    }
+    if me {
+        let drop = sig != 0 && discards_of(
+            state.blocked,
+            &state.sigactions,
+            state.pid == INIT,
+            sig,
+        );
+        state.signals = sent_of(state.signals, drop, sig);
+    }
+    let ghost mid = *state;
+    let mut k = 0;
+    while k < state.procs.len()
+        invariant
+            k <= state.procs@.len(),
+            state.procs@.len() == a.procs().len(),
+            state.wf(),
+            state.pid == a.pid && state.ppid == a.ppid && state.job == a.job && state.uid == a.uid
+                && state.euid == a.euid,
+            state.zombies == mid.zombies && state.next_pid == mid.next_pid && state.frames
+                == mid.frames && state.memory == mid.memory && state.files == mid.files && state.fs
+                == mid.fs && state.kernel == mid.kernel,
+            state.pending == mid.pending && state.signals == mid.signals && state.blocked
+                == mid.blocked && state.sigactions == mid.sigactions && state.ctty == mid.ctty
+                && state.tty == mid.tty && state.cwd == mid.cwd && state.initramfs_len
+                == mid.initramfs_len && state.gid == mid.gid && state.egid == mid.egid
+                && state.ticks == mid.ticks,
+            sig <= NSIG,
+            forall|j: int|
+                0 <= j < k ==> #[trigger] state.procs@[j] == signalled(
+                    a,
+                    target,
+                    sig,
+                    a.procs()[j],
+                ),
+            forall|j: int| k <= j < a.procs().len() ==> #[trigger] state.procs@[j] == a.procs()[j],
+        decreases a.procs().len() - k,
+    {
+        let p = &state.procs[k];
+        if kill_selects_of(state, target, p.pid, p.job.pgid) && may_signal_of(
+            state,
+            p.uid,
+            p.euid,
+        ) {
+            let ghost before = state.procs@;
+            let mut q = state.procs.remove(k);
+            let drop = sig != 0 && discards_of(q.blocked, &q.sigactions, q.pid == INIT, sig);
+            q.signals = sent_of(q.signals, drop, sig);
+            let ghost r = q;
+            state.procs.insert(k, q);
+            proof {
+                assert(state.procs@ =~= before.update(k as int, r));
+                lemma_table_reshape(
+                    state.pid,
+                    state.ppid,
+                    before,
+                    state.zombies@,
+                    state.next_pid,
+                    state.frames,
+                    state.memory,
+                    state.files,
+                    state.fs,
+                    state.kernel@,
+                    state.procs@,
+                );
+            }
+        }
+        k += 1;
+    }
+    proof {
+        assert(state.procs@ =~= a.procs().map_values(|p: Proc| signalled(a, target, sig, p)));
+    }
+    actions.push(Action::Return(0));
     actions
 }
 
@@ -5357,6 +5780,84 @@ proof fn lemma_table_fork(
     );
 }
 
+/// Changing the processes that are not running, but for each its ID, its
+/// parent, its memory, its descriptors, and its current directory, keeps
+/// [`table_ok`].
+proof fn lemma_table_reshape(
+    pid: u32,
+    ppid: u32,
+    procs: Seq<Proc>,
+    zombies: Seq<Zombie>,
+    next_pid: u32,
+    frames: FrameAllocator,
+    memory: Memory,
+    files: Files,
+    fs: Fs,
+    kernel: ISet<u64>,
+    procs2: Seq<Proc>,
+)
+    requires
+        table_ok(pid, ppid, procs, zombies, next_pid, frames, memory, files, fs, kernel),
+        procs2.len() == procs.len(),
+        forall|k: int|
+            0 <= k < procs.len() ==> (#[trigger] procs2[k]).pid == procs[k].pid && procs2[k].ppid
+                == procs[k].ppid && procs2[k].memory == procs[k].memory && procs2[k].fds
+                == procs[k].fds && procs2[k].cwd == procs[k].cwd,
+    ensures
+        table_ok(pid, ppid, procs2, zombies, next_pid, frames, memory, files, fs, kernel),
+{
+    reveal(ids_ok);
+    reveal(parents_ok);
+    reveal(memory_ok);
+    reveal(fds_ok);
+    assert forall|p: u32| procs::alive(pid, procs2, p) == procs::alive(pid, procs, p) by {
+        if p != pid && procs::alive(pid, procs, p) {
+            let j = choose|j: int| 0 <= j < procs.len() && #[trigger] procs[j].pid == p;
+            assert(procs2[j].pid == p);
+        }
+        if p != pid && procs::alive(pid, procs2, p) {
+            let j = choose|j: int| 0 <= j < procs2.len() && #[trigger] procs2[j].pid == p;
+            assert(procs[j].pid == p);
+        }
+    }
+    assert forall|f: u64| procs::owned_by(procs2, f) == procs::owned_by(procs, f) by {
+        if procs::owned_by(procs, f) {
+            let j = choose|j: int| 0 <= j < procs.len() && #[trigger] procs[j].memory.owns(f);
+            assert(procs2[j].memory.owns(f));
+        }
+        if procs::owned_by(procs2, f) {
+            let j = choose|j: int| 0 <= j < procs2.len() && #[trigger] procs2[j].memory.owns(f);
+            assert(procs[j].memory.owns(f));
+        }
+    }
+    assert forall|k: int| 0 <= k < procs.len() implies #[trigger] procs2[k].fds == procs[k].fds by {
+        assert(procs2[k].fds == procs[k].fds);
+    }
+    assert forall|i: int| #[trigger] procs::shared(procs2, i) == procs::shared(procs, i) by {
+        lemma_shared_same(procs, procs2, i);
+    }
+}
+
+/// Processes with the same descriptors, one for one, share each open file
+/// as often.
+proof fn lemma_shared_same(procs: Seq<Proc>, procs2: Seq<Proc>, i: int)
+    requires
+        procs2.len() == procs.len(),
+        forall|k: int| 0 <= k < procs.len() ==> #[trigger] procs2[k].fds == procs[k].fds,
+    ensures
+        procs::shared(procs2, i) == procs::shared(procs, i),
+    decreases procs.len(),
+{
+    if procs.len() > 0 {
+        let (d, d2) = (procs.drop_last(), procs2.drop_last());
+        assert forall|k: int| 0 <= k < d.len() implies #[trigger] d2[k].fds == d[k].fds by {
+            assert(procs2[k].fds == procs[k].fds);
+        }
+        lemma_shared_same(d, d2, i);
+        assert(procs2.last().fds == procs.last().fds);
+    }
+}
+
 /// Changing only the job of process `k`, which is not running, keeps
 /// [`table_ok`].
 proof fn lemma_table_job(
@@ -5390,38 +5891,11 @@ proof fn lemma_table_job(
             kernel,
         ),
 {
-    reveal(ids_ok);
-    reveal(parents_ok);
-    reveal(memory_ok);
-    reveal(fds_ok);
-    let q = Proc { job, ..procs[k] };
-    let p2 = procs.update(k, q);
+    let p2 = procs.update(k, Proc { job, ..procs[k] });
     assert forall|j: int| 0 <= j < procs.len() implies #[trigger] p2[j].pid == procs[j].pid
         && p2[j].ppid == procs[j].ppid && p2[j].memory == procs[j].memory && p2[j].fds
         == procs[j].fds && p2[j].cwd == procs[j].cwd by {}
-    assert forall|p: u32| procs::alive(pid, p2, p) == procs::alive(pid, procs, p) by {
-        if p != pid && procs::alive(pid, procs, p) {
-            let j = choose|j: int| 0 <= j < procs.len() && #[trigger] procs[j].pid == p;
-            assert(p2[j].pid == p);
-        }
-        if p != pid && procs::alive(pid, p2, p) {
-            let j = choose|j: int| 0 <= j < p2.len() && #[trigger] p2[j].pid == p;
-            assert(procs[j].pid == p);
-        }
-    }
-    assert forall|f: u64| procs::owned_by(p2, f) == procs::owned_by(procs, f) by {
-        if procs::owned_by(procs, f) {
-            let j = choose|j: int| 0 <= j < procs.len() && #[trigger] procs[j].memory.owns(f);
-            assert(p2[j].memory.owns(f));
-        }
-        if procs::owned_by(p2, f) {
-            let j = choose|j: int| 0 <= j < p2.len() && #[trigger] p2[j].memory.owns(f);
-            assert(procs[j].memory.owns(f));
-        }
-    }
-    assert forall|i: int| #[trigger] procs::shared(p2, i) == procs::shared(procs, i) by {
-        procs::lemma_shared_update(procs, k, q, i);
-    }
+    lemma_table_reshape(pid, ppid, procs, zombies, next_pid, frames, memory, files, fs, kernel, p2);
 }
 
 /// What [`table_ok`] says of process `k`, which is not running.
@@ -6803,6 +7277,8 @@ fn fork(state: &mut KernelState, args: [u64; 6]) -> (actions: Vec<Action>)
                 cwd: state.cwd,
                 sigactions: state.sigactions,
                 job: Job { execed: false, ..state.job },
+                // As Linux's fork leaves the child none pending.
+                signals: 0,
             };
             let ghost kid = child;
             state.procs.push(child);
@@ -6951,8 +7427,22 @@ fn block(state: &mut KernelState, w: Option<WaitFor>) -> (actions: Vec<Action>)
         );
     }
     let ghost p = a.procs@[k as int];
-    let Proc { pid, ppid, wait, uid, euid, gid, egid, blocked, memory, fds, cwd, sigactions, job } =
-        state.procs.remove(k);
+    let Proc {
+        pid,
+        ppid,
+        wait,
+        uid,
+        euid,
+        gid,
+        egid,
+        blocked,
+        memory,
+        fds,
+        cwd,
+        sigactions,
+        job,
+        signals,
+    } = state.procs.remove(k);
     let mut m = memory;
     core::mem::swap(&mut state.memory, &mut m);
     let out_fds = state.files.switch(fds);
@@ -6970,6 +7460,7 @@ fn block(state: &mut KernelState, w: Option<WaitFor>) -> (actions: Vec<Action>)
         cwd: state.cwd,
         sigactions: state.sigactions,
         job: state.job,
+        signals: state.signals,
     };
     let ghost o = out;
     state.procs.push(out);
@@ -6983,6 +7474,7 @@ fn block(state: &mut KernelState, w: Option<WaitFor>) -> (actions: Vec<Action>)
     state.cwd = cwd;
     state.sigactions = sigactions;
     state.job = job;
+    state.signals = signals;
     state.ticks = 0;
     state.pending = Pending::Nothing;
     state.segments = Vec::new();
@@ -7137,8 +7629,22 @@ fn exit_process(state: &mut KernelState, status: u16) -> (actions: Vec<Action>)
     procs::adopt(&mut state.procs, state.pid);
     state.zombies = zs;
     let ghost rp = state.procs@;
-    let Proc { pid, ppid, wait, uid, euid, gid, egid, blocked, memory, fds, cwd, sigactions, job } =
-        state.procs.remove(k);
+    let Proc {
+        pid,
+        ppid,
+        wait,
+        uid,
+        euid,
+        gid,
+        egid,
+        blocked,
+        memory,
+        fds,
+        cwd,
+        sigactions,
+        job,
+        signals,
+    } = state.procs.remove(k);
     let mut m = memory;
     core::mem::swap(&mut state.memory, &mut m);
     let _ = state.files.switch(fds);
@@ -7154,6 +7660,7 @@ fn exit_process(state: &mut KernelState, status: u16) -> (actions: Vec<Action>)
     state.cwd = cwd;
     state.sigactions = sigactions;
     state.job = job;
+    state.signals = signals;
     state.ticks = 0;
     state.pending = Pending::Nothing;
     state.segments = Vec::new();
@@ -13810,5 +14317,75 @@ mod tests {
                 Action::Return(child as i64)
             ]
         );
+    }
+
+    const SIGUSR1: u64 = 10;
+
+    #[test]
+    fn kill_sends_to_a_process_or_a_group_as_linux_does() {
+        let mut state = state();
+        let child = fork(&mut state);
+        let c = child as u64;
+        let call = |state: &mut KernelState, number, args: [u64; 3]| match syscall(
+            state,
+            number,
+            [args[0], args[1], args[2], 0, 0, 0],
+        )
+        .as_slice()
+        {
+            [Action::Return(r)] => *r,
+            other => panic!("{other:?}"),
+        };
+        let bit = 1u64 << (SIGUSR1 - 1);
+        // No such process, the most negative `int`, a signal above 64.
+        assert_eq!(call(&mut state, SYS_KILL, [99, SIGUSR1, 0]), -ESRCH);
+        assert_eq!(
+            call(&mut state, SYS_KILL, [0x8000_0000, SIGUSR1, 0]),
+            -ESRCH
+        );
+        assert_eq!(call(&mut state, SYS_KILL, [c, 65, 0]), -EINVAL);
+        // Signal 0 only checks; a signal is pending once sent.
+        assert_eq!(call(&mut state, SYS_KILL, [c, 0, 0]), 0);
+        assert_eq!(state.procs[0].signals, 0);
+        assert_eq!(call(&mut state, SYS_KILL, [c, SIGUSR1, 0]), 0);
+        assert_eq!(state.procs[0].signals, bit);
+        // Init discards a signal with the default action, even SIGKILL, but
+        // not one it blocks; group 0 reaches both.
+        state.procs[0].signals = 0;
+        assert_eq!(call(&mut state, SYS_KILL, [1, SIGKILL, 0]), 0);
+        assert_eq!(state.signals, 0);
+        state.blocked = bit;
+        assert_eq!(call(&mut state, SYS_KILL, [0, SIGUSR1, 0]), 0);
+        assert_eq!((state.signals, state.procs[0].signals), (bit, bit));
+        // A signal the child ignores, or whose default action ignores it,
+        // is discarded, unless blocked.
+        state.procs[0].signals = 0;
+        state.procs[0].sigactions[(SIGUSR1 - 1) as usize].handler = SIG_IGN;
+        assert_eq!(call(&mut state, SYS_KILL, [c, SIGUSR1, 0]), 0);
+        assert_eq!(call(&mut state, SYS_KILL, [c, SIGCHLD, 0]), 0);
+        assert_eq!(state.procs[0].signals, 0);
+        state.procs[0].blocked = bit;
+        assert_eq!(call(&mut state, SYS_KILL, [c, SIGUSR1, 0]), 0);
+        assert_eq!(state.procs[0].signals, bit);
+        // -1 reaches every process but init and the caller.
+        state.procs[0].signals = 0;
+        state.signals = 0;
+        assert_eq!(call(&mut state, SYS_KILL, [0xffff_ffff, SIGUSR1, 0]), 0);
+        assert_eq!((state.signals, state.procs[0].signals), (0, bit));
+        // A process of another user may not be signalled, but -1 still
+        // returns 0.
+        state.procs[0].signals = 0;
+        (state.uid, state.euid) = (1000, 1000);
+        assert_eq!(call(&mut state, SYS_KILL, [c, SIGUSR1, 0]), -EPERM);
+        assert_eq!(call(&mut state, SYS_KILL, [0xffff_ffff, SIGUSR1, 0]), 0);
+        assert_eq!(state.procs[0].signals, 0);
+        // tkill and tgkill: an ID not above 0, or a thread of another group.
+        (state.uid, state.euid) = (0, 0);
+        assert_eq!(call(&mut state, SYS_TKILL, [0, SIGUSR1, 0]), -EINVAL);
+        assert_eq!(call(&mut state, SYS_TGKILL, [1, 0, SIGUSR1]), -EINVAL);
+        assert_eq!(call(&mut state, SYS_TGKILL, [1, c, SIGUSR1]), -ESRCH);
+        assert_eq!(call(&mut state, SYS_TGKILL, [c, c, SIGUSR1]), 0);
+        assert_eq!(call(&mut state, SYS_TKILL, [c, SIGUSR1, 0]), 0);
+        assert_eq!(state.procs[0].signals, bit);
     }
 }
