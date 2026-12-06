@@ -1,0 +1,411 @@
+//! The processes that are not running: each one's memory, descriptors, and
+//! IDs, waiting for its turn; and the zombies, processes that exited, whose
+//! exit status waits for their parents' `wait4`.
+
+#[allow(
+    unused_imports,
+    reason = "the specifications use them, and the normal build erases those"
+)]
+use super::{
+    files::{Fds, MAX_FDS},
+    memory::Memory,
+};
+use alloc::vec::Vec;
+use vstd::prelude::*;
+
+verus! {
+
+/// The most processes at once, zombies included.
+pub const MAX_PROCS: usize = 64;
+
+/// The process `init`, which adopts orphans.
+pub const INIT: u32 = 1;
+
+/// Which children a `wait4` that blocked waits for (its `pid` argument, as an
+/// `int`), and where it writes the status and the resource usage, unless
+/// null.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WaitFor {
+    pub target: i32,
+    pub status: u64,
+    pub rusage: u64,
+}
+
+/// A process that is not running: ready to run, or blocked in `wait4` if
+/// `wait` says so.
+pub struct Proc {
+    pub pid: u32,
+    pub ppid: u32,
+    pub wait: Option<WaitFor>,
+    pub uid: u32,
+    pub euid: u32,
+    pub gid: u32,
+    pub egid: u32,
+    pub blocked: u64,
+    pub memory: Memory,
+    pub fds: Fds,
+    pub cwd: usize,
+}
+
+/// A process that exited with status `code`, which its parent has not
+/// collected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Zombie {
+    pub pid: u32,
+    pub ppid: u32,
+    pub code: u8,
+}
+
+/// Whether a `wait4` with `pid` argument `target` waits for a child with ID
+/// `child`: -1 or 0 for any child, a positive ID for that one.
+/// shortcut: every process is in one process group, so 0, the caller's
+/// group, is any child, and a group below -1 none; track groups in step 7.
+pub open spec fn selects(target: i32, child: u32) -> bool {
+    target == -1 || target == 0 || target as int == child as int
+}
+
+fn selects_of(target: i32, child: u32) -> (r: bool)
+    ensures
+        r == selects(target, child),
+{
+    target == -1 || target == 0 || target as i64 == child as i64
+}
+
+/// Whether process `p` is alive: running, as `pid`, or waiting among
+/// `procs`.
+pub open spec fn alive(pid: u32, procs: Seq<Proc>, p: u32) -> bool {
+    p == pid || exists|k: int| 0 <= k < procs.len() && #[trigger] procs[k].pid == p
+}
+
+/// Whether one of `zombies` is a child of `parent` that `target` selects.
+pub open spec fn zombie_for(zombies: Seq<Zombie>, parent: u32, target: i32) -> bool {
+    exists|k: int|
+        0 <= k < zombies.len() && #[trigger] zombies[k].ppid == parent && selects(
+            target,
+            zombies[k].pid,
+        )
+}
+
+/// Whether one of `procs` is a child of `parent` that `target` selects.
+pub open spec fn proc_for(procs: Seq<Proc>, parent: u32, target: i32) -> bool {
+    exists|k: int|
+        0 <= k < procs.len() && #[trigger] procs[k].ppid == parent && selects(target, procs[k].pid)
+}
+
+/// Whether process `p` may run: it is not blocked in `wait4`, or a child it
+/// waits for exited.
+pub open spec fn runnable(p: Proc, zombies: Seq<Zombie>) -> bool {
+    match p.wait {
+        None => true,
+        Some(w) => zombie_for(zombies, p.pid, w.target),
+    }
+}
+
+/// Whether zombie `j` is the first of `zombies` that is a child of
+/// `parent` and that `target` selects.
+pub open spec fn first_zombie(zombies: Seq<Zombie>, parent: u32, target: i32, j: int) -> bool {
+    &&& 0 <= j < zombies.len()
+    &&& zombies[j].ppid == parent && selects(target, zombies[j].pid)
+    &&& forall|i: int|
+        0 <= i < j ==> !(#[trigger] zombies[i].ppid == parent && selects(target, zombies[i].pid))
+}
+
+/// Whether process `k` is the first of `procs` that may run.
+pub open spec fn chosen(procs: Seq<Proc>, zombies: Seq<Zombie>, k: int) -> bool {
+    &&& 0 <= k < procs.len()
+    &&& runnable(procs[k], zombies)
+    &&& forall|j: int| 0 <= j < k ==> !runnable(#[trigger] procs[j], zombies)
+}
+
+/// Zombie `z`, given to init if its parent is `pid`.
+pub open spec fn adopted_zombie(z: Zombie, pid: u32) -> Zombie {
+    if z.ppid == pid {
+        Zombie { pid: z.pid, ppid: INIT, code: z.code }
+    } else {
+        z
+    }
+}
+
+/// Process `p`, given to init if its parent is `pid`.
+pub open spec fn adopted(p: Proc, pid: u32) -> Proc {
+    if p.ppid == pid {
+        Proc {
+            pid: p.pid,
+            ppid: INIT,
+            wait: p.wait,
+            uid: p.uid,
+            euid: p.euid,
+            gid: p.gid,
+            egid: p.egid,
+            blocked: p.blocked,
+            memory: p.memory,
+            fds: p.fds,
+            cwd: p.cwd,
+        }
+    } else {
+        p
+    }
+}
+
+/// `zombies`, and `procs`, with the children of `pid` given to init, as
+/// when `pid` exits.
+pub open spec fn adopt_zombies(zombies: Seq<Zombie>, pid: u32) -> Seq<Zombie> {
+    Seq::new(zombies.len(), |i: int| adopted_zombie(zombies[i], pid))
+}
+
+pub open spec fn adopt_procs(procs: Seq<Proc>, pid: u32) -> Seq<Proc> {
+    Seq::new(procs.len(), |i: int| adopted(procs[i], pid))
+}
+
+/// Whether one of `procs` owns frame `f`.
+pub open spec fn owned_by(procs: Seq<Proc>, f: u64) -> bool {
+    exists|k: int| 0 <= k < procs.len() && #[trigger] procs[k].memory.owns(f)
+}
+
+/// How many descriptors of `procs` refer to open file `i`.
+pub open spec fn shared(procs: Seq<Proc>, i: int) -> int
+    decreases procs.len(),
+{
+    if procs.len() == 0 {
+        0
+    } else {
+        shared(procs.drop_last(), i) + procs.last().fds.held(i)
+    }
+}
+
+pub proof fn lemma_shared_push(s: Seq<Proc>, p: Proc, i: int)
+    ensures
+        shared(s.push(p), i) == shared(s, i) + p.fds.held(i),
+{
+    assert(s.push(p).drop_last() =~= s);
+}
+
+pub proof fn lemma_shared_remove(s: Seq<Proc>, k: int, i: int)
+    requires
+        0 <= k < s.len(),
+    ensures
+        shared(s.remove(k), i) == shared(s, i) - s[k].fds.held(i),
+    decreases s.len(),
+{
+    if k < s.len() - 1 {
+        assert(s.remove(k).drop_last() =~= s.drop_last().remove(k));
+        lemma_shared_remove(s.drop_last(), k, i);
+    } else {
+        assert(s.remove(k) =~= s.drop_last());
+    }
+}
+
+pub proof fn lemma_shared_update(s: Seq<Proc>, k: int, p: Proc, i: int)
+    requires
+        0 <= k < s.len(),
+    ensures
+        shared(s.update(k, p), i) == shared(s, i) - s[k].fds.held(i) + p.fds.held(i),
+    decreases s.len(),
+{
+    if k < s.len() - 1 {
+        assert(s.update(k, p).drop_last() =~= s.drop_last().update(k, p));
+        lemma_shared_update(s.drop_last(), k, p, i);
+    } else {
+        assert(s.update(k, p).drop_last() =~= s.drop_last());
+    }
+}
+
+/// The sum depends only on the processes' descriptors.
+pub proof fn lemma_shared_same(s: Seq<Proc>, t: Seq<Proc>, i: int)
+    requires
+        s.len() == t.len(),
+        forall|k: int| 0 <= k < s.len() ==> (#[trigger] s[k]).fds == t[k].fds,
+    ensures
+        shared(s, i) == shared(t, i),
+    decreases s.len(),
+{
+    if s.len() > 0 {
+        assert forall|k: int| 0 <= k < s.len() - 1 implies (#[trigger] s.drop_last()[k]).fds
+            == t.drop_last()[k].fds by {
+            assert(s.drop_last()[k] == s[k] && t.drop_last()[k] == t[k]);
+        }
+        lemma_shared_same(s.drop_last(), t.drop_last(), i);
+    }
+}
+
+/// Each process's references are among the sum, which is at most
+/// [`MAX_FDS`] for each process.
+pub proof fn lemma_shared_bound(s: Seq<Proc>, i: int)
+    requires
+        forall|k: int| 0 <= k < s.len() ==> (#[trigger] s[k]).fds.wf(),
+    ensures
+        0 <= shared(s, i) <= s.len() * MAX_FDS,
+        forall|k: int| 0 <= k < s.len() ==> (#[trigger] s[k]).fds.held(i) <= shared(s, i),
+    decreases s.len(),
+{
+    if s.len() > 0 {
+        let t = s.drop_last();
+        assert forall|k: int| 0 <= k < t.len() implies (#[trigger] t[k]).fds.wf() by {
+            assert(t[k] == s[k]);
+        }
+        lemma_shared_bound(t, i);
+        s.last().fds.lemma_bound(i);
+        assert forall|k: int| 0 <= k < s.len() implies (#[trigger] s[k]).fds.held(i) <= shared(
+            s,
+            i,
+        ) by {
+            if k < s.len() - 1 {
+                assert(t[k] == s[k]);
+            }
+        }
+        assert((s.len() - 1) * MAX_FDS + MAX_FDS == s.len() * MAX_FDS) by (nonlinear_arith);
+    }
+}
+
+/// The first of `zombies` that is a child of `parent` and that `target`
+/// selects.
+pub fn find_zombie(zombies: &[Zombie], parent: u32, target: i32) -> (r: Option<usize>)
+    ensures
+        match r {
+            Some(k) => first_zombie(zombies@, parent, target, k as int),
+            None => !zombie_for(zombies@, parent, target),
+        },
+{
+    let mut k = 0;
+    while k < zombies.len()
+        invariant
+            k <= zombies@.len(),
+            forall|j: int|
+                0 <= j < k ==> !(#[trigger] zombies@[j].ppid == parent && selects(
+                    target,
+                    zombies@[j].pid,
+                )),
+        decreases zombies@.len() - k,
+    {
+        if zombies[k].ppid == parent && selects_of(target, zombies[k].pid) {
+            return Some(k);
+        }
+        k += 1;
+    }
+    None
+}
+
+/// Whether one of `procs` is a child of `parent` that `target` selects.
+pub fn has_proc(procs: &[Proc], parent: u32, target: i32) -> (r: bool)
+    ensures
+        r == proc_for(procs@, parent, target),
+{
+    let mut k = 0;
+    while k < procs.len()
+        invariant
+            k <= procs@.len(),
+            forall|j: int|
+                0 <= j < k ==> !(#[trigger] procs@[j].ppid == parent && selects(
+                    target,
+                    procs@[j].pid,
+                )),
+        decreases procs@.len() - k,
+    {
+        if procs[k].ppid == parent && selects_of(target, procs[k].pid) {
+            return true;
+        }
+        k += 1;
+    }
+    false
+}
+
+/// The first of `procs` that may run.
+pub fn first_runnable(procs: &[Proc], zombies: &[Zombie]) -> (r: Option<usize>)
+    ensures
+        match r {
+            Some(k) => chosen(procs@, zombies@, k as int),
+            None => forall|j: int|
+                0 <= j < procs@.len() ==> !runnable(#[trigger] procs@[j], zombies@),
+        },
+{
+    let mut k = 0;
+    while k < procs.len()
+        invariant
+            k <= procs@.len(),
+            forall|j: int| 0 <= j < k ==> !runnable(#[trigger] procs@[j], zombies@),
+        decreases procs@.len() - k,
+    {
+        let ready = match procs[k].wait {
+            None => true,
+            Some(w) => find_zombie(zombies, procs[k].pid, w.target).is_some(),
+        };
+        if ready {
+            return Some(k);
+        }
+        k += 1;
+    }
+    None
+}
+
+/// `zombies` with the children of `pid` given to init.
+pub fn adopt_zombies_of(zombies: &[Zombie], pid: u32) -> (r: Vec<Zombie>)
+    ensures
+        r@ == adopt_zombies(zombies@, pid),
+{
+    let mut r: Vec<Zombie> = Vec::new();
+    let mut k = 0;
+    while k < zombies.len()
+        invariant
+            k <= zombies@.len(),
+            r@ =~= adopt_zombies(zombies@.take(k as int), pid),
+        decreases zombies@.len() - k,
+    {
+        let z = zombies[k];
+        r.push(
+            if z.ppid == pid {
+                Zombie { pid: z.pid, ppid: INIT, code: z.code }
+            } else {
+                z
+            },
+        );
+        k += 1;
+        proof {
+            assert(r@ =~= adopt_zombies(zombies@.take(k as int), pid));
+        }
+    }
+    proof {
+        assert(zombies@.take(zombies@.len() as int) =~= zombies@);
+    }
+    r
+}
+
+/// Gives the children of `pid` among `procs` to init.
+pub fn adopt(procs: &mut Vec<Proc>, pid: u32)
+    ensures
+        final(procs)@ == adopt_procs(old(procs)@, pid),
+{
+    let ghost a = procs@;
+    let mut k = 0;
+    while k < procs.len()
+        invariant
+            k <= procs@.len(),
+            procs@.len() == a.len(),
+            forall|i: int| 0 <= i < k ==> #[trigger] procs@[i] == adopted(a[i], pid),
+            forall|i: int| k <= i < a.len() ==> #[trigger] procs@[i] == a[i],
+        decreases a.len() - k,
+    {
+        if procs[k].ppid == pid {
+            let p = procs.remove(k);
+            let q = Proc {
+                pid: p.pid,
+                ppid: INIT,
+                wait: p.wait,
+                uid: p.uid,
+                euid: p.euid,
+                gid: p.gid,
+                egid: p.egid,
+                blocked: p.blocked,
+                memory: p.memory,
+                fds: p.fds,
+                cwd: p.cwd,
+            };
+            procs.insert(k, q);
+        }
+        k += 1;
+    }
+    proof {
+        assert(procs@ =~= adopt_procs(a, pid));
+    }
+}
+
+} // verus!

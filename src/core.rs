@@ -35,6 +35,10 @@
     clippy::vec_init_then_push,
     reason = "Verus has no specification for vec!"
 )]
+#![allow(
+    non_shorthand_field_patterns,
+    reason = "Verus expands a shorthand field pattern into its long form"
+)]
 
 pub mod addr;
 pub mod cmdline;
@@ -51,5 +55,6 @@ pub mod meta;
 pub mod paging;
 pub mod perm;
 pub mod process;
+pub mod procs;
 pub mod stack;
 pub mod tty;

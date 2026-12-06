@@ -207,6 +207,40 @@ pub fn close(fs: &Fs, files: &mut Files, fd: u64) -> (r: i64)
     }
 }
 
+/// Closes every descriptor, as exit does.
+pub fn close_all(fs: &Fs, files: &mut Files)
+    requires
+        old(files).wf(),
+        files_ok(*fs, *old(files)),
+    ensures
+        final(files).wf(),
+        files::same_others(*old(files), *final(files)),
+        files_ok(*fs, *final(files)),
+        final(files).none_open(),
+{
+    let mut d: u64 = 0;
+    while d < MAX_FDS as u64
+        invariant
+            files.wf(),
+            files::same_others(*old(files), *files),
+            files_ok(*fs, *files),
+            d <= MAX_FDS,
+            forall|e: int| 0 <= e < d ==> !#[trigger] files.is_open(e),
+        decreases MAX_FDS - d,
+    {
+        let ghost before = *files;
+        close(fs, files, d);
+        proof {
+            assert forall|e: int| 0 <= e < d + 1 implies !#[trigger] files.is_open(e) by {
+                if e < d {
+                    assert(!before.is_open(e));
+                }
+            }
+        }
+        d += 1;
+    }
+}
+
 /// `dup(fd)`.
 pub open spec fn dup_spec(a: Files, b: Files, fd: u64, r: i64) -> bool {
     if !is_open(a, fd) {

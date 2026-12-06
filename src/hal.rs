@@ -403,6 +403,12 @@ fn run(first: Event) -> Option<u64> {
                 Action::Unimplemented(number) => {
                     println!("toykernel: unimplemented syscall {number}");
                 },
+                // FIXME: step 6b4 copies frames and switches between
+                // processes' registers.
+                Action::Fork { .. } | Action::Switch { .. } => {
+                    panic!("processes come in step 6b4")
+                },
+                Action::Halt => panic!("no process can run"),
             }
         }
         match next {

@@ -14,13 +14,14 @@ use super::{
     file::{
         self, AT_EMPTY_PATH, AT_FDCWD, AT_NO_AUTOMOUNT, AT_SYMLINK_NOFOLLOW, O_RDWR, ReadStart,
     },
-    files::{Files, MAX_FDS, OpenFile},
+    files::{Files, MAX_FDS, MAX_SHARED, OpenFile},
     frames::FrameAllocator,
     fs::{ENOTDIR, Fs, PATH_MAX, ROOT},
     memory::{HEAP, Memory},
     meta::{self, STAT_SIZE},
     paging::{Flags, PageTables, VPN_LIMIT},
     perm::Creds,
+    procs::{self, INIT, MAX_PROCS, Proc, WaitFor, Zombie},
     tty::{self, TERMIOS_SIZE, Tty, WINSIZE_SIZE},
 };
 use alloc::vec::Vec;
@@ -68,6 +69,24 @@ pub const SYS_EXIT: u64 = 93;
 pub const SYS_EXIT_GROUP: u64 = 94;
 
 pub const SYS_SET_TID_ADDRESS: u64 = 96;
+
+pub const SYS_CLONE: u64 = 220;
+
+pub const SYS_WAIT4: u64 = 260;
+
+/// The signal a child's exit sends its parent.
+pub const SIGCHLD: u64 = 17;
+
+/// `wait4`'s options: `WNOHANG`, and those the kernel accepts and ignores, as
+/// no process stops: `WUNTRACED`, `WCONTINUED`, `__WNOTHREAD`, `__WCLONE`,
+/// and `__WALL`.
+pub const WNOHANG: u64 = 1;
+
+pub const WAIT_OPTIONS: u64 = 0xe000_000b;
+
+/// The size of a `struct rusage`, which `wait4` writes as zeros.
+/// shortcut: no resource accounting; count time when a program reports it.
+pub const RUSAGE_SIZE: u64 = 144;
 
 pub const SYS_UNAME: u64 = 160;
 
@@ -129,6 +148,8 @@ pub const ENOTTY: i64 = 25;
 pub const ENOSYS: i64 = 38;
 
 pub const EAGAIN: i64 = 11;
+
+pub const ECHILD: i64 = 10;
 
 pub const ENOENT: i64 = 2;
 
@@ -257,6 +278,16 @@ pub enum Action {
     /// The process called a syscall the kernel does not implement; log its
     /// number.
     Unimplemented(u64),
+    /// The running process forked process `pid`: copy each pair's first
+    /// frame into its second, then give `pid` the running process's
+    /// registers, with x0 0, and with sp `sp` unless `sp` is 0.
+    Fork { pid: u32, sp: u64, copies: Vec<(u64, u64)> },
+    /// Process `pid` runs from now on: keep the registers of the process that
+    /// ran if `save`, or forget them, as it exited; restore `pid`'s, and load
+    /// the page tables the state's [`KernelState::tables`] gives.
+    Switch { pid: u32, save: bool },
+    /// No process can run: stop the kernel.
+    Halt,
 }
 
 /// A syscall waiting for the HAL to report on a copy.
@@ -318,6 +349,11 @@ pub enum Pending {
     /// A `gettimeofday` writing the time, then a zero timezone to `tz`
     /// unless null.
     TodOut { tz: u64 },
+    /// A `wait4` that collected child `pid`, writing its status, then the
+    /// resource usage to `rusage` unless null.
+    WaitStatus { pid: u32, rusage: u64 },
+    /// A `wait4` that collected child `pid`, writing the resource usage.
+    WaitUsage { pid: u32 },
     /// A `nanosleep` or `clock_nanosleep` waiting for its request: a time
     /// on the clock since 1970 if `wall`, absolute if `abs`.
     SleepRequest { wall: bool, abs: bool },
@@ -363,6 +399,197 @@ pub struct KernelState {
     cwd: usize,
     /// The console's terminal.
     tty: Tty,
+    /// The running process's ID, and its parent's.
+    pid: u32,
+    ppid: u32,
+    /// The processes that are not running, the zombies, and the next
+    /// process's ID.
+    procs: Vec<Proc>,
+    zombies: Vec<Zombie>,
+    next_pid: u32,
+    /// The frames the kernel holds: no process owns them.
+    kernel: Ghost<ISet<u64>>,
+}
+
+/// What the processes keep true, with process `pid` running, child of
+/// `ppid`, with `memory` and the descriptors of `files`:
+/// - IDs: every process's is distinct, from 1, below `next_pid`; there are
+///   fewer than [`MAX_PROCS`].
+/// - Parents: `init` is alive, and every other process's parent is alive,
+///   zombies' too.
+/// - Frames: each process's memory fits the allocator, no two own a frame,
+///   and the running process's others' frames are exactly the kernel's and
+///   the other processes'.
+/// - Open files: the other processes' descriptors refer to open files, and
+///   account for every reference not the running process's.
+pub open spec fn table_ok(
+    pid: u32,
+    ppid: u32,
+    procs: Seq<Proc>,
+    zombies: Seq<Zombie>,
+    next_pid: u32,
+    frames: FrameAllocator,
+    memory: Memory,
+    files: Files,
+    fs: Fs,
+    kernel: ISet<u64>,
+) -> bool {
+    &&& ids_ok(pid, procs, zombies, next_pid)
+    &&& parents_ok(pid, ppid, procs, zombies)
+    &&& memory_ok(procs, frames, memory, fs, kernel)
+    &&& fds_ok(procs, files)
+}
+
+/// The IDs of [`table_ok`].
+#[verifier::opaque]
+pub open spec fn ids_ok(pid: u32, procs: Seq<Proc>, zombies: Seq<Zombie>, next_pid: u32) -> bool {
+    &&& 1 <= pid < next_pid
+    &&& procs.len() + zombies.len() < MAX_PROCS
+    &&& forall|k: int|
+        0 <= k < procs.len() ==> 1 <= #[trigger] procs[k].pid < next_pid && procs[k].pid != pid
+    &&& forall|k: int|
+        0 <= k < zombies.len() ==> 1 <= #[trigger] zombies[k].pid < next_pid && zombies[k].pid
+            != pid
+    &&& forall|k: int, l: int|
+        0 <= k < procs.len() && 0 <= l < procs.len() && k != l ==> #[trigger] procs[k].pid
+            != #[trigger] procs[l].pid
+    &&& forall|k: int, l: int|
+        0 <= k < zombies.len() && 0 <= l < zombies.len() && k != l ==> #[trigger] zombies[k].pid
+            != #[trigger] zombies[l].pid
+    &&& forall|k: int, l: int|
+        0 <= k < procs.len() && 0 <= l < zombies.len() ==> #[trigger] procs[k].pid
+            != #[trigger] zombies[l].pid
+}
+
+/// The parents of [`table_ok`].
+#[verifier::opaque]
+pub open spec fn parents_ok(pid: u32, ppid: u32, procs: Seq<Proc>, zombies: Seq<Zombie>) -> bool {
+    &&& procs::alive(pid, procs, INIT)
+    &&& pid == INIT || ppid != pid && procs::alive(pid, procs, ppid)
+    &&& forall|k: int|
+        0 <= k < procs.len() ==> #[trigger] procs[k].pid == INIT || procs[k].ppid != procs[k].pid
+            && procs::alive(pid, procs, procs[k].ppid)
+    &&& forall|k: int|
+        0 <= k < zombies.len() ==> procs::alive(pid, procs, #[trigger] zombies[k].ppid)
+}
+
+/// The frames, and the current directories, of [`table_ok`].
+#[verifier::opaque]
+pub open spec fn memory_ok(
+    procs: Seq<Proc>,
+    frames: FrameAllocator,
+    memory: Memory,
+    fs: Fs,
+    kernel: ISet<u64>,
+) -> bool {
+    &&& forall|k: int|
+        0 <= k < procs.len() ==> (#[trigger] procs[k]).memory.wf() && procs[k].memory.fits(frames)
+            && fs.is_dir(procs[k].cwd as int)
+    &&& forall|k: int, f: u64|
+        0 <= k < procs.len() && #[trigger] procs[k].memory.owns(f) ==> !memory.owns(f)
+            && !kernel.contains(f)
+    &&& forall|k: int, l: int, f: u64|
+        0 <= k < procs.len() && 0 <= l < procs.len() && k != l && #[trigger] procs[k].memory.owns(f)
+            ==> !#[trigger] procs[l].memory.owns(f)
+    &&& forall|f: u64| #[trigger]
+        memory.others(frames).contains(f) <==> kernel.contains(f) || procs::owned_by(procs, f)
+}
+
+/// The open files of [`table_ok`].
+#[verifier::opaque]
+pub open spec fn fds_ok(procs: Seq<Proc>, files: Files) -> bool {
+    &&& forall|k: int| 0 <= k < procs.len() ==> (#[trigger] procs[k]).fds.wf()
+    &&& forall|k: int, d: int|
+        0 <= k < procs.len() && 0 <= d < MAX_FDS && #[trigger] procs[k].fds.fd(d) is Some
+            ==> procs[k].fds.fd(d).unwrap().file < MAX_FDS && files.file(
+            procs[k].fds.fd(d).unwrap().file as int,
+        ) is Some
+    &&& forall|i: int| 0 <= i < MAX_FDS ==> #[trigger] files.others(i) == procs::shared(procs, i)
+}
+
+/// A change to the running process's memory that leaves its others' frames
+/// as they were keeps [`table_ok`].
+proof fn lemma_table_memory(
+    pid: u32,
+    ppid: u32,
+    procs: Seq<Proc>,
+    zombies: Seq<Zombie>,
+    next_pid: u32,
+    frames: FrameAllocator,
+    memory: Memory,
+    files: Files,
+    fs: Fs,
+    kernel: ISet<u64>,
+    frames2: FrameAllocator,
+    memory2: Memory,
+)
+    requires
+        table_ok(pid, ppid, procs, zombies, next_pid, frames, memory, files, fs, kernel),
+        memory.fits(frames),
+        memory2.fits(frames2),
+        memory2.others(frames2) == memory.others(frames),
+        frames2.frames() == frames.frames(),
+    ensures
+        table_ok(pid, ppid, procs, zombies, next_pid, frames2, memory2, files, fs, kernel),
+{
+    reveal(ids_ok);
+    reveal(parents_ok);
+    reveal(memory_ok);
+    reveal(fds_ok);
+    assert forall|k: int| 0 <= k < procs.len() implies (#[trigger] procs[k]).memory.fits(frames2)
+        && forall|f: u64| #[trigger] memory2.owns(f) ==> !procs[k].memory.owns(f) by {
+        assert forall|f: u64| #[trigger] memory.owns(f) implies !procs[k].memory.owns(f) by {
+            if procs[k].memory.owns(f) {
+                assert(!memory.owns(f));
+            }
+        }
+        Memory::lemma_shared(memory, memory2, procs[k].memory, frames, frames2);
+    }
+    assert forall|k: int, f: u64|
+        0 <= k < procs.len() && #[trigger] procs[k].memory.owns(f) implies !memory2.owns(f)
+        && !kernel.contains(f) by {
+        assert(procs[k].memory.fits(frames2));
+    }
+}
+
+/// A change to the running process's descriptors and the open files that
+/// leaves the other processes' references as they were keeps
+/// [`table_ok`].
+proof fn lemma_table_files(
+    pid: u32,
+    ppid: u32,
+    procs: Seq<Proc>,
+    zombies: Seq<Zombie>,
+    next_pid: u32,
+    frames: FrameAllocator,
+    memory: Memory,
+    files: Files,
+    fs: Fs,
+    kernel: ISet<u64>,
+    files2: Files,
+)
+    requires
+        table_ok(pid, ppid, procs, zombies, next_pid, frames, memory, files, fs, kernel),
+        files2.wf(),
+        super::files::same_others(files, files2),
+    ensures
+        table_ok(pid, ppid, procs, zombies, next_pid, frames, memory, files2, fs, kernel),
+{
+    reveal(ids_ok);
+    reveal(parents_ok);
+    reveal(memory_ok);
+    reveal(fds_ok);
+    assert forall|k: int, d: int|
+        0 <= k < procs.len() && 0 <= d < MAX_FDS && #[trigger] procs[k].fds.fd(
+            d,
+        ) is Some implies files2.file(procs[k].fds.fd(d).unwrap().file as int) is Some by {
+        let i = procs[k].fds.fd(d).unwrap().file as int;
+        assert(procs[k].fds.wf());
+        procs[k].fds.lemma_held(d);
+        assert forall|j: int| 0 <= j < procs.len() implies (#[trigger] procs[j]).fds.wf() by {}
+        super::procs::lemma_shared_bound(procs, i);
+        files2.lemma_shared_open(i);
+    }
 }
 
 /// Whether the `len` bytes from `address` all lie in user space: Linux's
@@ -580,6 +807,23 @@ fn le_bytes_of(v: u64) -> (r: Vec<u8>)
 
 impl KernelState {
     pub closed spec fn wf(&self) -> bool {
+        &&& self.base_wf()
+        &&& table_ok(
+            self.pid,
+            self.ppid,
+            self.procs@,
+            self.zombies@,
+            self.next_pid,
+            self.frames,
+            self.memory,
+            self.files,
+            self.fs,
+            self.kernel@,
+        )
+    }
+
+    /// What the running process keeps true, apart from the processes.
+    closed spec fn base_wf(&self) -> bool {
         &&& self.memory.wf()
         &&& self.memory.fits(self.frames)
         &&& self.segments@.len() <= UIO_MAXIOV
@@ -663,6 +907,29 @@ impl KernelState {
         self.frames
     }
 
+    /// The running process's ID, and its parent's.
+    pub closed spec fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    pub closed spec fn ppid(&self) -> u32 {
+        self.ppid
+    }
+
+    /// The processes that are not running, the zombies, and the next
+    /// process's ID.
+    pub closed spec fn procs(&self) -> Seq<Proc> {
+        self.procs@
+    }
+
+    pub closed spec fn zombies(&self) -> Seq<Zombie> {
+        self.zombies@
+    }
+
+    pub closed spec fn next_pid(&self) -> u32 {
+        self.next_pid
+    }
+
     /// The real and effective user and group IDs.
     pub closed spec fn ids(&self) -> (u32, u32, u32, u32) {
         (self.uid, self.euid, self.gid, self.egid)
@@ -689,6 +956,7 @@ impl KernelState {
             r.cwd() == ROOT,
     {
         let mut files = Files::new();
+        let ghost fresh = files;
         let root = Creds { uid: 0, gid: 0 };
         proof {
             fs.lemma_root_is_its_own_parent();
@@ -698,7 +966,8 @@ impl KernelState {
             file::dup(&fs, &mut files, 0);
             file::dup(&fs, &mut files, 0);
         }
-        KernelState {
+        let ghost others = memory.others(frames);
+        let state = KernelState {
             pending: Pending::Nothing,
             uid: 0,
             euid: 0,
@@ -713,13 +982,287 @@ impl KernelState {
             files,
             cwd: ROOT,
             tty: Tty::new(),
+            pid: INIT,
+            ppid: 0,
+            procs: Vec::new(),
+            zombies: Vec::new(),
+            next_pid: INIT + 1,
+            kernel: Ghost(memory.others(frames)),
+        };
+        proof {
+            reveal(ids_ok);
+            reveal(parents_ok);
+            reveal(memory_ok);
+            reveal(fds_ok);
+            assert(procs::alive(INIT, state.procs@, INIT));
+            assert forall|f: u64| #[trigger]
+                state.memory.others(state.frames).contains(f) <==> state.kernel@.contains(f)
+                    || procs::owned_by(state.procs@, f) by {}
+            assert forall|i: int| 0 <= i < MAX_FDS implies #[trigger] state.files.others(i)
+                == procs::shared(state.procs@, i) by {}
         }
+        state
     }
 
     /// The process's page tables, for the HAL to write.
     pub fn tables(&self) -> &PageTables {
         self.memory.tables()
     }
+}
+
+/// Whether `clone` takes `flags`: the exit signal `SIGCHLD`, with no other
+/// flag, as `fork` passes it, or with `CLONE_VM` and `CLONE_VFORK`, as
+/// `vfork` does, which the kernel treats as `fork`, as copying the memory
+/// keeps what `vfork` promises.
+/// shortcut: no threads, nor other flags; add them for a program that needs
+/// them.
+pub open spec fn clone_flags_ok(flags: u64) -> bool {
+    flags & 0xff == SIGCHLD && (flags & !0xffu64 == 0 || flags & !0xffu64 == 0x4100)
+}
+
+/// Whether `b` is `a` with nothing changed but the frame allocator.
+pub open spec fn same_but_frames(a: KernelState, b: KernelState) -> bool {
+    &&& b.pending() == a.pending()
+    &&& b.ids() == a.ids()
+    &&& b.blocked() == a.blocked()
+    &&& b.memory() == a.memory()
+    &&& b.files() == a.files()
+    &&& b.cwd() == a.cwd()
+    &&& b.pid() == a.pid()
+    &&& b.ppid() == a.ppid()
+    &&& b.procs() == a.procs()
+    &&& b.zombies() == a.zombies()
+    &&& b.next_pid() == a.next_pid()
+}
+
+/// `clone(flags, sp, ...)`: a child with the next ID, a copy of the running
+/// process: its memory, each page with the same flags in a frame of its own,
+/// whose contents the HAL copies; its descriptors, sharing their open files;
+/// its IDs, signal mask, and current directory. `EINVAL` for flags it does
+/// not take, `EAGAIN` with the process table full, `ENOMEM` without frames
+/// enough; none changes the processes.
+pub open spec fn clone_spec(
+    a: KernelState,
+    b: KernelState,
+    args: [u64; 6],
+    actions: Seq<Action>,
+) -> bool {
+    let flags = args[0];
+    if !clone_flags_ok(flags) {
+        actions == seq![Action::Return((-EINVAL) as i64)] && b == a
+    } else if a.procs().len() + a.zombies().len() + 1 >= MAX_PROCS || a.next_pid() == u32::MAX {
+        actions == seq![Action::Return((-EAGAIN) as i64)] && b == a
+    } else if actions == seq![Action::Return((-ENOMEM) as i64)] {
+        same_but_frames(a, b)
+    } else {
+        let c = a.next_pid();
+        let child = b.procs().last();
+        &&& actions.len() == 2
+        &&& actions[0] matches Action::Fork { pid, sp, copies } && pid == c && sp == args[1]
+            && super::memory::pairs(a.memory(), child.memory, copies@)
+        &&& actions[1] == Action::Return(c as i64)
+        &&& b.procs().len() == a.procs().len() + 1
+        &&& b.procs().drop_last() == a.procs()
+        &&& child.pid == c && child.ppid == a.pid() && child.wait is None
+        &&& (child.uid, child.euid, child.gid, child.egid) == a.ids()
+        &&& child.blocked == a.blocked() && child.cwd == a.cwd()
+        &&& forall|v: u64|
+            v < VPN_LIMIT ==> (#[trigger] child.memory.translate(v) is Some
+                <==> a.memory().translate(v) is Some)
+        &&& forall|v: u64|
+            v < VPN_LIMIT && #[trigger] child.memory.translate(v) is Some
+                ==> child.memory.translate(v).unwrap().flags == a.memory().translate(
+                v,
+            ).unwrap().flags
+        &&& forall|d: int| 0 <= d < MAX_FDS ==> #[trigger] child.fds.fd(d) == a.files().fd(d)
+        &&& forall|d: int| 0 <= d < MAX_FDS ==> #[trigger] b.files().fd(d) == a.files().fd(d)
+        &&& forall|i: int| 0 <= i < MAX_FDS ==> #[trigger] b.files().file(i) == a.files().file(i)
+        &&& b.next_pid() == c + 1
+        &&& b.zombies() == a.zombies()
+        &&& b.pid() == a.pid() && b.ppid() == a.ppid()
+        &&& b.pending() == a.pending() && b.ids() == a.ids() && b.blocked() == a.blocked()
+        &&& b.memory() == a.memory() && b.cwd() == a.cwd()
+    }
+}
+
+/// The bytes of the status `wait4` reports for a child that exited with
+/// `code`: the `int` `code << 8`.
+pub open spec fn exit_status(code: u8) -> Seq<u8> {
+    seq![0u8, code, 0u8, 0u8]
+}
+
+/// Whether `actions` and `pending` report collecting zombie `z` for a
+/// `wait4` that writes the status to `status`, then the resource usage to
+/// `rusage`, unless null; and returns `z`'s ID.
+pub open spec fn collected(
+    z: Zombie,
+    status: u64,
+    rusage: u64,
+    pending: Pending,
+    actions: Seq<Action>,
+) -> bool {
+    if status != 0 {
+        &&& actions.len() == 1
+        &&& actions[0] matches Action::CopyToUser { address, bytes } && address == status && bytes@
+            == exit_status(z.code)
+        &&& pending == Pending::WaitStatus { pid: z.pid, rusage }
+    } else if rusage != 0 {
+        &&& actions.len() == 1
+        &&& actions[0] matches Action::CopyToUser { address, bytes } && address == rusage && bytes@
+            == Seq::new(RUSAGE_SIZE as nat, |i: int| 0u8)
+        &&& pending == Pending::WaitUsage { pid: z.pid }
+    } else {
+        actions == seq![Action::Return(z.pid as i64)] && pending == Pending::Nothing
+    }
+}
+
+/// Whether no process of `b` has ID `pid`: not the running one, nor one
+/// waiting, nor a zombie.
+pub open spec fn gone(b: KernelState, pid: u32) -> bool {
+    &&& !procs::alive(b.pid(), b.procs(), pid)
+    &&& forall|l: int| 0 <= l < b.zombies().len() ==> #[trigger] b.zombies()[l].pid != pid
+}
+
+/// Whether `b` has `a`'s running process and processes, but zombies and
+/// what it waits on.
+pub open spec fn same_running(a: KernelState, b: KernelState) -> bool {
+    &&& b.ids() == a.ids()
+    &&& b.blocked() == a.blocked()
+    &&& b.memory() == a.memory()
+    &&& b.files() == a.files()
+    &&& b.cwd() == a.cwd()
+    &&& b.pid() == a.pid()
+    &&& b.ppid() == a.ppid()
+    &&& b.procs() == a.procs()
+    &&& b.next_pid() == a.next_pid()
+}
+
+/// Whether `b` runs process `p`: its IDs, memory, descriptors, and
+/// current directory.
+pub open spec fn runs(b: KernelState, p: Proc) -> bool {
+    &&& b.pid() == p.pid
+    &&& b.ppid() == p.ppid
+    &&& b.ids() == (p.uid, p.euid, p.gid, p.egid)
+    &&& b.blocked() == p.blocked
+    &&& b.memory() == p.memory
+    &&& b.cwd() == p.cwd
+    &&& forall|d: int| 0 <= d < MAX_FDS ==> #[trigger] b.files().fd(d) == p.fds.fd(d)
+}
+
+/// Whether `b` and `actions` resume process `pid`, which runs now, with
+/// zombies `zs`: if it was blocked in `wait4` on `wait`, it collects the
+/// first zombie it waits for.
+pub open spec fn resumed(
+    zs: Seq<Zombie>,
+    pid: u32,
+    wait: Option<WaitFor>,
+    b: KernelState,
+    actions: Seq<Action>,
+) -> bool {
+    match wait {
+        None => actions.len() == 0 && b.pending() == Pending::Nothing && b.zombies() == zs,
+        Some(w) => exists|j: int| #[trigger]
+            procs::first_zombie(zs, pid, w.target, j) && b.zombies() == zs.remove(j) && collected(
+                zs[j],
+                w.status,
+                w.rusage,
+                b.pending(),
+                actions,
+            ),
+    }
+}
+
+/// `exit(code)`: init's ends the kernel. Another process becomes a zombie
+/// with the low byte of `code`; its children, zombies too, go to init; and
+/// the first process that may run runs, collecting a zombie if it was
+/// blocked in `wait4`.
+pub open spec fn exit_spec(a: KernelState, b: KernelState, code: u8, actions: Seq<Action>) -> bool {
+    if a.pid() == INIT {
+        actions == seq![Action::Exit(code)] && b == a
+    } else {
+        let zs = procs::adopt_zombies(a.zombies(), a.pid()).push(
+            Zombie { pid: a.pid(), ppid: a.ppid(), code },
+        );
+        let rp = procs::adopt_procs(a.procs(), a.pid());
+        if forall|k: int|
+            0 <= k < a.procs().len() ==> !procs::runnable(#[trigger] a.procs()[k], zs) {
+            actions == seq![Action::Halt] && b == a
+        } else {
+            exists|k: int| #[trigger]
+                procs::chosen(a.procs(), zs, k) && runs(b, rp[k]) && b.procs() == rp.remove(k)
+                    && b.next_pid() == a.next_pid() && actions.len() >= 1 && actions[0]
+                    == Action::Switch { pid: rp[k].pid, save: false } && resumed(
+                    zs,
+                    rp[k].pid,
+                    rp[k].wait,
+                    b,
+                    actions.drop_first(),
+                )
+        }
+    }
+}
+
+/// `wait4(pid, status, options, rusage)`: collects the first zombie child
+/// `pid` selects; `ECHILD` with no such child; 0 with `WNOHANG`; otherwise
+/// the process blocks, and the first process that may run runs.
+pub open spec fn wait4_spec(
+    a: KernelState,
+    b: KernelState,
+    args: [u64; 6],
+    actions: Seq<Action>,
+) -> bool {
+    let target = args[0] as i32;
+    let (status, options, rusage) = (args[1], args[2] & 0xffff_ffff, args[3]);
+    if options & !WAIT_OPTIONS != 0 {
+        actions == seq![Action::Return((-EINVAL) as i64)] && b == a
+    } else if procs::zombie_for(a.zombies(), a.pid(), target) {
+        exists|j: int| #[trigger]
+            procs::first_zombie(a.zombies(), a.pid(), target, j) && b.zombies()
+                == a.zombies().remove(j) && same_running(a, b) && collected(
+                a.zombies()[j],
+                status,
+                rusage,
+                b.pending(),
+                actions,
+            ) && gone(b, a.zombies()[j].pid)
+    } else if !procs::proc_for(a.procs(), a.pid(), target) {
+        actions == seq![Action::Return((-ECHILD) as i64)] && b == a
+    } else if options & WNOHANG != 0 {
+        actions == seq![Action::Return(0)] && b == a
+    } else {
+        block_spec(a, b, WaitFor { target, status, rusage }, actions)
+    }
+}
+
+/// What blocking the running process in `wait4` on `w` does: the first
+/// process that may run runs, and the blocked one waits at the end of the
+/// processes; with none, the kernel halts.
+pub open spec fn block_spec(
+    a: KernelState,
+    b: KernelState,
+    w: WaitFor,
+    actions: Seq<Action>,
+) -> bool {
+    if forall|k: int|
+        0 <= k < a.procs().len() ==> !procs::runnable(#[trigger] a.procs()[k], a.zombies()) {
+        actions == seq![Action::Halt] && b == a
+    } else {
+        exists|k: int| #[trigger]
+            procs::chosen(a.procs(), a.zombies(), k) && runs(b, a.procs()[k]) && b.procs().len()
+                == a.procs().len() && b.procs().drop_last() == a.procs().remove(k)
+                && b.procs().last().pid == a.pid() && b.procs().last().wait == Some(w)
+                && b.procs().last().memory == a.memory() && b.next_pid() == a.next_pid()
+                && actions.len() >= 1 && actions[0] == Action::Switch {
+                pid: a.procs()[k].pid,
+                save: true,
+            } && resumed(a.zombies(), a.procs()[k].pid, a.procs()[k].wait, b, actions.drop_first())
+    }
+}
+
+/// Whether `syscall` may run another process: exit, or a `wait4` that
+/// blocks.
+pub open spec fn switches(number: u64) -> bool {
+    number == SYS_EXIT || number == SYS_EXIT_GROUP || number == SYS_WAIT4
 }
 
 /// Whether descriptor `fd` is open for writing.
@@ -1460,13 +2003,17 @@ pub open spec fn syscall_spec(
         }
     } else if number == SYS_EXIT || number == SYS_EXIT_GROUP {
         // The status is the low byte of the `int` argument.
-        actions == seq![Action::Exit((args[0] & 0xff) as u8)] && unchanged
+        exit_spec(a, b, (args[0] & 0xff) as u8, actions)
+    } else if number == SYS_CLONE {
+        clone_spec(a, b, args, actions)
+    } else if number == SYS_WAIT4 {
+        wait4_spec(a, b, args, actions)
     } else if number == SYS_SET_TID_ADDRESS || number == SYS_GETPID || number == SYS_GETTID {
-        // The one process's ID, and its thread's: 1, the first process.
-        actions == seq![Action::Return(1)] && unchanged
+        // The running process's ID, which is its one thread's too.
+        actions == seq![Action::Return(a.pid() as i64)] && unchanged
     } else if number == SYS_GETPPID {
-        // The first process's parent: none, which Linux reports as 0.
-        actions == seq![Action::Return(0)] && unchanged
+        // Its parent's: 0 for init, which has none.
+        actions == seq![Action::Return(a.ppid() as i64)] && unchanged
     } else if number == SYS_CLOCK_GETTIME {
         match clock_kind(args[0] & 0xffff_ffff) {
             None => actions == seq![Action::Return((-EINVAL) as i64)] && unchanged,
@@ -1925,6 +2472,30 @@ pub open spec fn copied_spec(
     actions: Seq<Action>,
 ) -> bool {
     match a.pending() {
+        Pending::WaitStatus { pid, rusage } => {
+            &&& if len < 4 {
+                actions == seq![Action::Return((-EFAULT) as i64)] && b.pending() == Pending::Nothing
+            } else if rusage != 0 {
+                &&& actions.len() == 1
+                &&& actions[0] matches Action::CopyToUser { address, bytes } && address == rusage
+                    && bytes@ == Seq::new(RUSAGE_SIZE as nat, |i: int| 0u8)
+                &&& b.pending() == Pending::WaitUsage { pid }
+            } else {
+                actions == seq![Action::Return(pid as i64)] && b.pending() == Pending::Nothing
+            }
+        },
+        Pending::WaitUsage { pid } => {
+            &&& actions == seq![
+                Action::Return(
+                    if len < RUSAGE_SIZE {
+                        (-EFAULT) as i64
+                    } else {
+                        pid as i64
+                    },
+                ),
+            ]
+            &&& b.pending() == Pending::Nothing
+        },
         Pending::SigmaskOld => {
             &&& actions == seq![
                 Action::Return(
@@ -2225,7 +2796,8 @@ pub open spec fn changes_files(a: KernelState, event: Event) -> bool {
         Event::Input { .. } => false,
         Event::Time { .. } => false,
         Event::Syscall { number, .. } => number == SYS_CLOSE || number == SYS_DUP || number
-            == SYS_DUP3 || number == SYS_FCNTL || number == SYS_LSEEK,
+            == SYS_DUP3 || number == SYS_FCNTL || number == SYS_LSEEK || number == SYS_CLONE
+            || switches(number),
         Event::Copied { .. } => a.pending() is Read || a.pending() is Dents,
         Event::CopiedIn { .. } => a.pending() is OpenPath,
     }
@@ -2257,7 +2829,8 @@ pub open spec fn changes_tty(a: KernelState, event: Event) -> bool {
 /// Whether `event`, with `a` waiting on what it was, may change the current
 /// directory: a `chdir` whose path arrives.
 pub open spec fn changes_cwd(a: KernelState, event: Event) -> bool {
-    event is CopiedIn && a.pending() matches Pending::PathFor { call: PathCall::Chdir, .. }
+    (event is CopiedIn && a.pending() matches Pending::PathFor { call: PathCall::Chdir, .. }) || (
+    event matches Event::Syscall { number, .. } && switches(number))
 }
 
 /// Carries out `event`. Every event leads somewhere: the function is total
@@ -2310,10 +2883,12 @@ fn syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> (actions: Ve
         old(state).wf(),
     ensures
         final(state).wf(),
-        same_tree(*old(state), *final(state)),
+        same_fs(*old(state), *final(state)),
+        !switches(number) ==> final(state).cwd() == old(state).cwd(),
         number != SYS_READ ==> final(state).tty() == old(state).tty(),
         !(number == SYS_CLOSE || number == SYS_DUP || number == SYS_DUP3 || number == SYS_FCNTL
-            || number == SYS_LSEEK) ==> final(state).files() == old(state).files(),
+            || number == SYS_LSEEK || number == SYS_CLONE || switches(number))
+            ==> final(state).files() == old(state).files(),
         syscall_spec(*old(state), *final(state), number, args, actions@),
 {
     let mut actions = Vec::new();
@@ -2413,11 +2988,20 @@ fn syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> (actions: Ve
             let status = args[0];
             assert(status & 0xff <= 0xff) by (bit_vector);
         }
-        actions.push(Action::Exit((args[0] & 0xff) as u8));
+        let code = (args[0] & 0xff) as u8;
+        if state.pid == INIT {
+            actions.push(Action::Exit(code));
+        } else {
+            return exit_process(state, code);
+        }
+    } else if number == SYS_CLONE {
+        return fork(state, args);
+    } else if number == SYS_WAIT4 {
+        return wait4(state, args);
     } else if number == SYS_SET_TID_ADDRESS || number == SYS_GETPID || number == SYS_GETTID {
-        actions.push(Action::Return(1));
+        actions.push(Action::Return(state.pid as i64));
     } else if number == SYS_GETPPID {
-        actions.push(Action::Return(0));
+        actions.push(Action::Return(state.ppid as i64));
     } else if number == SYS_CLOCK_GETTIME {
         match clock_kind_of(args[0] & 0xffff_ffff) {
             None => actions.push(Action::Return(-EINVAL)),
@@ -2708,6 +3292,7 @@ fn syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> (actions: Ve
     } else if number == SYS_CLOSE || number == SYS_DUP || number == SYS_DUP3 || number == SYS_FCNTL
         || number == SYS_LSEEK {
         let fd = args[0] & 0xffff_ffff;
+        let ghost files = state.files;
         let r = if number == SYS_CLOSE {
             file::close(&state.fs, &mut state.files, fd)
         } else if number == SYS_DUP {
@@ -2725,6 +3310,21 @@ fn syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> (actions: Ve
         } else {
             file::lseek(&state.fs, &mut state.files, fd, args[1] as i64, args[2] & 0xffff_ffff)
         };
+        proof {
+            lemma_table_files(
+                state.pid,
+                state.ppid,
+                state.procs@,
+                state.zombies@,
+                state.next_pid,
+                state.frames,
+                state.memory,
+                files,
+                state.fs,
+                state.kernel@,
+                state.files,
+            );
+        }
         actions.push(Action::Return(r));
     } else {
         actions.push(Action::Unimplemented(number));
@@ -2796,6 +3396,2230 @@ fn zero_sync_return(frames: &[u64], value: i64) -> (actions: Vec<Action>)
     actions
 }
 
+/// Part of [`lemma_table_fork`].
+proof fn lemma_table_fork_ids(
+    pid: u32,
+    ppid: u32,
+    procs0: Seq<Proc>,
+    zombies: Seq<Zombie>,
+    next_pid: u32,
+    frames: FrameAllocator,
+    memory: Memory,
+    files: Files,
+    fs: Fs,
+    kernel: ISet<u64>,
+    fb: FrameAllocator,
+    files2: Files,
+    kid: Proc,
+)
+    requires
+        table_ok(pid, ppid, procs0, zombies, next_pid, frames, memory, files, fs, kernel),
+        procs0.len() + zombies.len() + 1 < MAX_PROCS,
+        next_pid < u32::MAX,
+        memory.wf(),
+        memory.fits(frames),
+        memory.fits(fb),
+        files.wf(),
+        files2.wf(),
+        fb.wf(),
+        fb.frames() == frames.frames(),
+        kid.pid == next_pid,
+        kid.ppid == pid,
+        kid.memory.wf(),
+        kid.memory.fits(fb),
+        kid.memory.others(fb) == frames.allocated(),
+        kid.fds.wf(),
+        fs.is_dir(kid.cwd as int),
+        forall|d: int| 0 <= d < MAX_FDS ==> #[trigger] kid.fds.fd(d) == files.fd(d),
+        forall|i: int| 0 <= i < MAX_FDS ==> #[trigger] kid.fds.held(i) == files.held(i),
+        forall|i: int| 0 <= i < MAX_FDS ==> #[trigger] files2.file(i) == files.file(i),
+        forall|i: int|
+            0 <= i < MAX_FDS ==> #[trigger] files2.others(i) == files.others(i) + files.held(i),
+    ensures
+        ids_ok(pid, procs0.push(kid), zombies, (next_pid + 1) as u32),
+{
+    reveal(ids_ok);
+    let next2 = (next_pid + 1) as u32;
+    let procs = procs0.push(kid);
+    let a_procs = procs0;
+    assert(procs[procs.len() - 1] == kid);
+    assert forall|k: int, l: int|
+        0 <= k < procs.len() && 0 <= l < procs.len() && k != l implies #[trigger] procs[k].pid
+        != #[trigger] procs[l].pid by {
+        if k < procs0.len() {
+            assert(procs[k] == procs0[k]);
+        }
+        if l < procs0.len() {
+            assert(procs[l] == procs0[l]);
+        }
+    }
+    assert forall|k: int, l: int|
+        0 <= k < procs.len() && 0 <= l < zombies.len() implies #[trigger] procs[k].pid
+        != #[trigger] zombies[l].pid by {
+        if k < procs0.len() {
+            assert(procs[k] == procs0[k]);
+        }
+    }
+    assert forall|k: int| 0 <= k < procs.len() implies 1 <= #[trigger] procs[k].pid < next2
+        && procs[k].pid != pid by {
+        if k < procs0.len() {
+            assert(procs[k] == procs0[k]);
+        }
+    }
+}
+
+/// Part of [`lemma_table_fork`].
+proof fn lemma_table_fork_parents(
+    pid: u32,
+    ppid: u32,
+    procs0: Seq<Proc>,
+    zombies: Seq<Zombie>,
+    next_pid: u32,
+    frames: FrameAllocator,
+    memory: Memory,
+    files: Files,
+    fs: Fs,
+    kernel: ISet<u64>,
+    fb: FrameAllocator,
+    files2: Files,
+    kid: Proc,
+)
+    requires
+        table_ok(pid, ppid, procs0, zombies, next_pid, frames, memory, files, fs, kernel),
+        procs0.len() + zombies.len() + 1 < MAX_PROCS,
+        next_pid < u32::MAX,
+        memory.wf(),
+        memory.fits(frames),
+        memory.fits(fb),
+        files.wf(),
+        files2.wf(),
+        fb.wf(),
+        fb.frames() == frames.frames(),
+        kid.pid == next_pid,
+        kid.ppid == pid,
+        kid.memory.wf(),
+        kid.memory.fits(fb),
+        kid.memory.others(fb) == frames.allocated(),
+        kid.fds.wf(),
+        fs.is_dir(kid.cwd as int),
+        forall|d: int| 0 <= d < MAX_FDS ==> #[trigger] kid.fds.fd(d) == files.fd(d),
+        forall|i: int| 0 <= i < MAX_FDS ==> #[trigger] kid.fds.held(i) == files.held(i),
+        forall|i: int| 0 <= i < MAX_FDS ==> #[trigger] files2.file(i) == files.file(i),
+        forall|i: int|
+            0 <= i < MAX_FDS ==> #[trigger] files2.others(i) == files.others(i) + files.held(i),
+    ensures
+        parents_ok(pid, ppid, procs0.push(kid), zombies),
+{
+    reveal(ids_ok);
+    reveal(parents_ok);
+    let next2 = (next_pid + 1) as u32;
+    let procs = procs0.push(kid);
+    let a_procs = procs0;
+    assert(procs[procs.len() - 1] == kid);
+    assert forall|p: u32| #[trigger] procs::alive(pid, procs0, p) implies procs::alive(
+        pid,
+        procs,
+        p,
+    ) by {
+        if p != pid {
+            let k = choose|k: int| 0 <= k < procs0.len() && #[trigger] procs0[k].pid == p;
+            assert(procs[k] == procs0[k]);
+        }
+    }
+    assert forall|k: int| 0 <= k < procs.len() implies #[trigger] procs[k].pid == INIT
+        || procs[k].ppid != procs[k].pid && procs::alive(pid, procs, procs[k].ppid) by {
+        if k < procs0.len() {
+            assert(procs[k] == procs0[k]);
+        }
+    }
+    assert forall|k: int| 0 <= k < zombies.len() implies procs::alive(
+        pid,
+        procs,
+        #[trigger] zombies[k].ppid,
+    ) by {}
+}
+
+/// Part of [`lemma_table_fork`].
+proof fn lemma_table_fork_memory(
+    pid: u32,
+    ppid: u32,
+    procs0: Seq<Proc>,
+    zombies: Seq<Zombie>,
+    next_pid: u32,
+    frames: FrameAllocator,
+    memory: Memory,
+    files: Files,
+    fs: Fs,
+    kernel: ISet<u64>,
+    fb: FrameAllocator,
+    files2: Files,
+    kid: Proc,
+)
+    requires
+        table_ok(pid, ppid, procs0, zombies, next_pid, frames, memory, files, fs, kernel),
+        procs0.len() + zombies.len() + 1 < MAX_PROCS,
+        next_pid < u32::MAX,
+        memory.wf(),
+        memory.fits(frames),
+        memory.fits(fb),
+        files.wf(),
+        files2.wf(),
+        fb.wf(),
+        fb.frames() == frames.frames(),
+        kid.pid == next_pid,
+        kid.ppid == pid,
+        kid.memory.wf(),
+        kid.memory.fits(fb),
+        kid.memory.others(fb) == frames.allocated(),
+        kid.fds.wf(),
+        fs.is_dir(kid.cwd as int),
+        forall|d: int| 0 <= d < MAX_FDS ==> #[trigger] kid.fds.fd(d) == files.fd(d),
+        forall|i: int| 0 <= i < MAX_FDS ==> #[trigger] kid.fds.held(i) == files.held(i),
+        forall|i: int| 0 <= i < MAX_FDS ==> #[trigger] files2.file(i) == files.file(i),
+        forall|i: int|
+            0 <= i < MAX_FDS ==> #[trigger] files2.others(i) == files.others(i) + files.held(i),
+    ensures
+        memory_ok(procs0.push(kid), fb, memory, fs, kernel),
+{
+    reveal(memory_ok);
+    let next2 = (next_pid + 1) as u32;
+    let procs = procs0.push(kid);
+    let a_procs = procs0;
+    assert(procs[procs.len() - 1] == kid);
+    // The frames allocated before stay allocated, and the copy's
+    // are new.
+    assert forall|f: u64| #[trigger] frames.allocated().contains(f) implies fb.allocated().contains(
+        f,
+    ) by {
+        kid.memory.lemma_others_def(fb, f);
+    }
+    assert forall|f: u64| #[trigger] kid.memory.owns(f) implies !frames.allocated().contains(f) by {
+        kid.memory.lemma_others_def(fb, f);
+        kid.memory.lemma_owns_allocated(fb, f);
+    }
+    assert forall|k: int| 0 <= k < procs.len() implies (#[trigger] procs[k]).memory.wf()
+        && procs[k].memory.fits(fb) && fs.is_dir(procs[k].cwd as int) by {
+        if k < procs0.len() {
+            assert(procs[k] == procs0[k]);
+            procs[k].memory.lemma_grow(frames, fb);
+        }
+    }
+    assert forall|k: int, f: u64|
+        0 <= k < procs.len() && #[trigger] procs[k].memory.owns(f) implies !memory.owns(f)
+        && !kernel.contains(f) by {
+        if k < procs0.len() {
+            assert(procs[k] == procs0[k]);
+        } else {
+            if memory.owns(f) {
+                memory.lemma_owns_allocated(frames, f);
+            }
+            if kernel.contains(f) {
+                assert(memory.others(frames).contains(f));
+                memory.lemma_others_def(frames, f);
+            }
+        }
+    }
+    assert forall|k: int, l: int, f: u64|
+        0 <= k < procs.len() && 0 <= l < procs.len() && k != l && #[trigger] procs[k].memory.owns(
+            f,
+        ) implies !#[trigger] procs[l].memory.owns(f) by {
+        if k < procs0.len() && l < procs0.len() {
+            assert(procs[k] == procs0[k] && procs[l] == procs0[l]);
+        } else if k < procs0.len() {
+            assert(procs[k] == procs0[k]);
+            procs0[k].memory.lemma_owns_allocated(frames, f);
+        } else {
+            assert(procs[l] == procs0[l]);
+            if procs[l].memory.owns(f) {
+                procs0[l].memory.lemma_owns_allocated(frames, f);
+            }
+        }
+    }
+    assert forall|f: u64| #[trigger]
+        memory.others(fb).contains(f) <==> kernel.contains(f) || procs::owned_by(procs, f) by {
+        memory.lemma_others_def(fb, f);
+        memory.lemma_others_def(frames, f);
+        kid.memory.lemma_others_def(fb, f);
+        if kid.memory.owns(f) {
+            kid.memory.lemma_owns_allocated(fb, f);
+            assert(procs[procs.len() - 1].memory.owns(f));
+            if memory.owns(f) {
+                memory.lemma_owns_allocated(frames, f);
+            }
+        }
+        if procs::owned_by(procs0, f) {
+            let k = choose|k: int| 0 <= k < procs0.len() && #[trigger] procs0[k].memory.owns(f);
+            assert(procs[k] == procs0[k]);
+        }
+        if procs::owned_by(procs, f) {
+            let k = choose|k: int| 0 <= k < procs.len() && #[trigger] procs[k].memory.owns(f);
+            if k < procs0.len() {
+                assert(procs[k] == procs0[k]);
+                assert(procs::owned_by(procs0, f));
+            }
+        }
+    }
+}
+
+/// Part of [`lemma_table_fork`].
+proof fn lemma_table_fork_fds(
+    pid: u32,
+    ppid: u32,
+    procs0: Seq<Proc>,
+    zombies: Seq<Zombie>,
+    next_pid: u32,
+    frames: FrameAllocator,
+    memory: Memory,
+    files: Files,
+    fs: Fs,
+    kernel: ISet<u64>,
+    fb: FrameAllocator,
+    files2: Files,
+    kid: Proc,
+)
+    requires
+        table_ok(pid, ppid, procs0, zombies, next_pid, frames, memory, files, fs, kernel),
+        procs0.len() + zombies.len() + 1 < MAX_PROCS,
+        next_pid < u32::MAX,
+        memory.wf(),
+        memory.fits(frames),
+        memory.fits(fb),
+        files.wf(),
+        files2.wf(),
+        fb.wf(),
+        fb.frames() == frames.frames(),
+        kid.pid == next_pid,
+        kid.ppid == pid,
+        kid.memory.wf(),
+        kid.memory.fits(fb),
+        kid.memory.others(fb) == frames.allocated(),
+        kid.fds.wf(),
+        fs.is_dir(kid.cwd as int),
+        forall|d: int| 0 <= d < MAX_FDS ==> #[trigger] kid.fds.fd(d) == files.fd(d),
+        forall|i: int| 0 <= i < MAX_FDS ==> #[trigger] kid.fds.held(i) == files.held(i),
+        forall|i: int| 0 <= i < MAX_FDS ==> #[trigger] files2.file(i) == files.file(i),
+        forall|i: int|
+            0 <= i < MAX_FDS ==> #[trigger] files2.others(i) == files.others(i) + files.held(i),
+    ensures
+        fds_ok(procs0.push(kid), files2),
+{
+    reveal(fds_ok);
+    let next2 = (next_pid + 1) as u32;
+    let procs = procs0.push(kid);
+    let a_procs = procs0;
+    assert(procs[procs.len() - 1] == kid);
+    assert forall|k: int| 0 <= k < procs.len() implies (#[trigger] procs[k]).fds.wf() by {
+        if k < procs0.len() {
+            assert(procs[k] == procs0[k]);
+        }
+    }
+    assert forall|k: int, d: int|
+        0 <= k < procs.len() && 0 <= d < MAX_FDS && #[trigger] procs[k].fds.fd(
+            d,
+        ) is Some implies procs[k].fds.fd(d).unwrap().file < MAX_FDS && files2.file(
+        procs[k].fds.fd(d).unwrap().file as int,
+    ) is Some by {
+        if k < procs0.len() {
+            assert(procs[k] == procs0[k]);
+        } else {
+            assert(files.fd(d) is Some);
+            files.lemma_fd_open(d);
+            assert(files2.file(files.fd(d).unwrap().file as int) is Some);
+        }
+    }
+    assert forall|i: int| 0 <= i < MAX_FDS implies #[trigger] files2.others(i) == procs::shared(
+        procs,
+        i,
+    ) by {
+        super::procs::lemma_shared_push(procs0, kid, i);
+    }
+}
+
+/// Forking keeps [`table_ok`]: the child, with the next ID, a copy of the
+/// running process's memory in new frames, and its descriptors, joins the
+/// processes that are not running.
+proof fn lemma_table_fork(
+    pid: u32,
+    ppid: u32,
+    procs0: Seq<Proc>,
+    zombies: Seq<Zombie>,
+    next_pid: u32,
+    frames: FrameAllocator,
+    memory: Memory,
+    files: Files,
+    fs: Fs,
+    kernel: ISet<u64>,
+    fb: FrameAllocator,
+    files2: Files,
+    kid: Proc,
+)
+    requires
+        table_ok(pid, ppid, procs0, zombies, next_pid, frames, memory, files, fs, kernel),
+        procs0.len() + zombies.len() + 1 < MAX_PROCS,
+        next_pid < u32::MAX,
+        memory.wf(),
+        memory.fits(frames),
+        memory.fits(fb),
+        files.wf(),
+        files2.wf(),
+        fb.wf(),
+        fb.frames() == frames.frames(),
+        kid.pid == next_pid,
+        kid.ppid == pid,
+        kid.memory.wf(),
+        kid.memory.fits(fb),
+        kid.memory.others(fb) == frames.allocated(),
+        kid.fds.wf(),
+        fs.is_dir(kid.cwd as int),
+        forall|d: int| 0 <= d < MAX_FDS ==> #[trigger] kid.fds.fd(d) == files.fd(d),
+        forall|i: int| 0 <= i < MAX_FDS ==> #[trigger] kid.fds.held(i) == files.held(i),
+        forall|i: int| 0 <= i < MAX_FDS ==> #[trigger] files2.file(i) == files.file(i),
+        forall|i: int|
+            0 <= i < MAX_FDS ==> #[trigger] files2.others(i) == files.others(i) + files.held(i),
+    ensures
+        table_ok(
+            pid,
+            ppid,
+            procs0.push(kid),
+            zombies,
+            (next_pid + 1) as u32,
+            fb,
+            memory,
+            files2,
+            fs,
+            kernel,
+        ),
+{
+    lemma_table_fork_ids(
+        pid,
+        ppid,
+        procs0,
+        zombies,
+        next_pid,
+        frames,
+        memory,
+        files,
+        fs,
+        kernel,
+        fb,
+        files2,
+        kid,
+    );
+    lemma_table_fork_parents(
+        pid,
+        ppid,
+        procs0,
+        zombies,
+        next_pid,
+        frames,
+        memory,
+        files,
+        fs,
+        kernel,
+        fb,
+        files2,
+        kid,
+    );
+    lemma_table_fork_memory(
+        pid,
+        ppid,
+        procs0,
+        zombies,
+        next_pid,
+        frames,
+        memory,
+        files,
+        fs,
+        kernel,
+        fb,
+        files2,
+        kid,
+    );
+    lemma_table_fork_fds(
+        pid,
+        ppid,
+        procs0,
+        zombies,
+        next_pid,
+        frames,
+        memory,
+        files,
+        fs,
+        kernel,
+        fb,
+        files2,
+        kid,
+    );
+}
+
+/// What [`table_ok`] says of process `k`, which is not running.
+proof fn lemma_table_stored(
+    pid: u32,
+    ppid: u32,
+    procs: Seq<Proc>,
+    zombies: Seq<Zombie>,
+    next_pid: u32,
+    frames: FrameAllocator,
+    memory: Memory,
+    files: Files,
+    fs: Fs,
+    kernel: ISet<u64>,
+    k: int,
+)
+    requires
+        table_ok(pid, ppid, procs, zombies, next_pid, frames, memory, files, fs, kernel),
+        files.wf(),
+        0 <= k < procs.len(),
+    ensures
+        procs[k].memory.wf(),
+        procs[k].memory.fits(frames),
+        procs[k].fds.wf(),
+        fs.is_dir(procs[k].cwd as int),
+        procs[k].pid != pid,
+        forall|d: int|
+            0 <= d < MAX_FDS && #[trigger] procs[k].fds.fd(d) is Some ==> procs[k].fds.fd(
+                d,
+            ).unwrap().file < MAX_FDS && files.file(
+                procs[k].fds.fd(d).unwrap().file as int,
+            ) is Some,
+        forall|i: int| 0 <= i < MAX_FDS ==> #[trigger] procs[k].fds.held(i) <= files.others(i),
+        forall|i: int|
+            0 <= i < MAX_FDS ==> #[trigger] files.others(i) + files.held(i) - procs[k].fds.held(i)
+                <= MAX_SHARED,
+        forall|i: int|
+            0 <= i < MAX_FDS ==> #[trigger] files.others(i) + files.held(i) <= MAX_SHARED,
+{
+    reveal(ids_ok);
+    reveal(parents_ok);
+    reveal(memory_ok);
+    reveal(fds_ok);
+    assert(procs[k].memory.wf());
+    assert forall|i: int| 0 <= i < MAX_FDS implies #[trigger] files.others(i) == procs::shared(
+        procs,
+        i,
+    ) && procs[k].fds.held(i) <= procs::shared(procs, i) && 0 <= procs::shared(procs, i)
+        && procs::shared(procs, i) + files.held(i) <= MAX_SHARED by {
+        assert forall|j: int| 0 <= j < procs.len() implies (#[trigger] procs[j]).fds.wf() by {}
+        procs::lemma_shared_bound(procs, i);
+        files.lemma_bound(i);
+        assert(procs.len() * MAX_FDS <= MAX_PROCS * MAX_FDS) by (nonlinear_arith)
+            requires
+                procs.len() < MAX_PROCS,
+        ;
+    }
+    assert forall|i: int| 0 <= i < MAX_FDS implies #[trigger] procs[k].fds.held(i) <= files.others(
+        i,
+    ) by {
+        assert(files.others(i) == procs::shared(procs, i));
+    }
+    assert forall|i: int| 0 <= i < MAX_FDS implies #[trigger] files.others(i) + files.held(i)
+        <= MAX_SHARED by {
+        assert(files.others(i) == procs::shared(procs, i));
+    }
+    assert forall|i: int| 0 <= i < MAX_FDS implies #[trigger] files.others(i) + files.held(i)
+        - procs[k].fds.held(i) <= MAX_SHARED by {
+        assert(files.others(i) == procs::shared(procs, i));
+    }
+}
+
+/// Collecting zombie `j` keeps [`table_ok`], and leaves no process with its
+/// ID.
+proof fn lemma_table_reap(
+    pid: u32,
+    ppid: u32,
+    procs: Seq<Proc>,
+    zombies: Seq<Zombie>,
+    next_pid: u32,
+    frames: FrameAllocator,
+    memory: Memory,
+    files: Files,
+    fs: Fs,
+    kernel: ISet<u64>,
+    j: int,
+)
+    requires
+        table_ok(pid, ppid, procs, zombies, next_pid, frames, memory, files, fs, kernel),
+        0 <= j < zombies.len(),
+    ensures
+        table_ok(pid, ppid, procs, zombies.remove(j), next_pid, frames, memory, files, fs, kernel),
+        !procs::alive(pid, procs, zombies[j].pid),
+        forall|l: int|
+            0 <= l < zombies.remove(j).len() ==> #[trigger] zombies.remove(j)[l].pid
+                != zombies[j].pid,
+{
+    reveal(ids_ok);
+    reveal(parents_ok);
+    reveal(memory_ok);
+    reveal(fds_ok);
+    let zs = zombies.remove(j);
+    assert forall|l: int| 0 <= l < zs.len() implies #[trigger] zs[l] == zombies[if l < j {
+        l
+    } else {
+        l + 1
+    }] by {}
+    assert forall|l: int| 0 <= l < zs.len() implies #[trigger] zs[l].pid != zombies[j].pid by {
+        assert(zs[l] == zombies[if l < j {
+            l
+        } else {
+            l + 1
+        }]);
+    }
+    if procs::alive(pid, procs, zombies[j].pid) {
+        let k = choose|k: int| 0 <= k < procs.len() && #[trigger] procs[k].pid == zombies[j].pid;
+        assert(procs[k].pid != zombies[j].pid);
+    }
+    assert forall|k: int, l: int|
+        0 <= k < procs.len() && 0 <= l < zs.len() implies #[trigger] procs[k].pid
+        != #[trigger] zs[l].pid by {
+        assert(zs[l] == zombies[if l < j {
+            l
+        } else {
+            l + 1
+        }]);
+    }
+    assert forall|k: int, l: int|
+        0 <= k < zs.len() && 0 <= l < zs.len() && k != l implies #[trigger] zs[k].pid
+        != #[trigger] zs[l].pid by {
+        assert(zs[k] == zombies[if k < j {
+            k
+        } else {
+            k + 1
+        }]);
+        assert(zs[l] == zombies[if l < j {
+            l
+        } else {
+            l + 1
+        }]);
+    }
+    assert forall|l: int| 0 <= l < zs.len() implies 1 <= #[trigger] zs[l].pid < next_pid
+        && zs[l].pid != pid && procs::alive(pid, procs, zs[l].ppid) by {
+        assert(zs[l] == zombies[if l < j {
+            l
+        } else {
+            l + 1
+        }]);
+    }
+}
+
+/// Whether `procs2` is `procs` with process `k` taken out and `out` put at
+/// the end, and `x` the IDs of the processes alive with `pid` running.
+spec fn moved(procs: Seq<Proc>, k: int, out: Proc, procs2: Seq<Proc>) -> bool {
+    procs2 == procs.remove(k).push(out)
+}
+
+/// Process `procs2[i]` is `procs[i]`, or the one after it, or `out`.
+proof fn lemma_moved(procs: Seq<Proc>, k: int, out: Proc, i: int)
+    requires
+        0 <= k < procs.len(),
+        0 <= i < procs.len(),
+    ensures
+        procs.remove(k).push(out)[i] == if i < k {
+            procs[i]
+        } else if i < procs.len() - 1 {
+            procs[i + 1]
+        } else {
+            out
+        },
+{
+}
+
+/// Part of [`lemma_table_block`].
+proof fn lemma_table_block_ids(
+    pid: u32,
+    ppid: u32,
+    procs: Seq<Proc>,
+    zombies: Seq<Zombie>,
+    next_pid: u32,
+    frames: FrameAllocator,
+    memory: Memory,
+    files: Files,
+    fs: Fs,
+    kernel: ISet<u64>,
+    k: int,
+    out: Proc,
+    files2: Files,
+)
+    requires
+        table_ok(pid, ppid, procs, zombies, next_pid, frames, memory, files, fs, kernel),
+        0 <= k < procs.len(),
+        memory.wf(),
+        memory.fits(frames),
+        files.wf(),
+        files2.wf(),
+        out.pid == pid,
+        out.ppid == ppid,
+        out.memory == memory,
+        out.fds.wf(),
+        fs.is_dir(out.cwd as int),
+        forall|d: int| 0 <= d < MAX_FDS ==> #[trigger] out.fds.fd(d) == files.fd(d),
+        forall|i: int| 0 <= i < MAX_FDS ==> #[trigger] out.fds.held(i) == files.held(i),
+        forall|i: int| 0 <= i < MAX_FDS ==> #[trigger] files2.file(i) == files.file(i),
+        forall|i: int|
+            0 <= i < MAX_FDS ==> #[trigger] files2.others(i) == files.others(i) + files.held(i)
+                - procs[k].fds.held(i),
+    ensures
+        ids_ok(procs[k].pid, procs.remove(k).push(out), zombies, next_pid),
+{
+    reveal(ids_ok);
+    let p = procs[k];
+    let rest = procs.remove(k);
+    let procs2 = rest.push(out);
+    let n = procs.len();
+    assert(procs2.len() == n);
+    assert forall|i: int| 0 <= i < n implies #[trigger] procs2[i] == if i < k {
+        procs[i]
+    } else if i < n - 1 {
+        procs[i + 1]
+    } else {
+        out
+    } by {
+        lemma_moved(procs, k, out, i);
+    }
+    assert forall|i: int| 0 <= i < n implies 1 <= #[trigger] procs2[i].pid < next_pid
+        && procs2[i].pid != p.pid by {}
+    assert forall|i: int, l: int|
+        0 <= i < n && 0 <= l < n && i != l implies #[trigger] procs2[i].pid
+        != #[trigger] procs2[l].pid by {}
+    assert forall|i: int, l: int|
+        0 <= i < n && 0 <= l < zombies.len() implies #[trigger] procs2[i].pid
+        != #[trigger] zombies[l].pid by {}
+    assert forall|l: int| 0 <= l < zombies.len() implies 1 <= #[trigger] zombies[l].pid < next_pid
+        && zombies[l].pid != p.pid by {}
+}
+
+/// Part of [`lemma_table_block`].
+proof fn lemma_table_block_parents(
+    pid: u32,
+    ppid: u32,
+    procs: Seq<Proc>,
+    zombies: Seq<Zombie>,
+    next_pid: u32,
+    frames: FrameAllocator,
+    memory: Memory,
+    files: Files,
+    fs: Fs,
+    kernel: ISet<u64>,
+    k: int,
+    out: Proc,
+    files2: Files,
+)
+    requires
+        table_ok(pid, ppid, procs, zombies, next_pid, frames, memory, files, fs, kernel),
+        0 <= k < procs.len(),
+        memory.wf(),
+        memory.fits(frames),
+        files.wf(),
+        files2.wf(),
+        out.pid == pid,
+        out.ppid == ppid,
+        out.memory == memory,
+        out.fds.wf(),
+        fs.is_dir(out.cwd as int),
+        forall|d: int| 0 <= d < MAX_FDS ==> #[trigger] out.fds.fd(d) == files.fd(d),
+        forall|i: int| 0 <= i < MAX_FDS ==> #[trigger] out.fds.held(i) == files.held(i),
+        forall|i: int| 0 <= i < MAX_FDS ==> #[trigger] files2.file(i) == files.file(i),
+        forall|i: int|
+            0 <= i < MAX_FDS ==> #[trigger] files2.others(i) == files.others(i) + files.held(i)
+                - procs[k].fds.held(i),
+    ensures
+        parents_ok(procs[k].pid, procs[k].ppid, procs.remove(k).push(out), zombies),
+{
+    reveal(parents_ok);
+    let p = procs[k];
+    let rest = procs.remove(k);
+    let procs2 = rest.push(out);
+    let n = procs.len();
+    assert(procs2.len() == n);
+    assert forall|i: int| 0 <= i < n implies #[trigger] procs2[i] == if i < k {
+        procs[i]
+    } else if i < n - 1 {
+        procs[i + 1]
+    } else {
+        out
+    } by {
+        lemma_moved(procs, k, out, i);
+    }
+    // The same processes are alive.
+    assert forall|x: u32| #[trigger] procs::alive(pid, procs, x) implies procs::alive(
+        p.pid,
+        procs2,
+        x,
+    ) by {
+        if x == pid {
+            assert(procs2[n - 1].pid == x);
+        } else if x != p.pid {
+            let i = choose|i: int| 0 <= i < n && #[trigger] procs[i].pid == x;
+            if i < k {
+                assert(procs2[i] == procs[i]);
+            } else {
+                assert(i != k);
+                assert(procs2[i - 1] == procs[i]);
+            }
+        }
+    }
+    assert forall|i: int| 0 <= i < n implies #[trigger] procs2[i].pid == INIT || procs2[i].ppid
+        != procs2[i].pid && procs::alive(p.pid, procs2, procs2[i].ppid) by {
+        if i < n - 1 {
+            let o = if i < k {
+                i
+            } else {
+                i + 1
+            };
+            assert(procs2[i] == procs[o]);
+            if procs[o].pid != INIT {
+                assert(procs::alive(pid, procs, procs[o].ppid));
+            }
+        } else if pid != INIT {
+            assert(procs::alive(pid, procs, ppid));
+        }
+    }
+    assert forall|l: int| 0 <= l < zombies.len() implies procs::alive(
+        p.pid,
+        procs2,
+        #[trigger] zombies[l].ppid,
+    ) by {
+        assert(procs::alive(pid, procs, zombies[l].ppid));
+    }
+    if p.pid != INIT {
+        assert(procs::alive(pid, procs, p.ppid));
+    }
+}
+
+/// Part of [`lemma_table_block`].
+proof fn lemma_table_block_memory(
+    pid: u32,
+    ppid: u32,
+    procs: Seq<Proc>,
+    zombies: Seq<Zombie>,
+    next_pid: u32,
+    frames: FrameAllocator,
+    memory: Memory,
+    files: Files,
+    fs: Fs,
+    kernel: ISet<u64>,
+    k: int,
+    out: Proc,
+    files2: Files,
+)
+    requires
+        table_ok(pid, ppid, procs, zombies, next_pid, frames, memory, files, fs, kernel),
+        0 <= k < procs.len(),
+        memory.wf(),
+        memory.fits(frames),
+        files.wf(),
+        files2.wf(),
+        out.pid == pid,
+        out.ppid == ppid,
+        out.memory == memory,
+        out.fds.wf(),
+        fs.is_dir(out.cwd as int),
+        forall|d: int| 0 <= d < MAX_FDS ==> #[trigger] out.fds.fd(d) == files.fd(d),
+        forall|i: int| 0 <= i < MAX_FDS ==> #[trigger] out.fds.held(i) == files.held(i),
+        forall|i: int| 0 <= i < MAX_FDS ==> #[trigger] files2.file(i) == files.file(i),
+        forall|i: int|
+            0 <= i < MAX_FDS ==> #[trigger] files2.others(i) == files.others(i) + files.held(i)
+                - procs[k].fds.held(i),
+    ensures
+        memory_ok(procs.remove(k).push(out), frames, procs[k].memory, fs, kernel),
+{
+    reveal(memory_ok);
+    let p = procs[k];
+    let rest = procs.remove(k);
+    let procs2 = rest.push(out);
+    let n = procs.len();
+    assert(procs2.len() == n);
+    assert forall|i: int| 0 <= i < n implies #[trigger] procs2[i] == if i < k {
+        procs[i]
+    } else if i < n - 1 {
+        procs[i + 1]
+    } else {
+        out
+    } by {
+        lemma_moved(procs, k, out, i);
+    }
+    // Frames.
+    assert forall|i: int| 0 <= i < n implies (#[trigger] procs2[i]).memory.wf()
+        && procs2[i].memory.fits(frames) && fs.is_dir(procs2[i].cwd as int) by {}
+    assert forall|i: int, f: u64|
+        0 <= i < n && #[trigger] procs2[i].memory.owns(f) implies !p.memory.owns(f)
+        && !kernel.contains(f) by {
+        if i == n - 1 {
+            assert(procs2[i].memory == memory);
+            if kernel.contains(f) {
+                assert(memory.others(frames).contains(f));
+                memory.lemma_others_def(frames, f);
+            }
+        } else {
+            let o = if i < k {
+                i
+            } else {
+                i + 1
+            };
+            assert(procs2[i] == procs[o]);
+        }
+    }
+    assert forall|i: int, l: int, f: u64|
+        0 <= i < n && 0 <= l < n && i != l && #[trigger] procs2[i].memory.owns(
+            f,
+        ) implies !#[trigger] procs2[l].memory.owns(f) by {
+        if i < n - 1 && l < n - 1 {
+            let o = if i < k {
+                i
+            } else {
+                i + 1
+            };
+            let q = if l < k {
+                l
+            } else {
+                l + 1
+            };
+            assert(procs2[i] == procs[o] && procs2[l] == procs[q]);
+        } else if i < n - 1 {
+            let o = if i < k {
+                i
+            } else {
+                i + 1
+            };
+            assert(procs2[i] == procs[o]);
+        } else {
+            let q = if l < k {
+                l
+            } else {
+                l + 1
+            };
+            assert(procs2[l] == procs[q]);
+        }
+    }
+    assert forall|f: u64| #[trigger]
+        p.memory.others(frames).contains(f) <==> kernel.contains(f) || procs::owned_by(
+            procs2,
+            f,
+        ) by {
+        p.memory.lemma_others_def(frames, f);
+        memory.lemma_others_def(frames, f);
+        if memory.owns(f) {
+            memory.lemma_owns_allocated(frames, f);
+            assert(procs2[n - 1].memory.owns(f));
+        }
+        if procs::owned_by(procs, f) {
+            let i = choose|i: int| 0 <= i < n && #[trigger] procs[i].memory.owns(f);
+            if i != k {
+                let o = if i < k {
+                    i
+                } else {
+                    i - 1
+                };
+                assert(procs2[o] == procs[i]);
+            }
+        }
+        if procs::owned_by(procs2, f) {
+            let i = choose|i: int| 0 <= i < n && #[trigger] procs2[i].memory.owns(f);
+            if i < n - 1 {
+                let o = if i < k {
+                    i
+                } else {
+                    i + 1
+                };
+                assert(procs2[i] == procs[o]);
+                assert(procs::owned_by(procs, f));
+                procs[o].memory.lemma_owns_allocated(frames, f);
+            }
+        }
+    }
+}
+
+/// Part of [`lemma_table_block`].
+proof fn lemma_table_block_fds(
+    pid: u32,
+    ppid: u32,
+    procs: Seq<Proc>,
+    zombies: Seq<Zombie>,
+    next_pid: u32,
+    frames: FrameAllocator,
+    memory: Memory,
+    files: Files,
+    fs: Fs,
+    kernel: ISet<u64>,
+    k: int,
+    out: Proc,
+    files2: Files,
+)
+    requires
+        table_ok(pid, ppid, procs, zombies, next_pid, frames, memory, files, fs, kernel),
+        0 <= k < procs.len(),
+        memory.wf(),
+        memory.fits(frames),
+        files.wf(),
+        files2.wf(),
+        out.pid == pid,
+        out.ppid == ppid,
+        out.memory == memory,
+        out.fds.wf(),
+        fs.is_dir(out.cwd as int),
+        forall|d: int| 0 <= d < MAX_FDS ==> #[trigger] out.fds.fd(d) == files.fd(d),
+        forall|i: int| 0 <= i < MAX_FDS ==> #[trigger] out.fds.held(i) == files.held(i),
+        forall|i: int| 0 <= i < MAX_FDS ==> #[trigger] files2.file(i) == files.file(i),
+        forall|i: int|
+            0 <= i < MAX_FDS ==> #[trigger] files2.others(i) == files.others(i) + files.held(i)
+                - procs[k].fds.held(i),
+    ensures
+        fds_ok(procs.remove(k).push(out), files2),
+{
+    reveal(fds_ok);
+    let p = procs[k];
+    let rest = procs.remove(k);
+    let procs2 = rest.push(out);
+    let n = procs.len();
+    assert(procs2.len() == n);
+    assert forall|i: int| 0 <= i < n implies #[trigger] procs2[i] == if i < k {
+        procs[i]
+    } else if i < n - 1 {
+        procs[i + 1]
+    } else {
+        out
+    } by {
+        lemma_moved(procs, k, out, i);
+    }
+    // Open files.
+    assert forall|i: int, d: int|
+        0 <= i < n && 0 <= d < MAX_FDS && #[trigger] procs2[i].fds.fd(
+            d,
+        ) is Some implies procs2[i].fds.fd(d).unwrap().file < MAX_FDS && files2.file(
+        procs2[i].fds.fd(d).unwrap().file as int,
+    ) is Some by {
+        if i == n - 1 {
+            files.lemma_fd_open(d);
+        } else {
+            let o = if i < k {
+                i
+            } else {
+                i + 1
+            };
+            assert(procs2[i] == procs[o]);
+        }
+    }
+    assert forall|i: int| 0 <= i < MAX_FDS implies #[trigger] files2.others(i) == procs::shared(
+        procs2,
+        i,
+    ) by {
+        procs::lemma_shared_remove(procs, k, i);
+        procs::lemma_shared_push(rest, out, i);
+    }
+}
+
+/// Blocking the running process in `wait4` and running process `k` keeps
+/// [`table_ok`].
+proof fn lemma_table_block(
+    pid: u32,
+    ppid: u32,
+    procs: Seq<Proc>,
+    zombies: Seq<Zombie>,
+    next_pid: u32,
+    frames: FrameAllocator,
+    memory: Memory,
+    files: Files,
+    fs: Fs,
+    kernel: ISet<u64>,
+    k: int,
+    out: Proc,
+    files2: Files,
+)
+    requires
+        table_ok(pid, ppid, procs, zombies, next_pid, frames, memory, files, fs, kernel),
+        0 <= k < procs.len(),
+        memory.wf(),
+        memory.fits(frames),
+        files.wf(),
+        files2.wf(),
+        out.pid == pid,
+        out.ppid == ppid,
+        out.memory == memory,
+        out.fds.wf(),
+        fs.is_dir(out.cwd as int),
+        forall|d: int| 0 <= d < MAX_FDS ==> #[trigger] out.fds.fd(d) == files.fd(d),
+        forall|i: int| 0 <= i < MAX_FDS ==> #[trigger] out.fds.held(i) == files.held(i),
+        forall|i: int| 0 <= i < MAX_FDS ==> #[trigger] files2.file(i) == files.file(i),
+        forall|i: int|
+            0 <= i < MAX_FDS ==> #[trigger] files2.others(i) == files.others(i) + files.held(i)
+                - procs[k].fds.held(i),
+    ensures
+        table_ok(
+            procs[k].pid,
+            procs[k].ppid,
+            procs.remove(k).push(out),
+            zombies,
+            next_pid,
+            frames,
+            procs[k].memory,
+            files2,
+            fs,
+            kernel,
+        ),
+{
+    lemma_table_block_ids(
+        pid,
+        ppid,
+        procs,
+        zombies,
+        next_pid,
+        frames,
+        memory,
+        files,
+        fs,
+        kernel,
+        k,
+        out,
+        files2,
+    );
+    lemma_table_block_parents(
+        pid,
+        ppid,
+        procs,
+        zombies,
+        next_pid,
+        frames,
+        memory,
+        files,
+        fs,
+        kernel,
+        k,
+        out,
+        files2,
+    );
+    lemma_table_block_memory(
+        pid,
+        ppid,
+        procs,
+        zombies,
+        next_pid,
+        frames,
+        memory,
+        files,
+        fs,
+        kernel,
+        k,
+        out,
+        files2,
+    );
+    lemma_table_block_fds(
+        pid,
+        ppid,
+        procs,
+        zombies,
+        next_pid,
+        frames,
+        memory,
+        files,
+        fs,
+        kernel,
+        k,
+        out,
+        files2,
+    );
+}
+
+/// Part of [`lemma_table_exit`].
+proof fn lemma_table_exit_ids(
+    pid: u32,
+    ppid: u32,
+    procs: Seq<Proc>,
+    zombies: Seq<Zombie>,
+    next_pid: u32,
+    frames: FrameAllocator,
+    memory: Memory,
+    files: Files,
+    fs: Fs,
+    kernel: ISet<u64>,
+    code: u8,
+    k: int,
+    files1: Files,
+    files2: Files,
+    fb: FrameAllocator,
+)
+    requires
+        table_ok(pid, ppid, procs, zombies, next_pid, frames, memory, files, fs, kernel),
+        pid != INIT,
+        0 <= k < procs.len(),
+        memory.wf(),
+        memory.fits(frames),
+        files.wf(),
+        files1.wf(),
+        files1.none_open(),
+        super::files::same_others(files, files1),
+        files2.wf(),
+        forall|i: int| 0 <= i < MAX_FDS ==> #[trigger] files2.file(i) == files1.file(i),
+        forall|i: int|
+            0 <= i < MAX_FDS ==> #[trigger] files2.others(i) == files1.others(i) + files1.held(i)
+                - procs[k].fds.held(i),
+        fb.wf(),
+        fb.frames() == frames.frames(),
+        fb.allocated() == memory.others(frames),
+    ensures
+        ({
+            let rp = procs::adopt_procs(procs, pid);
+            let zs = procs::adopt_zombies(zombies, pid).push(Zombie { pid, ppid, code });
+            ids_ok(rp[k].pid, rp.remove(k), zs, next_pid)
+        }),
+{
+    reveal(ids_ok);
+    let rp = procs::adopt_procs(procs, pid);
+    let zs = procs::adopt_zombies(zombies, pid).push(Zombie { pid, ppid, code });
+    let procs2 = rp.remove(k);
+    let p = procs[k];
+    let n = procs.len();
+    let m = zombies.len();
+    assert forall|i: int| 0 <= i < n - 1 implies #[trigger] procs2[i] == procs::adopted(
+        procs[if i < k {
+            i
+        } else {
+            i + 1
+        }],
+        pid,
+    ) by {}
+    assert forall|l: int| 0 <= l < m + 1 implies #[trigger] zs[l] == if l < m {
+        procs::adopted_zombie(zombies[l], pid)
+    } else {
+        Zombie { pid, ppid, code }
+    } by {}
+    assert(rp[k].pid == p.pid && rp[k].memory == p.memory && rp[k].fds == p.fds);
+    // IDs.
+    assert forall|i: int| 0 <= i < n - 1 implies 1 <= #[trigger] procs2[i].pid < next_pid
+        && procs2[i].pid != p.pid by {
+        let o = if i < k {
+            i
+        } else {
+            i + 1
+        };
+        assert(procs2[i].pid == procs[o].pid);
+    }
+    assert forall|i: int, l: int|
+        0 <= i < n - 1 && 0 <= l < n - 1 && i != l implies #[trigger] procs2[i].pid
+        != #[trigger] procs2[l].pid by {
+        let o = if i < k {
+            i
+        } else {
+            i + 1
+        };
+        let q = if l < k {
+            l
+        } else {
+            l + 1
+        };
+        assert(procs2[i].pid == procs[o].pid && procs2[l].pid == procs[q].pid);
+    }
+    assert forall|l: int| 0 <= l < m + 1 implies 1 <= #[trigger] zs[l].pid < next_pid && zs[l].pid
+        != p.pid by {}
+    assert forall|i: int, l: int|
+        0 <= i < m + 1 && 0 <= l < m + 1 && i != l implies #[trigger] zs[i].pid
+        != #[trigger] zs[l].pid by {}
+    assert forall|i: int, l: int| 0 <= i < n - 1 && 0 <= l < m + 1 implies #[trigger] procs2[i].pid
+        != #[trigger] zs[l].pid by {
+        let o = if i < k {
+            i
+        } else {
+            i + 1
+        };
+        assert(procs2[i].pid == procs[o].pid);
+    }
+}
+
+/// Part of [`lemma_table_exit`].
+proof fn lemma_table_exit_parents(
+    pid: u32,
+    ppid: u32,
+    procs: Seq<Proc>,
+    zombies: Seq<Zombie>,
+    next_pid: u32,
+    frames: FrameAllocator,
+    memory: Memory,
+    files: Files,
+    fs: Fs,
+    kernel: ISet<u64>,
+    code: u8,
+    k: int,
+    files1: Files,
+    files2: Files,
+    fb: FrameAllocator,
+)
+    requires
+        table_ok(pid, ppid, procs, zombies, next_pid, frames, memory, files, fs, kernel),
+        pid != INIT,
+        0 <= k < procs.len(),
+        memory.wf(),
+        memory.fits(frames),
+        files.wf(),
+        files1.wf(),
+        files1.none_open(),
+        super::files::same_others(files, files1),
+        files2.wf(),
+        forall|i: int| 0 <= i < MAX_FDS ==> #[trigger] files2.file(i) == files1.file(i),
+        forall|i: int|
+            0 <= i < MAX_FDS ==> #[trigger] files2.others(i) == files1.others(i) + files1.held(i)
+                - procs[k].fds.held(i),
+        fb.wf(),
+        fb.frames() == frames.frames(),
+        fb.allocated() == memory.others(frames),
+    ensures
+        ({
+            let rp = procs::adopt_procs(procs, pid);
+            let zs = procs::adopt_zombies(zombies, pid).push(Zombie { pid, ppid, code });
+            parents_ok(rp[k].pid, rp[k].ppid, rp.remove(k), zs)
+        }),
+{
+    reveal(parents_ok);
+    reveal(ids_ok);
+    let rp = procs::adopt_procs(procs, pid);
+    let zs = procs::adopt_zombies(zombies, pid).push(Zombie { pid, ppid, code });
+    let procs2 = rp.remove(k);
+    let p = procs[k];
+    let n = procs.len();
+    let m = zombies.len();
+    assert forall|i: int| 0 <= i < n - 1 implies #[trigger] procs2[i] == procs::adopted(
+        procs[if i < k {
+            i
+        } else {
+            i + 1
+        }],
+        pid,
+    ) by {}
+    assert forall|l: int| 0 <= l < m + 1 implies #[trigger] zs[l] == if l < m {
+        procs::adopted_zombie(zombies[l], pid)
+    } else {
+        Zombie { pid, ppid, code }
+    } by {}
+    assert(rp[k].pid == p.pid && rp[k].memory == p.memory && rp[k].fds == p.fds);
+    // Alive now: the processes that were, but `pid`.
+    assert forall|x: u32| #[trigger] procs::alive(pid, procs, x) && x != pid implies procs::alive(
+        p.pid,
+        procs2,
+        x,
+    ) by {
+        if x != p.pid {
+            let i = choose|i: int| 0 <= i < n && #[trigger] procs[i].pid == x;
+            assert(i != k);
+            let o = if i < k {
+                i
+            } else {
+                i - 1
+            };
+            assert(procs2[o].pid == x);
+        }
+    }
+    assert forall|x: u32| #[trigger] procs::alive(p.pid, procs2, x) implies procs::alive(
+        pid,
+        procs,
+        x,
+    ) && x != pid by {
+        if x == p.pid {
+            assert(procs[k].pid == x);
+        } else {
+            let i = choose|i: int| 0 <= i < n - 1 && #[trigger] procs2[i].pid == x;
+            let o = if i < k {
+                i
+            } else {
+                i + 1
+            };
+            assert(procs[o].pid == x);
+        }
+    }
+    assert(procs::alive(pid, procs, INIT));
+    // Parents.
+    assert forall|i: int| 0 <= i < n - 1 implies #[trigger] procs2[i].pid == INIT || procs2[i].ppid
+        != procs2[i].pid && procs::alive(p.pid, procs2, procs2[i].ppid) by {
+        let o = if i < k {
+            i
+        } else {
+            i + 1
+        };
+        assert(procs2[i] == procs::adopted(procs[o], pid));
+        if procs[o].pid != INIT && procs[o].ppid != pid {
+            assert(procs::alive(pid, procs, procs[o].ppid));
+        }
+    }
+    assert forall|l: int| 0 <= l < m + 1 implies procs::alive(
+        p.pid,
+        procs2,
+        #[trigger] zs[l].ppid,
+    ) by {
+        if l < m {
+            if zombies[l].ppid != pid {
+                assert(procs::alive(pid, procs, zombies[l].ppid));
+            }
+        } else {
+            assert(procs::alive(pid, procs, ppid));
+        }
+    }
+    if p.pid != INIT && p.ppid != pid {
+        assert(procs::alive(pid, procs, p.ppid));
+    }
+}
+
+/// Part of [`lemma_table_exit`].
+proof fn lemma_table_exit_memory(
+    pid: u32,
+    ppid: u32,
+    procs: Seq<Proc>,
+    zombies: Seq<Zombie>,
+    next_pid: u32,
+    frames: FrameAllocator,
+    memory: Memory,
+    files: Files,
+    fs: Fs,
+    kernel: ISet<u64>,
+    code: u8,
+    k: int,
+    files1: Files,
+    files2: Files,
+    fb: FrameAllocator,
+)
+    requires
+        table_ok(pid, ppid, procs, zombies, next_pid, frames, memory, files, fs, kernel),
+        pid != INIT,
+        0 <= k < procs.len(),
+        memory.wf(),
+        memory.fits(frames),
+        files.wf(),
+        files1.wf(),
+        files1.none_open(),
+        super::files::same_others(files, files1),
+        files2.wf(),
+        forall|i: int| 0 <= i < MAX_FDS ==> #[trigger] files2.file(i) == files1.file(i),
+        forall|i: int|
+            0 <= i < MAX_FDS ==> #[trigger] files2.others(i) == files1.others(i) + files1.held(i)
+                - procs[k].fds.held(i),
+        fb.wf(),
+        fb.frames() == frames.frames(),
+        fb.allocated() == memory.others(frames),
+    ensures
+        procs[k].memory.fits(fb),
+        ({
+            let rp = procs::adopt_procs(procs, pid);
+            let zs = procs::adopt_zombies(zombies, pid).push(Zombie { pid, ppid, code });
+            memory_ok(rp.remove(k), fb, procs[k].memory, fs, kernel)
+        }),
+{
+    reveal(memory_ok);
+    let rp = procs::adopt_procs(procs, pid);
+    let zs = procs::adopt_zombies(zombies, pid).push(Zombie { pid, ppid, code });
+    let procs2 = rp.remove(k);
+    let p = procs[k];
+    let n = procs.len();
+    let m = zombies.len();
+    assert forall|i: int| 0 <= i < n - 1 implies #[trigger] procs2[i] == procs::adopted(
+        procs[if i < k {
+            i
+        } else {
+            i + 1
+        }],
+        pid,
+    ) by {}
+    assert forall|l: int| 0 <= l < m + 1 implies #[trigger] zs[l] == if l < m {
+        procs::adopted_zombie(zombies[l], pid)
+    } else {
+        Zombie { pid, ppid, code }
+    } by {}
+    assert(rp[k].pid == p.pid && rp[k].memory == p.memory && rp[k].fds == p.fds);
+    // Frames: the exiting process's are free, and the others fit.
+    assert forall|i: int| 0 <= i < n implies (#[trigger] procs[i]).memory.fits(fb) by {
+        assert forall|f: u64| #[trigger] procs[i].memory.owns(f) implies fb.allocated().contains(
+            f,
+        ) by {
+            assert(procs::owned_by(procs, f));
+            assert(memory.others(frames).contains(f));
+        }
+        procs[i].memory.lemma_refit(frames, fb);
+    }
+    assert forall|i: int| 0 <= i < n - 1 implies (#[trigger] procs2[i]).memory.wf()
+        && procs2[i].memory.fits(fb) && fs.is_dir(procs2[i].cwd as int) by {
+        let o = if i < k {
+            i
+        } else {
+            i + 1
+        };
+        assert(procs2[i].memory == procs[o].memory);
+    }
+    assert forall|i: int, f: u64|
+        0 <= i < n - 1 && #[trigger] procs2[i].memory.owns(f) implies !p.memory.owns(f)
+        && !kernel.contains(f) by {
+        let o = if i < k {
+            i
+        } else {
+            i + 1
+        };
+        assert(procs2[i].memory == procs[o].memory);
+    }
+    assert forall|i: int, l: int, f: u64|
+        0 <= i < n - 1 && 0 <= l < n - 1 && i != l && #[trigger] procs2[i].memory.owns(
+            f,
+        ) implies !#[trigger] procs2[l].memory.owns(f) by {
+        let o = if i < k {
+            i
+        } else {
+            i + 1
+        };
+        let q = if l < k {
+            l
+        } else {
+            l + 1
+        };
+        assert(procs2[i].memory == procs[o].memory && procs2[l].memory == procs[q].memory);
+    }
+    assert forall|f: u64| #[trigger]
+        p.memory.others(fb).contains(f) <==> kernel.contains(f) || procs::owned_by(procs2, f) by {
+        p.memory.lemma_others_def(fb, f);
+        memory.lemma_others_def(frames, f);
+        if procs::owned_by(procs, f) {
+            let i = choose|i: int| 0 <= i < n && #[trigger] procs[i].memory.owns(f);
+            if i != k {
+                let o = if i < k {
+                    i
+                } else {
+                    i - 1
+                };
+                assert(procs2[o].memory == procs[i].memory);
+            }
+        }
+        if procs::owned_by(procs2, f) {
+            let i = choose|i: int| 0 <= i < n - 1 && #[trigger] procs2[i].memory.owns(f);
+            let o = if i < k {
+                i
+            } else {
+                i + 1
+            };
+            assert(procs2[i].memory == procs[o].memory);
+            assert(procs::owned_by(procs, f));
+        }
+        if kernel.contains(f) {
+            assert(!p.memory.owns(f));
+        }
+    }
+}
+
+/// Part of [`lemma_table_exit`].
+proof fn lemma_table_exit_fds(
+    pid: u32,
+    ppid: u32,
+    procs: Seq<Proc>,
+    zombies: Seq<Zombie>,
+    next_pid: u32,
+    frames: FrameAllocator,
+    memory: Memory,
+    files: Files,
+    fs: Fs,
+    kernel: ISet<u64>,
+    code: u8,
+    k: int,
+    files1: Files,
+    files2: Files,
+    fb: FrameAllocator,
+)
+    requires
+        table_ok(pid, ppid, procs, zombies, next_pid, frames, memory, files, fs, kernel),
+        pid != INIT,
+        0 <= k < procs.len(),
+        memory.wf(),
+        memory.fits(frames),
+        files.wf(),
+        files1.wf(),
+        files1.none_open(),
+        super::files::same_others(files, files1),
+        files2.wf(),
+        forall|i: int| 0 <= i < MAX_FDS ==> #[trigger] files2.file(i) == files1.file(i),
+        forall|i: int|
+            0 <= i < MAX_FDS ==> #[trigger] files2.others(i) == files1.others(i) + files1.held(i)
+                - procs[k].fds.held(i),
+        fb.wf(),
+        fb.frames() == frames.frames(),
+        fb.allocated() == memory.others(frames),
+    ensures
+        ({
+            let rp = procs::adopt_procs(procs, pid);
+            let zs = procs::adopt_zombies(zombies, pid).push(Zombie { pid, ppid, code });
+            fds_ok(rp.remove(k), files2)
+        }),
+{
+    reveal(fds_ok);
+    let rp = procs::adopt_procs(procs, pid);
+    let zs = procs::adopt_zombies(zombies, pid).push(Zombie { pid, ppid, code });
+    let procs2 = rp.remove(k);
+    let p = procs[k];
+    let n = procs.len();
+    let m = zombies.len();
+    assert forall|i: int| 0 <= i < n - 1 implies #[trigger] procs2[i] == procs::adopted(
+        procs[if i < k {
+            i
+        } else {
+            i + 1
+        }],
+        pid,
+    ) by {}
+    assert forall|l: int| 0 <= l < m + 1 implies #[trigger] zs[l] == if l < m {
+        procs::adopted_zombie(zombies[l], pid)
+    } else {
+        Zombie { pid, ppid, code }
+    } by {}
+    assert(rp[k].pid == p.pid && rp[k].memory == p.memory && rp[k].fds == p.fds);
+    // Open files: the exiting process's references are gone.
+    assert forall|i: int| 0 <= i < MAX_FDS implies #[trigger] files1.held(i) == 0 by {
+        files1.lemma_none_held(i);
+    }
+    assert forall|i: int, d: int|
+        0 <= i < n - 1 && 0 <= d < MAX_FDS && #[trigger] procs2[i].fds.fd(
+            d,
+        ) is Some implies procs2[i].fds.fd(d).unwrap().file < MAX_FDS && files2.file(
+        procs2[i].fds.fd(d).unwrap().file as int,
+    ) is Some by {
+        let o = if i < k {
+            i
+        } else {
+            i + 1
+        };
+        assert(procs2[i].fds == procs[o].fds);
+        let g = procs[o].fds.fd(d).unwrap().file as int;
+        procs[o].fds.lemma_held(d);
+        assert forall|j: int| 0 <= j < n implies (#[trigger] procs[j]).fds.wf() by {}
+        procs::lemma_shared_bound(procs, g);
+        files1.lemma_shared_open(g);
+    }
+    assert forall|i: int| 0 <= i < MAX_FDS implies #[trigger] files2.others(i) == procs::shared(
+        procs2,
+        i,
+    ) by {
+        procs::lemma_shared_remove(procs, k, i);
+        assert forall|j: int| 0 <= j < n - 1 implies (#[trigger] procs2[j]).fds == procs.remove(
+            k,
+        )[j].fds by {
+            let o = if j < k {
+                j
+            } else {
+                j + 1
+            };
+            assert(procs.remove(k)[j] == procs[o]);
+        }
+        procs::lemma_shared_same(procs2, procs.remove(k), i);
+    }
+}
+
+/// The exit of the running process, which is not init, keeps
+/// [`table_ok`]: it joins the zombies, its children go to init, and
+/// process `k` runs.
+proof fn lemma_table_exit(
+    pid: u32,
+    ppid: u32,
+    procs: Seq<Proc>,
+    zombies: Seq<Zombie>,
+    next_pid: u32,
+    frames: FrameAllocator,
+    memory: Memory,
+    files: Files,
+    fs: Fs,
+    kernel: ISet<u64>,
+    code: u8,
+    k: int,
+    files1: Files,
+    files2: Files,
+    fb: FrameAllocator,
+)
+    requires
+        table_ok(pid, ppid, procs, zombies, next_pid, frames, memory, files, fs, kernel),
+        pid != INIT,
+        0 <= k < procs.len(),
+        memory.wf(),
+        memory.fits(frames),
+        files.wf(),
+        files1.wf(),
+        files1.none_open(),
+        super::files::same_others(files, files1),
+        files2.wf(),
+        forall|i: int| 0 <= i < MAX_FDS ==> #[trigger] files2.file(i) == files1.file(i),
+        forall|i: int|
+            0 <= i < MAX_FDS ==> #[trigger] files2.others(i) == files1.others(i) + files1.held(i)
+                - procs[k].fds.held(i),
+        fb.wf(),
+        fb.frames() == frames.frames(),
+        fb.allocated() == memory.others(frames),
+    ensures
+        procs[k].memory.fits(fb),
+        ({
+            let rp = procs::adopt_procs(procs, pid);
+            let zs = procs::adopt_zombies(zombies, pid).push(Zombie { pid, ppid, code });
+            table_ok(
+                rp[k].pid,
+                rp[k].ppid,
+                rp.remove(k),
+                zs,
+                next_pid,
+                fb,
+                procs[k].memory,
+                files2,
+                fs,
+                kernel,
+            )
+        }),
+{
+    lemma_table_exit_ids(
+        pid,
+        ppid,
+        procs,
+        zombies,
+        next_pid,
+        frames,
+        memory,
+        files,
+        fs,
+        kernel,
+        code,
+        k,
+        files1,
+        files2,
+        fb,
+    );
+    lemma_table_exit_parents(
+        pid,
+        ppid,
+        procs,
+        zombies,
+        next_pid,
+        frames,
+        memory,
+        files,
+        fs,
+        kernel,
+        code,
+        k,
+        files1,
+        files2,
+        fb,
+    );
+    lemma_table_exit_memory(
+        pid,
+        ppid,
+        procs,
+        zombies,
+        next_pid,
+        frames,
+        memory,
+        files,
+        fs,
+        kernel,
+        code,
+        k,
+        files1,
+        files2,
+        fb,
+    );
+    lemma_table_exit_fds(
+        pid,
+        ppid,
+        procs,
+        zombies,
+        next_pid,
+        frames,
+        memory,
+        files,
+        fs,
+        kernel,
+        code,
+        k,
+        files1,
+        files2,
+        fb,
+    );
+}
+
+fn fork(state: &mut KernelState, args: [u64; 6]) -> (actions: Vec<Action>)
+    requires
+        old(state).wf(),
+    ensures
+        final(state).wf(),
+        same_tree(*old(state), *final(state)),
+        final(state).tty() == old(state).tty(),
+        clone_spec(*old(state), *final(state), args, actions@),
+{
+    let mut actions = Vec::new();
+    proof {
+        reveal(ids_ok);
+        reveal(parents_ok);
+        reveal(memory_ok);
+        reveal(fds_ok);
+    }
+    let flags = args[0];
+    let rest = flags & !0xffu64;
+    if flags & 0xff != SIGCHLD || (rest != 0 && rest != 0x4100) {
+        actions.push(Action::Return(-EINVAL));
+        return actions;
+    }
+    if state.procs.len() + state.zombies.len() + 1 >= MAX_PROCS || state.next_pid == u32::MAX {
+        actions.push(Action::Return(-EAGAIN));
+        return actions;
+    }
+    let ghost a = *state;
+    proof {
+        reveal(ids_ok);
+        reveal(parents_ok);
+        reveal(memory_ok);
+        reveal(fds_ok);
+        assert forall|k: int| 0 <= k < a.procs@.len() implies (
+        #[trigger] a.procs@[k]).fds.wf() by {}
+        assert forall|i: int| 0 <= i < MAX_FDS implies a.files.others(i) + a.files.held(i)
+            <= MAX_SHARED by {
+            super::procs::lemma_shared_bound(a.procs@, i);
+            a.files.lemma_bound(i);
+            assert(a.procs@.len() * MAX_FDS <= MAX_PROCS * MAX_FDS) by (nonlinear_arith)
+                requires
+                    a.procs@.len() < MAX_PROCS,
+            ;
+        }
+    }
+    match state.memory.copy(&mut state.frames) {
+        None => {
+            proof {
+                assert forall|f: u64| #[trigger]
+                    state.memory.others(state.frames).contains(f) == a.memory.others(
+                        a.frames,
+                    ).contains(f) by {
+                    state.memory.lemma_others_def(state.frames, f);
+                    a.memory.lemma_others_def(a.frames, f);
+                }
+                assert(state.memory.others(state.frames) =~= a.memory.others(a.frames));
+                lemma_table_memory(
+                    a.pid,
+                    a.ppid,
+                    a.procs@,
+                    a.zombies@,
+                    a.next_pid,
+                    a.frames,
+                    a.memory,
+                    a.files,
+                    a.fs,
+                    a.kernel@,
+                    state.frames,
+                    state.memory,
+                );
+            }
+            actions.push(Action::Return(-ENOMEM));
+            proof {
+                assert(actions@ =~= seq![Action::Return((-ENOMEM) as i64)]);
+            }
+            actions
+        },
+        Some((memory, copies)) => {
+            let ghost fb = state.frames;
+            let fds = state.files.fork();
+            let c = state.next_pid;
+            state.next_pid = c + 1;
+            let child = Proc {
+                pid: c,
+                ppid: state.pid,
+                wait: None,
+                uid: state.uid,
+                euid: state.euid,
+                gid: state.gid,
+                egid: state.egid,
+                blocked: state.blocked,
+                memory,
+                fds,
+                cwd: state.cwd,
+            };
+            let ghost kid = child;
+            state.procs.push(child);
+            actions.push(Action::Fork { pid: c, sp: args[1], copies });
+            actions.push(Action::Return(c as i64));
+            proof {
+                lemma_table_fork(
+                    a.pid,
+                    a.ppid,
+                    a.procs@,
+                    a.zombies@,
+                    a.next_pid,
+                    a.frames,
+                    a.memory,
+                    a.files,
+                    a.fs,
+                    a.kernel@,
+                    fb,
+                    state.files,
+                    kid,
+                );
+                assert(state.procs@ =~= a.procs@.push(kid));
+                assert(state.procs@.drop_last() =~= a.procs@);
+                assert(file::files_ok(state.fs, state.files));
+                assert(super::memory::pairs(a.memory, kid.memory, copies@));
+            }
+            actions
+        },
+    }
+}
+
+/// Collects zombie `j`, a child of the running process, for a `wait4` that
+/// writes the status to `status`, then the resource usage to `rusage`,
+/// unless null.
+fn collect(state: &mut KernelState, j: usize, status: u64, rusage: u64) -> (actions: Vec<Action>)
+    requires
+        old(state).wf(),
+        j < old(state).zombies@.len(),
+    ensures
+        final(state).wf(),
+        same_fs(*old(state), *final(state)),
+        final(state).tty() == old(state).tty(),
+        final(state).zombies() == old(state).zombies().remove(j as int),
+        same_running(*old(state), *final(state)),
+        collected(old(state).zombies()[j as int], status, rusage, final(state).pending(), actions@),
+        gone(*final(state), old(state).zombies()[j as int].pid),
+{
+    let ghost a = *state;
+    proof {
+        lemma_table_reap(
+            a.pid,
+            a.ppid,
+            a.procs@,
+            a.zombies@,
+            a.next_pid,
+            a.frames,
+            a.memory,
+            a.files,
+            a.fs,
+            a.kernel@,
+            j as int,
+        );
+    }
+    let z = state.zombies.remove(j);
+    let mut actions = Vec::new();
+    if status != 0 {
+        state.pending = Pending::WaitStatus { pid: z.pid, rusage };
+        let mut bytes = Vec::new();
+        bytes.push(0u8);
+        bytes.push(z.code);
+        bytes.push(0u8);
+        bytes.push(0u8);
+        assert(bytes@ =~= exit_status(z.code));
+        actions.push(Action::CopyToUser { address: status, bytes });
+    } else if rusage != 0 {
+        state.pending = Pending::WaitUsage { pid: z.pid };
+        actions.push(Action::CopyToUser { address: rusage, bytes: zeros(RUSAGE_SIZE as usize) });
+    } else {
+        state.pending = Pending::Nothing;
+        actions.push(Action::Return(z.pid as i64));
+    }
+    actions
+}
+
+/// Resumes the running process, which was not running: if it was blocked in
+/// `wait4` on `wait`, it collects the first zombie it waits for.
+fn resume(state: &mut KernelState, wait: Option<WaitFor>) -> (actions: Vec<Action>)
+    requires
+        old(state).wf(),
+        old(state).pending() == Pending::Nothing,
+        wait matches Some(w) ==> procs::zombie_for(
+            old(state).zombies(),
+            old(state).pid(),
+            w.target,
+        ),
+    ensures
+        final(state).wf(),
+        same_fs(*old(state), *final(state)),
+        final(state).tty() == old(state).tty(),
+        same_running(*old(state), *final(state)),
+        resumed(old(state).zombies(), old(state).pid(), wait, *final(state), actions@),
+{
+    match wait {
+        None => Vec::new(),
+        Some(w) => match procs::find_zombie(state.zombies.as_slice(), state.pid, w.target) {
+            Some(j) => collect(state, j, w.status, w.rusage),
+            None => Vec::new(),
+        },
+    }
+}
+
+/// Blocks the running process in `wait4` on `w`, and runs the first process
+/// that may run; with none, halts.
+fn block(state: &mut KernelState, w: WaitFor) -> (actions: Vec<Action>)
+    requires
+        old(state).wf(),
+    ensures
+        final(state).wf(),
+        same_fs(*old(state), *final(state)),
+        final(state).tty() == old(state).tty(),
+        block_spec(*old(state), *final(state), w, actions@),
+{
+    let k = match procs::first_runnable(state.procs.as_slice(), state.zombies.as_slice()) {
+        Some(k) => k,
+        None => {
+            let mut actions = Vec::new();
+            actions.push(Action::Halt);
+            return actions;
+        },
+    };
+    let ghost a = *state;
+    proof {
+        lemma_table_stored(
+            a.pid,
+            a.ppid,
+            a.procs@,
+            a.zombies@,
+            a.next_pid,
+            a.frames,
+            a.memory,
+            a.files,
+            a.fs,
+            a.kernel@,
+            k as int,
+        );
+    }
+    let ghost p = a.procs@[k as int];
+    let Proc { pid, ppid, wait, uid, euid, gid, egid, blocked, memory, fds, cwd } =
+        state.procs.remove(k);
+    let mut m = memory;
+    core::mem::swap(&mut state.memory, &mut m);
+    let out_fds = state.files.switch(fds);
+    let out = Proc {
+        pid: state.pid,
+        ppid: state.ppid,
+        wait: Some(w),
+        uid: state.uid,
+        euid: state.euid,
+        gid: state.gid,
+        egid: state.egid,
+        blocked: state.blocked,
+        memory: m,
+        fds: out_fds,
+        cwd: state.cwd,
+    };
+    let ghost o = out;
+    state.procs.push(out);
+    state.pid = pid;
+    state.ppid = ppid;
+    state.uid = uid;
+    state.euid = euid;
+    state.gid = gid;
+    state.egid = egid;
+    state.blocked = blocked;
+    state.cwd = cwd;
+    state.pending = Pending::Nothing;
+    state.segments = Vec::new();
+    proof {
+        lemma_table_block(
+            a.pid,
+            a.ppid,
+            a.procs@,
+            a.zombies@,
+            a.next_pid,
+            a.frames,
+            a.memory,
+            a.files,
+            a.fs,
+            a.kernel@,
+            k as int,
+            o,
+            state.files,
+        );
+        assert(state.procs@ =~= a.procs@.remove(k as int).push(o));
+        assert(state.procs@.drop_last() =~= a.procs@.remove(k as int));
+        assert forall|i: int| 0 <= i < MAX_FDS implies #[trigger] state.files.file(i)
+            == a.files.file(i) by {}
+        assert(file::files_ok(state.fs, state.files));
+    }
+    let mut actions = Vec::new();
+    actions.push(Action::Switch { pid, save: true });
+    let ghost mid = *state;
+    let mut rest = resume(state, wait);
+    let ghost r = rest@;
+    actions.append(&mut rest);
+    proof {
+        assert(actions@.drop_first() =~= r);
+        assert(wait == p.wait && pid == p.pid);
+        assert(procs::chosen(a.procs(), a.zombies(), k as int));
+        assert(!(forall|j: int|
+            0 <= j < a.procs().len() ==> !procs::runnable(#[trigger] a.procs()[j], a.zombies())));
+        assert(procs::chosen(a.procs(), a.zombies(), k as int) && runs(*state, a.procs()[k as int])
+            && state.procs().len() == a.procs().len() && state.procs().drop_last()
+            == a.procs().remove(k as int) && state.procs().last().pid == a.pid()
+            && state.procs().last().wait == Some(w) && state.procs().last().memory == a.memory()
+            && state.next_pid() == a.next_pid() && actions@.len() >= 1 && actions@[0]
+            == Action::Switch { pid: a.procs()[k as int].pid, save: true } && resumed(
+            a.zombies(),
+            a.procs()[k as int].pid,
+            a.procs()[k as int].wait,
+            *state,
+            actions@.drop_first(),
+        ));
+    }
+    actions
+}
+
+fn wait4(state: &mut KernelState, args: [u64; 6]) -> (actions: Vec<Action>)
+    requires
+        old(state).wf(),
+    ensures
+        final(state).wf(),
+        same_fs(*old(state), *final(state)),
+        final(state).tty() == old(state).tty(),
+        wait4_spec(*old(state), *final(state), args, actions@),
+{
+    let target = args[0] as i32;
+    let (status, options, rusage) = (args[1], args[2] & 0xffff_ffff, args[3]);
+    let mut actions = Vec::new();
+    if options & !WAIT_OPTIONS != 0 {
+        actions.push(Action::Return(-EINVAL));
+        return actions;
+    }
+    if let Some(j) = procs::find_zombie(state.zombies.as_slice(), state.pid, target) {
+        return collect(state, j, status, rusage);
+    }
+    if !procs::has_proc(state.procs.as_slice(), state.pid, target) {
+        actions.push(Action::Return(-ECHILD));
+        return actions;
+    }
+    if options & WNOHANG != 0 {
+        actions.push(Action::Return(0));
+        return actions;
+    }
+    block(state, WaitFor { target, status, rusage })
+}
+
+/// Ends the running process, which is not init, with `code`: it becomes a
+/// zombie, its children go to init, and the first process that may run
+/// runs; with none, halts.
+fn exit_process(state: &mut KernelState, code: u8) -> (actions: Vec<Action>)
+    requires
+        old(state).wf(),
+        old(state).pid() != INIT,
+    ensures
+        final(state).wf(),
+        same_fs(*old(state), *final(state)),
+        final(state).tty() == old(state).tty(),
+        exit_spec(*old(state), *final(state), code, actions@),
+{
+    let mut zs = procs::adopt_zombies_of(state.zombies.as_slice(), state.pid);
+    zs.push(Zombie { pid: state.pid, ppid: state.ppid, code });
+    let k = match procs::first_runnable(state.procs.as_slice(), zs.as_slice()) {
+        Some(k) => k,
+        None => {
+            let mut actions = Vec::new();
+            actions.push(Action::Halt);
+            proof {
+                assert(actions@ =~= seq![Action::Halt]);
+                assert(zs@ =~= procs::adopt_zombies(state.zombies@, state.pid).push(
+                    Zombie { pid: state.pid, ppid: state.ppid, code },
+                ));
+            }
+            return actions;
+        },
+    };
+    let ghost a = *state;
+    proof {
+        lemma_table_stored(
+            a.pid,
+            a.ppid,
+            a.procs@,
+            a.zombies@,
+            a.next_pid,
+            a.frames,
+            a.memory,
+            a.files,
+            a.fs,
+            a.kernel@,
+            k as int,
+        );
+    }
+    file::close_all(&state.fs, &mut state.files);
+    let ghost files1 = state.files;
+    proof {
+        assert forall|i: int| 0 <= i < MAX_FDS implies #[trigger] files1.held(i) == 0 by {
+            files1.lemma_none_held(i);
+        }
+        let g = a.procs@[k as int].fds;
+        assert forall|d: int| 0 <= d < MAX_FDS && #[trigger] g.fd(d) is Some implies files1.file(
+            g.fd(d).unwrap().file as int,
+        ) is Some by {
+            let i = g.fd(d).unwrap().file as int;
+            g.lemma_held(d);
+            files1.lemma_shared_open(i);
+        }
+    }
+    procs::adopt(&mut state.procs, state.pid);
+    state.zombies = zs;
+    let ghost rp = state.procs@;
+    let Proc { pid, ppid, wait, uid, euid, gid, egid, blocked, memory, fds, cwd } =
+        state.procs.remove(k);
+    let mut m = memory;
+    core::mem::swap(&mut state.memory, &mut m);
+    let _ = state.files.switch(fds);
+    let ghost files2 = state.files;
+    m.release(&mut state.frames);
+    state.pid = pid;
+    state.ppid = ppid;
+    state.uid = uid;
+    state.euid = euid;
+    state.gid = gid;
+    state.egid = egid;
+    state.blocked = blocked;
+    state.cwd = cwd;
+    state.pending = Pending::Nothing;
+    state.segments = Vec::new();
+    proof {
+        lemma_table_exit(
+            a.pid,
+            a.ppid,
+            a.procs@,
+            a.zombies@,
+            a.next_pid,
+            a.frames,
+            a.memory,
+            a.files,
+            a.fs,
+            a.kernel@,
+            code,
+            k as int,
+            files1,
+            files2,
+            state.frames,
+        );
+        assert(state.procs@ =~= rp.remove(k as int));
+        assert forall|i: int| 0 <= i < MAX_FDS implies #[trigger] state.files.file(i)
+            == files1.file(i) by {}
+        assert(rp[k as int] == procs::adopted(a.procs@[k as int], a.pid));
+        assert(wait == a.procs@[k as int].wait && pid == a.procs@[k as int].pid);
+        assert(procs::runnable(a.procs@[k as int], state.zombies@));
+        assert(file::files_ok(state.fs, state.files));
+    }
+    let ghost mid = *state;
+    let mut actions = Vec::new();
+    actions.push(Action::Switch { pid, save: false });
+    let mut rest = resume(state, wait);
+    let ghost r = rest@;
+    actions.append(&mut rest);
+    proof {
+        let zs = procs::adopt_zombies(a.zombies@, a.pid).push(
+            Zombie { pid: a.pid, ppid: a.ppid, code },
+        );
+        let rps = procs::adopt_procs(a.procs@, a.pid);
+        assert(actions@.drop_first() =~= r);
+        assert(mid.zombies@ == zs);
+        assert(rps == rp);
+        assert(procs::chosen(a.procs@, zs, k as int));
+        assert(runs(*state, rps[k as int]));
+        assert(state.procs@ == rps.remove(k as int));
+        assert(actions@[0] == Action::Switch { pid: rps[k as int].pid, save: false });
+        assert(resumed(zs, rps[k as int].pid, rps[k as int].wait, *state, actions@.drop_first()));
+        let rpa = procs::adopt_procs(a.procs(), a.pid());
+        let zsa = procs::adopt_zombies(a.zombies(), a.pid()).push(
+            Zombie { pid: a.pid(), ppid: a.ppid(), code },
+        );
+        assert(rpa == rps && zsa == zs);
+        assert(procs::chosen(a.procs(), zsa, k as int));
+        assert(!(forall|j: int|
+            0 <= j < a.procs().len() ==> !procs::runnable(#[trigger] a.procs()[j], zsa)));
+        assert(procs::chosen(a.procs(), zsa, k as int) && runs(*state, rpa[k as int])
+            && state.procs() == rpa.remove(k as int) && state.next_pid() == a.next_pid()
+            && actions@.len() >= 1 && actions@[0] == Action::Switch {
+            pid: rpa[k as int].pid,
+            save: false,
+        } && resumed(zsa, rpa[k as int].pid, rpa[k as int].wait, *state, actions@.drop_first()));
+    }
+    actions
+}
+
 fn memory_syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> (actions: Vec<Action>)
     requires
         old(state).wf(),
@@ -2806,6 +5630,52 @@ fn memory_syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> (acti
         final(state).tty() == old(state).tty(),
         final(state).files() == old(state).files(),
         memory_spec(*old(state), *final(state), number, args, actions@),
+{
+    let ghost a = *state;
+    let actions = memory_op(state, number, args);
+    proof {
+        lemma_table_memory(
+            a.pid,
+            a.ppid,
+            a.procs@,
+            a.zombies@,
+            a.next_pid,
+            a.frames,
+            a.memory,
+            a.files,
+            a.fs,
+            a.kernel@,
+            state.frames,
+            state.memory,
+        );
+    }
+    actions
+}
+
+/// The memory syscalls, on the running process's memory alone, which
+/// leaves its others' frames as they were.
+fn memory_op(state: &mut KernelState, number: u64, args: [u64; 6]) -> (actions: Vec<Action>)
+    requires
+        old(state).base_wf(),
+        number == SYS_BRK || number == SYS_MMAP || number == SYS_MUNMAP,
+    ensures
+        final(state).base_wf(),
+        same_tree(*old(state), *final(state)),
+        final(state).tty() == old(state).tty(),
+        final(state).files() == old(state).files(),
+        memory_spec(*old(state), *final(state), number, args, actions@),
+        final(state).memory.others(final(state).frames) == old(state).memory.others(
+            old(state).frames,
+        ),
+        final(state).frames.frames() == old(state).frames.frames(),
+        final(state).pid == old(state).pid,
+        final(state).ppid == old(state).ppid,
+        final(state).procs@ == old(state).procs@,
+        final(state).zombies@ == old(state).zombies@,
+        final(state).next_pid == old(state).next_pid,
+        final(state).files == old(state).files,
+        final(state).fs == old(state).fs,
+        final(state).kernel@ == old(state).kernel@,
 {
     let mut actions = Vec::new();
     if number == SYS_BRK {
@@ -3175,6 +6045,32 @@ fn copied(state: &mut KernelState, len: u64) -> (actions: Vec<Action>)
 {
     let mut actions = Vec::new();
     match state.pending {
+        Pending::WaitStatus { pid, rusage } => {
+            if len < 4 {
+                state.pending = Pending::Nothing;
+                actions.push(Action::Return(-EFAULT));
+            } else if rusage != 0 {
+                state.pending = Pending::WaitUsage { pid };
+                actions.push(
+                    Action::CopyToUser { address: rusage, bytes: zeros(RUSAGE_SIZE as usize) },
+                );
+            } else {
+                state.pending = Pending::Nothing;
+                actions.push(Action::Return(pid as i64));
+            }
+        },
+        Pending::WaitUsage { pid } => {
+            state.pending = Pending::Nothing;
+            actions.push(
+                Action::Return(
+                    if len < RUSAGE_SIZE {
+                        -EFAULT
+                    } else {
+                        pid as i64
+                    },
+                ),
+            );
+        },
         Pending::SigmaskOld => {
             state.pending = Pending::Nothing;
             actions.push(
@@ -3262,7 +6158,23 @@ fn copied(state: &mut KernelState, len: u64) -> (actions: Vec<Action>)
                 match state.files.get(fd as u64) {
                     Some(f) => {
                         let ghost before = state.files;
+                        let ghost files = state.files;
                         state.files.set_file(fd, OpenFile { offset: pos, ..f });
+                        proof {
+                            lemma_table_files(
+                                state.pid,
+                                state.ppid,
+                                state.procs@,
+                                state.zombies@,
+                                state.next_pid,
+                                state.frames,
+                                state.memory,
+                                files,
+                                state.fs,
+                                state.kernel@,
+                                state.files,
+                            );
+                        }
                         proof {
                             file::lemma_files_ok_set(
                                 state.fs,
@@ -3279,7 +6191,23 @@ fn copied(state: &mut KernelState, len: u64) -> (actions: Vec<Action>)
         },
         Pending::Read { fd, offset, asked } => {
             state.pending = Pending::Nothing;
+            let ghost files = state.files;
             let r = file::read_done(&state.fs, &mut state.files, fd, offset, asked, len);
+            proof {
+                lemma_table_files(
+                    state.pid,
+                    state.ppid,
+                    state.procs@,
+                    state.zombies@,
+                    state.next_pid,
+                    state.frames,
+                    state.memory,
+                    files,
+                    state.fs,
+                    state.kernel@,
+                    state.files,
+                );
+            }
             actions.push(Action::Return(r));
         },
         _ => {},
@@ -3724,6 +6652,7 @@ fn open_done(state: &mut KernelState, dirfd: u64, flags: u64, bytes: &[u8]) -> (
     }
     let creds = Creds { uid: state.euid, gid: state.egid };
     let path = slice_prefix(bytes, n);
+    let ghost files = state.files;
     let r = file::open(
         &state.fs,
         &mut state.files,
@@ -3733,6 +6662,21 @@ fn open_done(state: &mut KernelState, dirfd: u64, flags: u64, bytes: &[u8]) -> (
         flags,
         creds,
     );
+    proof {
+        lemma_table_files(
+            state.pid,
+            state.ppid,
+            state.procs@,
+            state.zombies@,
+            state.next_pid,
+            state.frames,
+            state.memory,
+            files,
+            state.fs,
+            state.kernel@,
+            state.files,
+        );
+    }
     actions.push(Action::Return(r));
     proof {
         assert(path@ == bytes@.take(n as int));
@@ -5951,5 +8895,226 @@ mod tests {
             [Action::ReadClock]
         );
         assert_eq!(step(&mut state, at(10)), [Action::SleepUntil(15)]);
+    }
+
+    /// Forks the running process with `fork`'s flags; returns the child's
+    /// ID.
+    fn fork(state: &mut KernelState) -> u32 {
+        let actions = syscall(state, SYS_CLONE, [SIGCHLD, 0, 0, 0, 0, 0]);
+        match actions.as_slice() {
+            [Action::Fork { pid, sp: 0, .. }, Action::Return(r)] => {
+                assert_eq!(*r, *pid as i64);
+                *pid
+            },
+            other => panic!("fork: {other:?}"),
+        }
+    }
+
+    const WAIT_ANY: u64 = 0xffff_ffff;
+
+    #[test]
+    fn fork_copies_every_page_and_shares_the_descriptors() {
+        let mut state = state_with(FrameAllocator::new(0x80000, 64));
+        syscall(&mut state, SYS_BRK, [0x56_4000, 0, 0, 0, 0, 0]);
+        let actions = syscall(&mut state, SYS_CLONE, [SIGCHLD, 0x7000, 0, 0, 0, 0]);
+        let [
+            Action::Fork {
+                pid: 2,
+                sp: 0x7000,
+                copies,
+            },
+            Action::Return(2),
+        ] = actions.as_slice()
+        else {
+            panic!("{actions:?}");
+        };
+        // The heap's two pages, each to a frame of the child's own.
+        assert_eq!(copies.len(), 2);
+        for vpn in [0x562, 0x563] {
+            let frame = state.tables().lookup(vpn).unwrap().frame;
+            assert!(
+                copies
+                    .iter()
+                    .any(|&(from, to)| from == frame && to != frame)
+            );
+        }
+        // The parent runs on; the child waits, its child.
+        assert_eq!(syscall(&mut state, SYS_GETPID, [0; 6]), [Action::Return(1)]);
+        assert_eq!(state.procs.len(), 1);
+        assert_eq!((state.procs[0].pid, state.procs[0].ppid), (2, 1));
+    }
+
+    #[test]
+    fn clone_refuses_threads_and_takes_vfork() {
+        let mut state = state();
+        for flags in [0x100 | SIGCHLD, SIGCHLD | 0x1_0000, 0] {
+            assert_eq!(
+                syscall(&mut state, SYS_CLONE, [flags, 0, 0, 0, 0, 0]),
+                [Action::Return(-EINVAL)],
+                "flags {flags:#x}"
+            );
+        }
+        let actions = syscall(&mut state, SYS_CLONE, [0x4100 | SIGCHLD, 0, 0, 0, 0, 0]);
+        assert!(matches!(actions[0], Action::Fork { pid: 2, .. }));
+    }
+
+    #[test]
+    fn clone_runs_out_of_processes_then_frames() {
+        let mut full = state_with(FrameAllocator::new(0x80000, 200));
+        for _ in 0..crate::core::procs::MAX_PROCS - 1 {
+            fork(&mut full);
+        }
+        assert_eq!(
+            syscall(&mut full, SYS_CLONE, [SIGCHLD, 0, 0, 0, 0, 0]),
+            [Action::Return(-EAGAIN)]
+        );
+        // Each copy takes a frame for its tables; 32 frames run out first.
+        let mut state = state();
+        let mut forks = 0;
+        loop {
+            match syscall(&mut state, SYS_CLONE, [SIGCHLD, 0, 0, 0, 0, 0]).as_slice() {
+                [Action::Return(r)] => {
+                    assert_eq!(*r, -ENOMEM);
+                    break;
+                },
+                _ => forks += 1,
+            }
+        }
+        assert_eq!(forks, 31);
+        assert_eq!(state.procs.len(), 31);
+    }
+
+    #[test]
+    fn wait4_blocks_until_the_child_exits_then_reports_its_status() {
+        let mut state = state();
+        assert_eq!(
+            syscall(&mut state, SYS_WAIT4, [WAIT_ANY, 0, 0, 0, 0, 0]),
+            [Action::Return(-ECHILD)]
+        );
+        let child = fork(&mut state);
+        assert_eq!(
+            syscall(&mut state, SYS_WAIT4, [WAIT_ANY, 0, WNOHANG, 0, 0, 0]),
+            [Action::Return(0)]
+        );
+        assert_eq!(
+            syscall(&mut state, SYS_WAIT4, [WAIT_ANY, 0, 0x10, 0, 0, 0]),
+            [Action::Return(-EINVAL)]
+        );
+        // The parent blocks, and the child runs.
+        assert_eq!(
+            syscall(&mut state, SYS_WAIT4, [child as u64, 0x7f00, 0, 0, 0, 0]),
+            [Action::Switch {
+                pid: child,
+                save: true
+            }]
+        );
+        assert_eq!(
+            syscall(&mut state, SYS_GETPID, [0; 6]),
+            [Action::Return(child as i64)]
+        );
+        assert_eq!(
+            syscall(&mut state, SYS_GETPPID, [0; 6]),
+            [Action::Return(1)]
+        );
+        // The child exits with 3: the parent runs, and collects it.
+        assert_eq!(
+            syscall(&mut state, SYS_EXIT_GROUP, [0x103, 0, 0, 0, 0, 0]),
+            [
+                Action::Switch {
+                    pid: 1,
+                    save: false
+                },
+                Action::CopyToUser {
+                    address: 0x7f00,
+                    bytes: vec![0, 3, 0, 0]
+                }
+            ]
+        );
+        assert_eq!(
+            step(&mut state, Event::Copied { len: 4 }),
+            [Action::Return(child as i64)]
+        );
+        // The child is gone.
+        assert_eq!(
+            syscall(&mut state, SYS_WAIT4, [WAIT_ANY, 0, 0, 0, 0, 0]),
+            [Action::Return(-ECHILD)]
+        );
+        assert!(state.zombies.is_empty() && state.procs.is_empty());
+    }
+
+    #[test]
+    fn an_orphan_goes_to_init() {
+        let mut state = state();
+        let child = fork(&mut state);
+        syscall(&mut state, SYS_WAIT4, [WAIT_ANY, 0, 0, 0, 0, 0]);
+        // The child forks a grandchild, then exits: init runs, and collects
+        // the child, with no address for its status.
+        let grandchild = fork(&mut state);
+        assert_eq!(
+            syscall(&mut state, SYS_EXIT, [7, 0, 0, 0, 0, 0]),
+            [
+                Action::Switch {
+                    pid: 1,
+                    save: false
+                },
+                Action::Return(child as i64)
+            ]
+        );
+        assert_eq!(state.procs.len(), 1);
+        assert_eq!((state.procs[0].pid, state.procs[0].ppid), (grandchild, 1));
+    }
+
+    #[test]
+    fn wait4_collects_a_zombie_at_once_and_writes_the_resource_usage() {
+        let mut state = state();
+        let first = fork(&mut state);
+        let second = fork(&mut state);
+        // Init waits for the second child; the first runs, and exits with 4,
+        // which wakes no one: the second runs.
+        assert_eq!(
+            syscall(&mut state, SYS_WAIT4, [second as u64, 0, 0, 0, 0, 0]),
+            [Action::Switch {
+                pid: first,
+                save: true
+            }]
+        );
+        assert_eq!(
+            syscall(&mut state, SYS_EXIT, [4, 0, 0, 0, 0, 0]),
+            [Action::Switch {
+                pid: second,
+                save: false
+            }]
+        );
+        assert_eq!(
+            syscall(&mut state, SYS_EXIT, [5, 0, 0, 0, 0, 0]),
+            [
+                Action::Switch {
+                    pid: 1,
+                    save: false
+                },
+                Action::Return(second as i64)
+            ]
+        );
+        // The first child is a zombie: init collects it at once, writing its
+        // status, then zeros for the resource usage, which faults.
+        assert_eq!(
+            syscall(&mut state, SYS_WAIT4, [WAIT_ANY, 0x7f00, 0, 0x7e00, 0, 0]),
+            [Action::CopyToUser {
+                address: 0x7f00,
+                bytes: vec![0, 4, 0, 0]
+            }]
+        );
+        assert_eq!(
+            step(&mut state, Event::Copied { len: 4 }),
+            [Action::CopyToUser {
+                address: 0x7e00,
+                bytes: vec![0; RUSAGE_SIZE as usize]
+            }]
+        );
+        assert_eq!(
+            step(&mut state, Event::Copied { len: 100 }),
+            [Action::Return(-EFAULT)]
+        );
+        assert!(state.zombies.is_empty());
     }
 }

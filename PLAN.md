@@ -215,12 +215,20 @@ Prove that the MMU's four-level walk over the descriptors the HAL writes to the 
 
 ### Step 6b3b: processes in the core
 
-- **Delivers:** a process table; `clone` in its `fork` and `vfork` forms, copying the address space; exit to a zombie, `wait4`, and reaping; reparenting orphans to `init`; `getpid` and `getppid` per process.
-- **Proofs:** every process except `init` has a living parent; reparenting on exit keeps this true; after `wait4` reaps a child, the child is gone. `wait4` encodes the exit status as Linux does. Every frame has exactly one owner, across processes.
+- **Delivers:** the processes: the running one's memory, descriptors, IDs, and current directory in the kernel's state, as before, and the others' in a list, in the order they stopped running, with the zombies. `clone` in its `fork` and `vfork` forms: the child gets a copy of the memory (step 6b3a), the descriptors, sharing their open files (step 6b2), the IDs, the signal mask, and the current directory; a new action, `Fork`, tells the HAL to copy the frames' contents and the registers. Exit of a process other than init: it becomes a zombie, its descriptors are closed and its frames freed, its children go to init, and the next process runs, which a new action, `Switch`, tells the HAL. `wait4` for any child or one, with `WNOHANG`, writing the status and zeros for the resource usage; it blocks until a child it waits for exits, and the next process runs. The next process is the first, in the list, that is not blocked in `wait4`, or whose child exited; with none, a new action, `Halt`, stops the kernel. `getpid`, `getppid`, and `gettid` report the running process's IDs. Until step 6b4, the HAL stops at `Fork` and `Switch`.
+- **Proofs:**
+  - What the processes keep true (`table_ok`): their IDs are distinct, from 1, below the next; init is alive, and every other process has a living parent, zombies too, which exit keeps true by giving the exiting process's children to init.
+  - Every allocated frame has exactly one owner: the kernel, the running process, or one waiting process; the running process's others' frames are exactly the kernel's and the waiting processes'. Forking, exiting, and switching keep this, and so do the memory syscalls, through `Memory::lemma_shared`.
+  - Every open file's count is the running process's references to it plus the waiting processes', and the waiting processes' descriptors refer to open files.
+  - `clone` gives the child the next ID and exactly the copy above, and returns its ID; `EINVAL` for flags it does not take, `EAGAIN` with 64 processes, `ENOMEM` without frames enough, none changing the processes.
+  - `wait4` collects the first zombie child its `pid` selects, writes its status as Linux encodes it (`code << 8`), and returns its ID; afterwards no process has that ID. `EINVAL` for an unknown option, `ECHILD` with no such child, 0 with `WNOHANG`; otherwise it blocks, and the first process that may run runs, collecting a zombie if it was blocked in `wait4`.
+  - Exit makes the zombie, gives the children to init, frees every frame and closes every descriptor of the exiting process, and runs the first process that may run.
+- **Checks:** unit tests fork and check each page's copy; refuse threads' flags and take `vfork`'s; run out of processes, then of frames; block in `wait4` until the child exits, then collect its status; give an orphan to init; and collect a zombie at once, writing the status and the resource usage. As controls, exit not giving its children to init, exit not freeing its frames, or `wait4` writing the status as `code`, makes Verus reject the code.
+- **Shortcuts:** one process group, so a `pid` of 0 selects any child and one below -1 none, until step 7; no threads; zeros for the resource usage; `vfork` as `fork`. The parent runs on after `fork`: a child runs only when its parent blocks in `wait4` or exits, until preemption in step 6e. That some process can always run when another blocks or exits holds by an argument over the tree of processes, which the proofs do not include; `Halt` covers it.
 
 ### Step 6b4: context switching
 
-- **Delivers:** saving and restoring each process's registers, `TPIDR_EL0`, and floating-point registers; round-robin scheduling when a process blocks or exits.
+- **Delivers:** saving and restoring each process's registers, `TPIDR_EL0`, and floating-point registers; carrying out `Fork`, which copies frames and gives the child the parent's registers, and `Switch`, which changes registers and page tables, for the process the core chose in step 6b3b.
 - **Boot test:** a test program that forks and waits; with `init=/bin/sh -c "echo parent; /bin/echo child; exit 3"` once `execve` exists in step 6c.
 
 ### Step 6c: `execve`
@@ -228,7 +236,11 @@ Prove that the MMU's four-level walk over the descriptors the HAL writes to the 
 - **Delivers:** `execve` replacing a running process's address space with a program from the file tree, with its arguments and environment.
 - **Boot test:** with `init=/bin/sh -c "echo parent; /bin/echo child; exit 3"`, the output contains `parent`, `child`, then `toykernel: init exited with status 3`.
 
-### Step 6d: preemption and the rest
+### Step 6d: the boundary between the HAL and the core
+
+- **Delivers:** fewer core functions the HAL calls, none with a precondition the HAL could break: Verus checks preconditions only at calls inside `verus!` blocks, and the HAL has none. Starting init moves into the core, through `execve`'s path from step 6c, checking at run time what the HAL passes in, including the device tree's layout of memory; accessors such as `PageTables::descriptor` return `Option` instead of requiring bounds; and every core function the HAL must not call becomes visible only inside the core, so that the compiler enforces the boundary.
+
+### Step 6e: preemption and the rest
 
 - **Delivers:** timer preemption; `mprotect`; `rt_sigaction` recording handlers (delivery comes in step 7).
 - **Proofs:** with $N$ runnable processes and a time slice of $q$ ticks, every runnable process runs within $N \cdot q$ ticks.
@@ -270,9 +282,10 @@ Prove that the MMU's four-level walk over the descriptors the HAL writes to the 
 | 6b1: a shared frame allocator | done |
 | 6b2: shared open files | done |
 | 6b3a: copying and freeing an address space | done |
-| 6b3b: processes in the core | not started |
+| 6b3b: processes in the core | done |
 | 6b4: context switching | not started |
 | 6c: `execve` | not started |
-| 6d: preemption and the rest | not started |
+| 6d: the boundary between the HAL and the core | not started |
+| 6e: preemption and the rest | not started |
 | 7: interactive shell | not started |
 | 8: target utilities and differential testing | not started |
