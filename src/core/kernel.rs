@@ -7740,9 +7740,14 @@ proof fn lemma_writev_next(segments: Seq<(u64, u64)>, next: int, done: u64, writ
         writev_ok(segments, next + 1, written),
         0 < segments[next + 1].1,
 {
-    lemma_total_split(segments, next, segments.len() as int);
-    assert(user_range(segments[next + 1].0, segments[next + 1].1));
-    assert(done as int + total(segments, next, segments.len() as int) <= MAX_RW_COUNT);
+    let len = segments.len() as int;
+    lemma_total_split(segments, next, len);
+    let rest = total(segments, next + 1, len);
+    assert(written as int + rest == done as int + total(segments, next, len));
+    assert(written as int + rest <= MAX_RW_COUNT);
+    assert(user_range(segments[next + 1].0, segments[next + 1].1) && segments[next + 1].1 > 0);
+    assert forall|i: int| 0 <= i < len implies user_range(#[trigger] segments[i].0, segments[i].1)
+        && segments[i].1 > 0 by {}
 }
 
 /// A total is never negative.
