@@ -1373,10 +1373,15 @@ pub open spec fn clone_spec(
     }
 }
 
-/// The bytes of the status `wait4` reports for a child that exited with
-/// `code`: the `int` `code << 8`.
-pub open spec fn exit_status(code: u8) -> Seq<u8> {
-    seq![0u8, code, 0u8, 0u8]
+/// The bytes of the status `wait4` reports for a zombie with `status`, as
+/// an `int`.
+pub open spec fn exit_status(status: u16) -> Seq<u8> {
+    seq![(status & 0xff) as u8, (status >> 8u16) as u8, 0u8, 0u8]
+}
+
+/// The wait status of an exit with `code`.
+pub open spec fn exited(code: u8) -> u16 {
+    ((code as u16) << 8u16) as u16
 }
 
 /// Whether `actions` and `pending` report collecting zombie `z` for a
@@ -1392,7 +1397,7 @@ pub open spec fn collected(
     if status != 0 {
         &&& actions.len() == 1
         &&& actions[0] matches Action::CopyToUser { address, bytes } && address == status && bytes@
-            == exit_status(z.code)
+            == exit_status(z.status)
         &&& pending == Pending::WaitStatus { pid: z.pid, rusage }
     } else if rusage != 0 {
         &&& actions.len() == 1
@@ -1470,12 +1475,17 @@ pub open spec fn resumed(
 /// with the low byte of `code`; its children, zombies too, go to init; and
 /// the first process that may run runs, collecting a zombie if it was
 /// blocked in `wait4`.
-pub open spec fn exit_spec(a: KernelState, b: KernelState, code: u8, actions: Seq<Action>) -> bool {
+pub open spec fn exit_spec(
+    a: KernelState,
+    b: KernelState,
+    status: u16,
+    actions: Seq<Action>,
+) -> bool {
     if a.pid() == INIT {
-        actions == seq![Action::Exit(code)] && b == a
+        actions == seq![Action::Exit((status >> 8u16) as u8)] && b == a
     } else {
         let zs = procs::adopt_zombies(a.zombies(), a.pid()).push(
-            Zombie { pid: a.pid(), ppid: a.ppid(), code, pgid: a.job().pgid },
+            Zombie { pid: a.pid(), ppid: a.ppid(), status, pgid: a.job().pgid },
         );
         let rp = procs::adopt_procs(a.procs(), a.pid());
         if forall|k: int|
@@ -2944,8 +2954,8 @@ pub open spec fn syscall_spec(
             }
         }
     } else if number == SYS_EXIT || number == SYS_EXIT_GROUP {
-        // The status is the low byte of the `int` argument.
-        exit_spec(a, b, (args[0] & 0xff) as u8, actions)
+        // The code is the low byte of the `int` argument.
+        exit_spec(a, b, exited((args[0] & 0xff) as u8), actions)
     } else if number == SYS_CLONE {
         clone_spec(a, b, args, actions)
     } else if number == SYS_EXECVE {
@@ -4084,10 +4094,14 @@ fn syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> (actions: Ve
             assert(status & 0xff <= 0xff) by (bit_vector);
         }
         let code = (args[0] & 0xff) as u8;
+        let status = (code as u16) << 8u16;
+        proof {
+            assert(((code as u16) << 8u16) >> 8u16 == code as u16) by (bit_vector);
+        }
         if state.pid == INIT {
             actions.push(Action::Exit(code));
         } else {
-            return exit_process(state, code);
+            return exit_process(state, status);
         }
     } else if number == SYS_CLONE {
         return fork(state, args);
@@ -6088,7 +6102,7 @@ proof fn lemma_table_exit_ids(
     files: Files,
     fs: Fs,
     kernel: ISet<u64>,
-    code: u8,
+    status: u16,
     pgid: u32,
     k: int,
     files1: Files,
@@ -6116,13 +6130,13 @@ proof fn lemma_table_exit_ids(
     ensures
         ({
             let rp = procs::adopt_procs(procs, pid);
-            let zs = procs::adopt_zombies(zombies, pid).push(Zombie { pid, ppid, code, pgid });
+            let zs = procs::adopt_zombies(zombies, pid).push(Zombie { pid, ppid, status, pgid });
             ids_ok(rp[k].pid, rp.remove(k), zs, next_pid)
         }),
 {
     reveal(ids_ok);
     let rp = procs::adopt_procs(procs, pid);
-    let zs = procs::adopt_zombies(zombies, pid).push(Zombie { pid, ppid, code, pgid });
+    let zs = procs::adopt_zombies(zombies, pid).push(Zombie { pid, ppid, status, pgid });
     let procs2 = rp.remove(k);
     let p = procs[k];
     let n = procs.len();
@@ -6138,7 +6152,7 @@ proof fn lemma_table_exit_ids(
     assert forall|l: int| 0 <= l < m + 1 implies #[trigger] zs[l] == if l < m {
         procs::adopted_zombie(zombies[l], pid)
     } else {
-        Zombie { pid, ppid, code, pgid }
+        Zombie { pid, ppid, status, pgid }
     } by {}
     assert(rp[k].pid == p.pid && rp[k].memory == p.memory && rp[k].fds == p.fds);
     // IDs.
@@ -6194,7 +6208,7 @@ proof fn lemma_table_exit_parents(
     files: Files,
     fs: Fs,
     kernel: ISet<u64>,
-    code: u8,
+    status: u16,
     pgid: u32,
     k: int,
     files1: Files,
@@ -6222,14 +6236,14 @@ proof fn lemma_table_exit_parents(
     ensures
         ({
             let rp = procs::adopt_procs(procs, pid);
-            let zs = procs::adopt_zombies(zombies, pid).push(Zombie { pid, ppid, code, pgid });
+            let zs = procs::adopt_zombies(zombies, pid).push(Zombie { pid, ppid, status, pgid });
             parents_ok(rp[k].pid, rp[k].ppid, rp.remove(k), zs)
         }),
 {
     reveal(parents_ok);
     reveal(ids_ok);
     let rp = procs::adopt_procs(procs, pid);
-    let zs = procs::adopt_zombies(zombies, pid).push(Zombie { pid, ppid, code, pgid });
+    let zs = procs::adopt_zombies(zombies, pid).push(Zombie { pid, ppid, status, pgid });
     let procs2 = rp.remove(k);
     let p = procs[k];
     let n = procs.len();
@@ -6245,7 +6259,7 @@ proof fn lemma_table_exit_parents(
     assert forall|l: int| 0 <= l < m + 1 implies #[trigger] zs[l] == if l < m {
         procs::adopted_zombie(zombies[l], pid)
     } else {
-        Zombie { pid, ppid, code, pgid }
+        Zombie { pid, ppid, status, pgid }
     } by {}
     assert(rp[k].pid == p.pid && rp[k].memory == p.memory && rp[k].fds == p.fds);
     // Alive now: the processes that were, but `pid`.
@@ -6326,7 +6340,7 @@ proof fn lemma_table_exit_memory(
     files: Files,
     fs: Fs,
     kernel: ISet<u64>,
-    code: u8,
+    status: u16,
     pgid: u32,
     k: int,
     files1: Files,
@@ -6355,13 +6369,13 @@ proof fn lemma_table_exit_memory(
         procs[k].memory.fits(fb),
         ({
             let rp = procs::adopt_procs(procs, pid);
-            let zs = procs::adopt_zombies(zombies, pid).push(Zombie { pid, ppid, code, pgid });
+            let zs = procs::adopt_zombies(zombies, pid).push(Zombie { pid, ppid, status, pgid });
             memory_ok(rp.remove(k), fb, procs[k].memory, fs, kernel)
         }),
 {
     reveal(memory_ok);
     let rp = procs::adopt_procs(procs, pid);
-    let zs = procs::adopt_zombies(zombies, pid).push(Zombie { pid, ppid, code, pgid });
+    let zs = procs::adopt_zombies(zombies, pid).push(Zombie { pid, ppid, status, pgid });
     let procs2 = rp.remove(k);
     let p = procs[k];
     let n = procs.len();
@@ -6377,7 +6391,7 @@ proof fn lemma_table_exit_memory(
     assert forall|l: int| 0 <= l < m + 1 implies #[trigger] zs[l] == if l < m {
         procs::adopted_zombie(zombies[l], pid)
     } else {
-        Zombie { pid, ppid, code, pgid }
+        Zombie { pid, ppid, status, pgid }
     } by {}
     assert(rp[k].pid == p.pid && rp[k].memory == p.memory && rp[k].fds == p.fds);
     // Frames: the exiting process's are free, and the others fit.
@@ -6468,7 +6482,7 @@ proof fn lemma_table_exit_fds(
     files: Files,
     fs: Fs,
     kernel: ISet<u64>,
-    code: u8,
+    status: u16,
     pgid: u32,
     k: int,
     files1: Files,
@@ -6496,13 +6510,13 @@ proof fn lemma_table_exit_fds(
     ensures
         ({
             let rp = procs::adopt_procs(procs, pid);
-            let zs = procs::adopt_zombies(zombies, pid).push(Zombie { pid, ppid, code, pgid });
+            let zs = procs::adopt_zombies(zombies, pid).push(Zombie { pid, ppid, status, pgid });
             fds_ok(rp.remove(k), files2)
         }),
 {
     reveal(fds_ok);
     let rp = procs::adopt_procs(procs, pid);
-    let zs = procs::adopt_zombies(zombies, pid).push(Zombie { pid, ppid, code, pgid });
+    let zs = procs::adopt_zombies(zombies, pid).push(Zombie { pid, ppid, status, pgid });
     let procs2 = rp.remove(k);
     let p = procs[k];
     let n = procs.len();
@@ -6518,7 +6532,7 @@ proof fn lemma_table_exit_fds(
     assert forall|l: int| 0 <= l < m + 1 implies #[trigger] zs[l] == if l < m {
         procs::adopted_zombie(zombies[l], pid)
     } else {
-        Zombie { pid, ppid, code, pgid }
+        Zombie { pid, ppid, status, pgid }
     } by {}
     assert(rp[k].pid == p.pid && rp[k].memory == p.memory && rp[k].fds == p.fds);
     // Open files: the exiting process's references are gone.
@@ -6576,7 +6590,7 @@ proof fn lemma_table_exit(
     files: Files,
     fs: Fs,
     kernel: ISet<u64>,
-    code: u8,
+    status: u16,
     pgid: u32,
     k: int,
     files1: Files,
@@ -6605,7 +6619,7 @@ proof fn lemma_table_exit(
         procs[k].memory.fits(fb),
         ({
             let rp = procs::adopt_procs(procs, pid);
-            let zs = procs::adopt_zombies(zombies, pid).push(Zombie { pid, ppid, code, pgid });
+            let zs = procs::adopt_zombies(zombies, pid).push(Zombie { pid, ppid, status, pgid });
             table_ok(
                 rp[k].pid,
                 rp[k].ppid,
@@ -6631,7 +6645,7 @@ proof fn lemma_table_exit(
         files,
         fs,
         kernel,
-        code,
+        status,
         pgid,
         k,
         files1,
@@ -6649,7 +6663,7 @@ proof fn lemma_table_exit(
         files,
         fs,
         kernel,
-        code,
+        status,
         pgid,
         k,
         files1,
@@ -6667,7 +6681,7 @@ proof fn lemma_table_exit(
         files,
         fs,
         kernel,
-        code,
+        status,
         pgid,
         k,
         files1,
@@ -6685,7 +6699,7 @@ proof fn lemma_table_exit(
         files,
         fs,
         kernel,
-        code,
+        status,
         pgid,
         k,
         files1,
@@ -6857,11 +6871,11 @@ fn collect(state: &mut KernelState, j: usize, status: u64, rusage: u64) -> (acti
     if status != 0 {
         state.pending = Pending::WaitStatus { pid: z.pid, rusage };
         let mut bytes = Vec::new();
+        bytes.push((z.status & 0xff) as u8);
+        bytes.push((z.status >> 8u16) as u8);
         bytes.push(0u8);
-        bytes.push(z.code);
         bytes.push(0u8);
-        bytes.push(0u8);
-        assert(bytes@ =~= exit_status(z.code));
+        assert(bytes@ =~= exit_status(z.status));
         actions.push(Action::CopyToUser { address: status, bytes });
     } else if rusage != 0 {
         state.pending = Pending::WaitUsage { pid: z.pid };
@@ -7055,7 +7069,7 @@ fn wait4(state: &mut KernelState, args: [u64; 6]) -> (actions: Vec<Action>)
 /// Ends the running process, which is not init, with `code`: it becomes a
 /// zombie, its children go to init, and the first process that may run
 /// runs; with none, halts.
-fn exit_process(state: &mut KernelState, code: u8) -> (actions: Vec<Action>)
+fn exit_process(state: &mut KernelState, status: u16) -> (actions: Vec<Action>)
     requires
         old(state).wf(),
         old(state).pid() != INIT,
@@ -7063,10 +7077,10 @@ fn exit_process(state: &mut KernelState, code: u8) -> (actions: Vec<Action>)
         final(state).wf(),
         same_fs(*old(state), *final(state)),
         final(state).tty() == old(state).tty(),
-        exit_spec(*old(state), *final(state), code, actions@),
+        exit_spec(*old(state), *final(state), status, actions@),
 {
     let mut zs = procs::adopt_zombies_of(state.zombies.as_slice(), state.pid);
-    zs.push(Zombie { pid: state.pid, ppid: state.ppid, code, pgid: state.job.pgid });
+    zs.push(Zombie { pid: state.pid, ppid: state.ppid, status, pgid: state.job.pgid });
     let k = match procs::first_runnable(state.procs.as_slice(), zs.as_slice()) {
         Some(k) => k,
         None => {
@@ -7075,7 +7089,7 @@ fn exit_process(state: &mut KernelState, code: u8) -> (actions: Vec<Action>)
             proof {
                 assert(actions@ =~= seq![Action::Halt]);
                 assert(zs@ =~= procs::adopt_zombies(state.zombies@, state.pid).push(
-                    Zombie { pid: state.pid, ppid: state.ppid, code, pgid: state.job.pgid },
+                    Zombie { pid: state.pid, ppid: state.ppid, status, pgid: state.job.pgid },
                 ));
             }
             return actions;
@@ -7155,7 +7169,7 @@ fn exit_process(state: &mut KernelState, code: u8) -> (actions: Vec<Action>)
             a.files,
             a.fs,
             a.kernel@,
-            code,
+            status,
             a.job.pgid,
             k as int,
             files1,
@@ -7178,7 +7192,7 @@ fn exit_process(state: &mut KernelState, code: u8) -> (actions: Vec<Action>)
     actions.append(&mut rest);
     proof {
         let zs = procs::adopt_zombies(a.zombies@, a.pid).push(
-            Zombie { pid: a.pid, ppid: a.ppid, code, pgid: a.job.pgid },
+            Zombie { pid: a.pid, ppid: a.ppid, status, pgid: a.job.pgid },
         );
         let rps = procs::adopt_procs(a.procs@, a.pid);
         assert(actions@.drop_first() =~= r);
@@ -7191,7 +7205,7 @@ fn exit_process(state: &mut KernelState, code: u8) -> (actions: Vec<Action>)
         assert(resumed(zs, rps[k as int].pid, rps[k as int].wait, *state, actions@.drop_first()));
         let rpa = procs::adopt_procs(a.procs(), a.pid());
         let zsa = procs::adopt_zombies(a.zombies(), a.pid()).push(
-            Zombie { pid: a.pid(), ppid: a.ppid(), code, pgid: a.job().pgid },
+            Zombie { pid: a.pid(), ppid: a.ppid(), status, pgid: a.job().pgid },
         );
         assert(rpa == rps && zsa == zs);
         assert(procs::chosen(a.procs(), zsa, k as int));
