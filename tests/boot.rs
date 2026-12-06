@@ -500,3 +500,20 @@ fn the_timer_preempts_a_busy_process() {
     let parent = output.find("parent\n").expect(&output);
     assert!(child < parent, "{output}");
 }
+
+#[test]
+#[ignore = "needs the kernel image; run `just kernel-boot-test`"]
+fn the_interactive_shell_edits_its_lines() {
+    // An interactive shell edits each line itself: it puts the terminal in
+    // non-canonical mode, and waits for each key with `ppoll`. DEL takes
+    // back the `8`; `X42`, the shell's result, is not in the echo. The
+    // terminal may echo the next line's first bytes anywhere around it, as
+    // they arrive, but not within it: `echo` writes it at once.
+    let output = boot_typed("init=/bin/sh", b"echo X$((6*8\x7f7))\rexit 4\r");
+    assert!(output.contains("X42\n"), "{output:?}");
+    assert!(
+        output.contains("toykernel: init exited with status 4"),
+        "{output:?}"
+    );
+    assert!(!output.contains("unimplemented syscall"), "{output:?}");
+}
