@@ -68,10 +68,10 @@ const ET_EXEC: u16 = 2;
 const EM_AARCH64: u16 = 183;
 
 /// The size of a program header in a 64-bit ELF file.
-const PHENT: u64 = 56;
+pub const PHENT: u64 = 56;
 
 /// The most program headers the kernel reads.
-const MAX_PHNUM: u64 = 64;
+pub const MAX_PHNUM: u64 = 64;
 
 /// The number of the page holding address `a`.
 pub open spec fn page_of(a: u64) -> int {
@@ -117,47 +117,55 @@ fn read_le(file: &[u8], pos: u64, n: u64) -> (r: Option<u64>)
     Some(value)
 }
 
-/// Reads the loadable segments, and where the program headers are, from the
-/// executable `file`.
-pub fn parse(file: &[u8]) -> (r: Result<Executable, Error>)
+/// The size of the ELF header of a 64-bit file.
+pub const HEADER_SIZE: u64 = 64;
+
+/// What the ELF header says: the entry point, and where the program headers
+/// are, `phnum` of them from offset `phoff`, which the file holds if it is
+/// at least `phoff + phnum * PHENT` bytes long.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Header {
+    pub entry: u64,
+    pub phoff: u64,
+    pub phnum: u64,
+}
+
+/// The size of the program headers `h` names.
+pub open spec fn table_size(h: Header) -> int {
+    h.phnum * PHENT
+}
+
+/// Reads the ELF header from `head`, the file's first bytes.
+pub fn parse_header(head: &[u8]) -> (r: Result<Header, Error>)
     ensures
-        r matches Ok(exe) ==> {
-            &&& forall|i: int|
-                0 <= i < exe.segments@.len() ==> segment_ok(
-                    #[trigger] exe.segments@[i],
-                    file@.len() as int,
-                )
-            &&& forall|i: int, j: int|
-                0 <= i < j < exe.segments@.len() ==> end_page(#[trigger] exe.segments@[i])
-                    <= page_of(#[trigger] exe.segments@[j].vaddr)
-        },
+        r matches Ok(h) ==> h.phnum <= MAX_PHNUM && h.phoff <= u64::MAX - MAX_PHNUM * PHENT,
 {
     // e_ident: the magic number, then class 2 (64-bit) and data 1 (little
     // endian).
-    if read_le(file, 0, 4) != Some(0x464c_457f) {
+    if read_le(head, 0, 4) != Some(0x464c_457f) {
         return Err(Error::BadMagic);
     }
-    if read_le(file, 4, 1) != Some(2) || read_le(file, 5, 1) != Some(1) {
+    if read_le(head, 4, 1) != Some(2) || read_le(head, 5, 1) != Some(1) {
         return Err(Error::Unsupported);
     }
-    if read_le(file, 16, 2) != Some(ET_EXEC as u64) || read_le(file, 18, 2) != Some(
+    if read_le(head, 16, 2) != Some(ET_EXEC as u64) || read_le(head, 18, 2) != Some(
         EM_AARCH64 as u64,
     ) {
         return Err(Error::Unsupported);
     }
-    let entry = match read_le(file, 24, 8) {
+    let entry = match read_le(head, 24, 8) {
         Some(entry) => entry,
         None => return Err(Error::Truncated),
     };
-    let phoff = match read_le(file, 32, 8) {
+    let phoff = match read_le(head, 32, 8) {
         Some(phoff) => phoff,
         None => return Err(Error::Truncated),
     };
-    let phentsize = match read_le(file, 54, 2) {
+    let phentsize = match read_le(head, 54, 2) {
         Some(size) => size,
         None => return Err(Error::Truncated),
     };
-    let phnum = match read_le(file, 56, 2) {
+    let phnum = match read_le(head, 56, 2) {
         Some(n) => n,
         None => return Err(Error::Truncated),
     };
@@ -170,6 +178,29 @@ pub fn parse(file: &[u8]) -> (r: Result<Executable, Error>)
     if phoff > u64::MAX - MAX_PHNUM * PHENT {
         return Err(Error::Truncated);
     }
+    Ok(Header { entry, phoff, phnum })
+}
+
+/// Reads the loadable segments from `table`, the program headers `h` names,
+/// of a file of `file_len` bytes.
+pub fn parse_segments(h: Header, table: &[u8], file_len: u64) -> (r: Result<Executable, Error>)
+    requires
+        h.phnum <= MAX_PHNUM,
+        h.phoff <= u64::MAX - MAX_PHNUM * PHENT,
+    ensures
+        r matches Ok(exe) ==> {
+            &&& exe.entry == h.entry
+            &&& forall|i: int|
+                0 <= i < exe.segments@.len() ==> segment_ok(
+                    #[trigger] exe.segments@[i],
+                    file_len as int,
+                )
+            &&& forall|i: int, j: int|
+                0 <= i < j < exe.segments@.len() ==> end_page(#[trigger] exe.segments@[i])
+                    <= page_of(#[trigger] exe.segments@[j].vaddr)
+        },
+{
+    let (entry, phoff, phnum) = (h.entry, h.phoff, h.phnum);
     let mut segments: Vec<Segment> = Vec::new();
     let mut phdr: Option<u64> = None;
     // The first page the next segment may use.
@@ -180,10 +211,7 @@ pub fn parse(file: &[u8]) -> (r: Result<Executable, Error>)
             phnum <= MAX_PHNUM,
             phoff <= u64::MAX - MAX_PHNUM * PHENT,
             forall|k: int|
-                0 <= k < segments@.len() ==> segment_ok(
-                    #[trigger] segments@[k],
-                    file@.len() as int,
-                ),
+                0 <= k < segments@.len() ==> segment_ok(#[trigger] segments@[k], file_len as int),
             forall|k: int|
                 0 <= k < segments@.len() ==> end_page(#[trigger] segments@[k]) <= next_page,
             forall|k: int, l: int|
@@ -192,8 +220,8 @@ pub fn parse(file: &[u8]) -> (r: Result<Executable, Error>)
                 ),
         decreases phnum - i,
     {
-        let header = phoff + i * PHENT;
-        let p_type = match read_le(file, header, 4) {
+        let header = i * PHENT;
+        let p_type = match read_le(table, header, 4) {
             Some(t) => t as u32,
             None => return Err(Error::Truncated),
         };
@@ -201,29 +229,29 @@ pub fn parse(file: &[u8]) -> (r: Result<Executable, Error>)
             return Err(Error::Dynamic);
         }
         if p_type == PT_LOAD {
-            let flags = match read_le(file, header + 4, 4) {
+            let flags = match read_le(table, header + 4, 4) {
                 Some(f) => f as u32,
                 None => return Err(Error::Truncated),
             };
-            let offset = match read_le(file, header + 8, 8) {
+            let offset = match read_le(table, header + 8, 8) {
                 Some(v) => v,
                 None => return Err(Error::Truncated),
             };
-            let vaddr = match read_le(file, header + 16, 8) {
+            let vaddr = match read_le(table, header + 16, 8) {
                 Some(v) => v,
                 None => return Err(Error::Truncated),
             };
-            let filesz = match read_le(file, header + 32, 8) {
+            let filesz = match read_le(table, header + 32, 8) {
                 Some(v) => v,
                 None => return Err(Error::Truncated),
             };
-            let memsz = match read_le(file, header + 40, 8) {
+            let memsz = match read_le(table, header + 40, 8) {
                 Some(v) => v,
                 None => return Err(Error::Truncated),
             };
-            if offset > file.len() as u64 || filesz > file.len() as u64 - offset || filesz > memsz
-                || vaddr > USER_LIMIT || memsz > USER_LIMIT - vaddr || offset % PAGE != vaddr % PAGE
-                || vaddr / PAGE < next_page {
+            if offset > file_len || filesz > file_len - offset || filesz > memsz || vaddr
+                > USER_LIMIT || memsz > USER_LIMIT - vaddr || offset % PAGE != vaddr % PAGE || vaddr
+                / PAGE < next_page {
                 return Err(Error::BadSegment);
             }
             let segment = Segment {
@@ -252,6 +280,61 @@ pub fn parse(file: &[u8]) -> (r: Result<Executable, Error>)
         Some(phdr) => Ok(Executable { entry, phdr, phent: PHENT, phnum, segments }),
         None => Err(Error::NoProgramHeaders),
     }
+}
+
+/// Reads the loadable segments, and where the program headers are, from the
+/// executable `file`.
+pub fn parse(file: &[u8]) -> (r: Result<Executable, Error>)
+    ensures
+        r matches Ok(exe) ==> {
+            &&& forall|i: int|
+                0 <= i < exe.segments@.len() ==> segment_ok(
+                    #[trigger] exe.segments@[i],
+                    file@.len() as int,
+                )
+            &&& forall|i: int, j: int|
+                0 <= i < j < exe.segments@.len() ==> end_page(#[trigger] exe.segments@[i])
+                    <= page_of(#[trigger] exe.segments@[j].vaddr)
+        },
+{
+    let h = match parse_header(file) {
+        Ok(h) => h,
+        Err(e) => return Err(e),
+    };
+    let len = file.len() as u64;
+    let size = h.phnum * PHENT;
+    if h.phoff > len || size > len - h.phoff {
+        return Err(Error::Truncated);
+    }
+    let table = slice_of(file, h.phoff as usize, size as usize);
+    parse_segments(h, table.as_slice(), len)
+}
+
+/// The `len` bytes of `bytes` from `at`.
+fn slice_of(bytes: &[u8], at: usize, len: usize) -> (r: Vec<u8>)
+    requires
+        at + len <= bytes@.len(),
+    ensures
+        r@ == bytes@.subrange(at as int, at + len),
+{
+    let mut r = Vec::new();
+    let n = bytes.len();
+    let mut k = 0;
+    while k < len && at + k < n
+        invariant
+            at + len <= bytes@.len(),
+            n == bytes@.len(),
+            k <= len,
+            r@ == bytes@.subrange(at as int, at + k),
+        decreases len - k,
+    {
+        r.push(bytes[at + k]);
+        k += 1;
+        proof {
+            assert(r@ =~= bytes@.subrange(at as int, at + k));
+        }
+    }
+    r
 }
 
 } // verus!
