@@ -56,6 +56,48 @@ pub struct Memory {
     page_of: Ghost<Map<u64, u64>>,
 }
 
+/// No access: a page `mprotect` keeps mapped, its contents with it, but
+/// that user code may neither read, write, nor run.
+pub const NOACCESS: Flags = Flags {
+    writable: false,
+    executable: false,
+    user: false,
+    device: false,
+};
+
+/// What `mprotect` with access `flags` makes of page `v`, mapped or
+/// reserved in `a`, in `b`: a mapped page keeps its frame, with the access,
+/// or none; a reserved one gets a new frame, one of `fresh`, with the
+/// access, and is reserved no longer; or, without access, stays reserved.
+pub open spec fn protected(
+    a: Memory,
+    b: Memory,
+    v: u64,
+    flags: Option<Flags>,
+    fresh: Seq<u64>,
+) -> bool {
+    match a.translate(v) {
+        Some(m) => {
+            &&& b.translate(v) == Some(
+                Mapping {
+                    frame: m.frame,
+                    flags: match flags {
+                        Some(f) => f,
+                        None => NOACCESS,
+                    },
+                },
+            )
+            &&& flags is Some ==> !b.is_reserved(v)
+            &&& flags is None ==> b.is_reserved(v) == a.is_reserved(v)
+        },
+        None => match flags {
+            Some(f) => b.translate(v) matches Some(m) && m.flags == f && fresh.contains(m.frame)
+                && !b.is_reserved(v),
+            None => b.translate(v) is None && b.is_reserved(v) == a.is_reserved(v),
+        },
+    }
+}
+
 /// The heap's pages: readable and writable by user code, never executable.
 pub const HEAP: Flags = Flags { writable: true, executable: false, user: true, device: false };
 
@@ -760,6 +802,41 @@ impl Memory {
                 ).is_reserved(v),
             !r ==> forall|v: u64| #[trigger] final(self).is_reserved(v) == old(self).is_reserved(v),
     {
+        let kept = match self.released(first, count) {
+            Some(kept) => kept,
+            None => return false,
+        };
+        let ghost end = first + count;
+        self.unmap_range(frames, first, count);
+        let ghost mid = *self;
+        self.reserved = kept;
+        assert forall|v: u64| #[trigger] self.translate(v) == mid.translate(v) by {}
+        assert forall|v: u64| #[trigger]
+            self.is_reserved(v) == (old(self).is_reserved(v) && !(first <= v < end)) by {
+            assert(in_first(kept@, kept@.len() as int, v) == (in_first(
+                old(self).reserved@,
+                old(self).reserved@.len() as int,
+                v,
+            ) && !(first <= v < end)));
+        }
+        true
+    }
+
+    /// The reserved ranges, without the `count` pages from `first`; `None`
+    /// if they would number more than [`MAX_RESERVATIONS`].
+    fn released(&self, first: u64, count: u64) -> (r: Option<Vec<(u64, u64)>>)
+        requires
+            self.wf(),
+            pages_ok(first, count),
+        ensures
+            r matches Some(kept) ==> {
+                &&& kept@.len() <= MAX_RESERVATIONS
+                &&& forall|k: int| 0 <= k < kept@.len() ==> range_ok(#[trigger] kept@[k])
+                &&& forall|v: u64| #[trigger]
+                    in_first(kept@, kept@.len() as int, v) == (self.is_reserved(v) && !(first <= v
+                        < first + count))
+            },
+    {
         // Each reserved range loses the pages in the unmapped one: what is
         // left is a part before it, a part after it, or both.
         let mut kept: Vec<(u64, u64)> = Vec::new();
@@ -768,7 +845,6 @@ impl Memory {
         while i < self.reserved.len()
             invariant
                 self.wf(),
-                self == old(self),
                 i <= self.reserved@.len(),
                 end == first + count,
                 forall|k: int| 0 <= k < kept@.len() ==> range_ok(#[trigger] kept@[k]),
@@ -849,21 +925,437 @@ impl Memory {
             i += 1;
         }
         if kept.len() > MAX_RESERVATIONS {
+            return None;
+        }
+        Some(kept)
+    }
+
+    /// Whether page `v` is reserved, computed.
+    fn reserved(&self, v: u64) -> (r: bool)
+        requires
+            self.wf(),
+        ensures
+            r == self.is_reserved(v),
+    {
+        if v >= MMAP_LIMIT / PAGE {
+            proof {
+                if self.is_reserved(v) {
+                    let k = choose|k: int|
+                        0 <= k < self.reserved@.len() && holds(#[trigger] self.reserved@[k], v);
+                    assert(range_ok(self.reserved@[k]));
+                }
+            }
             return false;
         }
-        self.unmap_range(frames, first, count);
-        let ghost mid = *self;
-        self.reserved = kept;
-        assert forall|v: u64| #[trigger] self.translate(v) == mid.translate(v) by {}
-        assert forall|v: u64| #[trigger]
-            self.is_reserved(v) == (old(self).is_reserved(v) && !(first <= v < end)) by {
-            assert(in_first(kept@, kept@.len() as int, v) == (in_first(
-                old(self).reserved@,
-                old(self).reserved@.len() as int,
-                v,
-            ) && !(first <= v < end)));
+        self.reserved_until(v).is_some()
+    }
+
+    /// Gives mapped page `vpn` the flags `flags`, keeping its frame.
+    #[allow(unused_variables, reason = "the specifications use it, and the normal build erases those")]
+    fn protect_page(&mut self, frames: &FrameAllocator, vpn: u64, flags: Flags)
+        requires
+            old(self).wf(),
+            old(self).fits(*frames),
+            vpn < VPN_LIMIT,
+            old(self).translate(vpn) is Some,
+        ensures
+            final(self).wf(),
+            final(self).fits(*frames),
+            final(self).others(*frames) == old(self).others(*frames),
+            final(self).layout() == old(self).layout(),
+            final(self).brk_value() == old(self).brk_value(),
+            final(self).translate(vpn) == Some(
+                Mapping { frame: old(self).translate(vpn).unwrap().frame, flags },
+            ),
+            forall|v: u64|
+                v < VPN_LIMIT && v != vpn ==> #[trigger] final(self).translate(v) == old(
+                    self,
+                ).translate(v),
+    {
+        let ghost a = *self;
+        let ghost kernel = a.others(*frames);
+        self.tables.protect(vpn, flags);
+        proof {
+            let pages = self.page_of@;
+            assert forall|f: u64| #[trigger] pages.dom().contains(f) implies pages[f] < VPN_LIMIT
+                && (self.tables.translate(pages[f]) matches Some(m) && m.frame == f) by {
+                assert(a.tables.translate(pages[f]) is Some);
+            }
+            assert forall|v: u64|
+                v < VPN_LIMIT && #[trigger] self.tables.translate(
+                    v,
+                ) is Some implies pages.dom().contains(self.tables.translate(v).unwrap().frame)
+                && pages[self.tables.translate(v).unwrap().frame] == v by {
+                assert(a.tables.translate(v) is Some);
+            }
+            assert forall|f: u64| #[trigger]
+                frames.allocated().contains(f) <==> kernel.contains(f) || self.tables.holds_frame(f)
+                    || pages.dom().contains(f) by {}
+            self.lemma_owned(*frames, kernel);
         }
-        true
+    }
+
+    /// Unmaps the pages `vpns`, as when an `mprotect` that mapped them
+    /// fails.
+    fn unmap_pages(&mut self, frames: &mut FrameAllocator, vpns: &[u64])
+        requires
+            old(self).wf(),
+            old(self).fits(*old(frames)),
+            forall|k: int| 0 <= k < vpns@.len() ==> #[trigger] vpns@[k] < VPN_LIMIT,
+        ensures
+            final(self).wf(),
+            final(self).fits(*final(frames)),
+            final(self).others(*final(frames)) == old(self).others(*old(frames)),
+            final(frames).frames() == old(frames).frames(),
+            final(self).layout() == old(self).layout(),
+            final(self).brk_value() == old(self).brk_value(),
+            forall|v: u64| vpns@.contains(v) ==> #[trigger] final(self).translate(v) is None,
+            forall|v: u64|
+                v < VPN_LIMIT && !vpns@.contains(v) ==> #[trigger] final(self).translate(v) == old(
+                    self,
+                ).translate(v),
+    {
+        let mut k = 0;
+        while k < vpns.len()
+            invariant
+                self.wf(),
+                self.fits(*frames),
+                self.others(*frames) == old(self).others(*old(frames)),
+                frames.frames() == old(frames).frames(),
+                self.layout() == old(self).layout(),
+                self.brk_value() == old(self).brk_value(),
+                k <= vpns@.len(),
+                forall|k: int| 0 <= k < vpns@.len() ==> #[trigger] vpns@[k] < VPN_LIMIT,
+                forall|v: u64|
+                    vpns@.take(k as int).contains(v) ==> #[trigger] self.translate(v) is None,
+                forall|v: u64|
+                    v < VPN_LIMIT && !vpns@.take(k as int).contains(v)
+                        ==> #[trigger] self.translate(v) == old(self).translate(v),
+            decreases vpns@.len() - k,
+        {
+            let v = vpns[k];
+            let ghost before = *self;
+            self.unmap_page(frames, v);
+            proof {
+                assert forall|w: u64| #[trigger]
+                    vpns@.take(k + 1).contains(w) <==> vpns@.take(k as int).contains(w) || w
+                        == v by {
+                    if vpns@.take(k + 1).contains(w) {
+                        let i = choose|i: int|
+                            0 <= i < k + 1 && #[trigger] vpns@.take(k + 1)[i] == w;
+                        if i < k {
+                            assert(vpns@.take(k as int)[i] == w);
+                        }
+                    }
+                    if vpns@.take(k as int).contains(w) {
+                        let i = choose|i: int|
+                            0 <= i < k && #[trigger] vpns@.take(k as int)[i] == w;
+                        assert(vpns@.take(k + 1)[i] == w);
+                    }
+                    if w == v {
+                        assert(vpns@.take(k + 1)[k as int] == w);
+                    }
+                }
+            }
+            k += 1;
+        }
+        proof {
+            assert(vpns@.take(vpns@.len() as int) =~= vpns@);
+        }
+    }
+
+    /// `mprotect`: gives the `count` pages from `first` the access `flags`,
+    /// or none. A mapped page keeps its frame, and its contents: without
+    /// access, user code cannot reach it. A reserved page gets a new frame
+    /// and is reserved no longer, unless without access. Returns the frames
+    /// it mapped, which the HAL must zero. `None`, changing nothing, if a
+    /// page is neither mapped nor reserved, or no frame, or no room for the
+    /// reserved ranges, is left.
+    pub(in crate::core) fn mprotect(
+        &mut self,
+        frames: &mut FrameAllocator,
+        first: u64,
+        count: u64,
+        flags: Option<Flags>,
+    ) -> (r: Option<Vec<u64>>)
+        requires
+            old(self).wf(),
+            old(self).fits(*old(frames)),
+            pages_ok(first, count),
+        ensures
+            final(self).wf(),
+            final(self).fits(*final(frames)),
+            final(self).others(*final(frames)) == old(self).others(*old(frames)),
+            final(frames).frames() == old(frames).frames(),
+            final(self).brk_value() == old(self).brk_value(),
+            (exists|v: u64|
+                first <= v < first + count && #[trigger] old(self).translate(v) is None && !old(
+                    self,
+                ).is_reserved(v)) ==> r is None,
+            r is None ==> forall|v: u64|
+                v < VPN_LIMIT ==> #[trigger] final(self).translate(v) == old(self).translate(v),
+            r is None ==> forall|v: u64| #[trigger]
+                final(self).is_reserved(v) == old(self).is_reserved(v),
+            r matches Some(fresh) ==> {
+                &&& forall|v: u64|
+                    first <= v < first + count ==> #[trigger] protected(
+                        *old(self),
+                        *final(self),
+                        v,
+                        flags,
+                        fresh@,
+                    )
+                &&& forall|v: u64|
+                    v < VPN_LIMIT && !(first <= v < first + count)
+                        ==> #[trigger] final(self).translate(v) == old(self).translate(v)
+                &&& forall|v: u64|
+                    !(first <= v < first + count) ==> #[trigger] final(self).is_reserved(v) == old(
+                        self,
+                    ).is_reserved(v)
+            },
+    {
+        let end = first + count;
+        // Every page must be mapped or reserved.
+        let mut v = first;
+        while v < end
+            invariant
+                self.wf(),
+                self == old(self),
+                *frames == *old(frames),
+                self.fits(*frames),
+                pages_ok(first, count),
+                end == first + count,
+                first <= v <= end,
+                forall|w: u64|
+                    first <= w < v ==> #[trigger] self.translate(w) is Some || self.is_reserved(w),
+            decreases end - v,
+        {
+            if self.tables().lookup(v).is_none() && !self.reserved(v) {
+                return None;
+            }
+            v += 1;
+        }
+        let ghost a = *self;
+        let ghost fa = *frames;
+        let mut fresh: Vec<u64> = Vec::new();
+        match flags {
+            None => {
+                // Each mapped page keeps its frame, without access.
+                let mut v = first;
+                while v < end
+                    invariant
+                        self.wf(),
+                        self.fits(*frames),
+                        self.others(*frames) == a.others(fa),
+                        a == *old(self),
+                        fa == *old(frames),
+                        *frames == fa,
+                        self.layout() == a.layout(),
+                        self.brk_value() == a.brk_value(),
+                        pages_ok(first, count),
+                        end == first + count,
+                        first <= v <= end,
+                        forall|w: u64|
+                            first <= w < v ==> #[trigger] self.translate(w) == match a.translate(
+                                w,
+                            ) {
+                                Some(m) => Some(Mapping { frame: m.frame, flags: NOACCESS }),
+                                None => None,
+                            },
+                        forall|w: u64|
+                            w < VPN_LIMIT && !(first <= w < v) ==> #[trigger] self.translate(w)
+                                == a.translate(w),
+                    decreases end - v,
+                {
+                    if self.tables().lookup(v).is_some() {
+                        self.protect_page(frames, v, NOACCESS);
+                    }
+                    v += 1;
+                }
+                proof {
+                    assert forall|w: u64| #[trigger] self.is_reserved(w) == a.is_reserved(w) by {}
+                    assert forall|w: u64| first <= w < end implies #[trigger] protected(
+                        a,
+                        *self,
+                        w,
+                        flags,
+                        fresh@,
+                    ) by {}
+                }
+                Some(fresh)
+            },
+            Some(f) => {
+                // Each reserved page gets a frame; the reservations go; then
+                // every page gets the access.
+                let mut newly: Vec<u64> = Vec::new();
+                let mut v = first;
+                while v < end
+                    invariant
+                        self.wf(),
+                        self.fits(*frames),
+                        self.others(*frames) == a.others(fa),
+                        a == *old(self),
+                        fa == *old(frames),
+                        frames.frames() == fa.frames(),
+                        self.layout() == a.layout(),
+                        self.brk_value() == a.brk_value(),
+                        pages_ok(first, count),
+                        end == first + count,
+                        first <= v <= end,
+                        forall|w: u64|
+                            first <= w < end ==> #[trigger] a.translate(w) is Some || a.is_reserved(
+                                w,
+                            ),
+                        forall|w: u64|
+                            first <= w < v ==> #[trigger] self.translate(w) is Some && (a.translate(
+                                w,
+                            ) is Some ==> self.translate(w) == a.translate(w)) && (a.translate(
+                                w,
+                            ) is None ==> newly@.contains(w) && fresh@.contains(
+                                self.translate(w).unwrap().frame,
+                            )),
+                        forall|w: u64|
+                            w < VPN_LIMIT && !(first <= w < v) ==> #[trigger] self.translate(w)
+                                == a.translate(w),
+                        forall|k: int|
+                            0 <= k < newly@.len() ==> first <= #[trigger] newly@[k] < v
+                                && a.translate(newly@[k]) is None,
+                    decreases end - v,
+                {
+                    if self.tables().lookup(v).is_none() {
+                        let ghost before = *self;
+                        let ghost prior_newly = newly@;
+                        let ghost prior_fresh = fresh@;
+                        match self.map_page(frames, v, f) {
+                            Some(frame) => {
+                                newly.push(v);
+                                fresh.push(frame);
+                                proof {
+                                    assert forall|w: u64|
+                                        first <= w < v + 1 implies #[trigger] self.translate(
+                                        w,
+                                    ) is Some && (a.translate(w) is Some ==> self.translate(w)
+                                        == a.translate(w)) && (a.translate(w) is None
+                                        ==> newly@.contains(w) && fresh@.contains(
+                                        self.translate(w).unwrap().frame,
+                                    )) by {
+                                        if w < v {
+                                            if a.translate(w) is None {
+                                                let i = choose|i: int|
+                                                    0 <= i < prior_newly.len()
+                                                        && #[trigger] prior_newly[i] == w;
+                                                assert(newly@[i] == w);
+                                                let j = choose|j: int|
+                                                    0 <= j < prior_fresh.len()
+                                                        && #[trigger] prior_fresh[j]
+                                                        == before.translate(w).unwrap().frame;
+                                                assert(fresh@[j] == prior_fresh[j]);
+                                            }
+                                        } else {
+                                            assert(newly@[newly@.len() - 1] == w);
+                                            assert(fresh@[fresh@.len() - 1] == frame);
+                                        }
+                                    }
+                                    assert forall|k: int| 0 <= k < newly@.len() implies first
+                                        <= #[trigger] newly@[k] < v + 1 && a.translate(
+                                        newly@[k],
+                                    ) is None by {
+                                        if k < prior_newly.len() {
+                                            assert(newly@[k] == prior_newly[k]);
+                                        }
+                                    }
+                                }
+                            },
+                            None => {
+                                self.unmap_pages(frames, newly.as_slice());
+                                proof {
+                                    assert forall|w: u64|
+                                        w < VPN_LIMIT implies #[trigger] self.translate(w)
+                                        == a.translate(w) && self.is_reserved(w) == a.is_reserved(
+                                        w,
+                                    ) by {
+                                        if newly@.contains(w) {
+                                            let k = choose|k: int|
+                                                0 <= k < newly@.len() && #[trigger] newly@[k] == w;
+                                            assert(a.translate(newly@[k]) is None);
+                                        }
+                                    }
+                                }
+                                return None;
+                            },
+                        }
+                    }
+                    v += 1;
+                }
+                let kept = match self.released(first, count) {
+                    Some(kept) => kept,
+                    None => {
+                        self.unmap_pages(frames, newly.as_slice());
+                        proof {
+                            assert forall|w: u64| w < VPN_LIMIT implies #[trigger] self.translate(w)
+                                == a.translate(w) && self.is_reserved(w) == a.is_reserved(w) by {
+                                if newly@.contains(w) {
+                                    let k = choose|k: int|
+                                        0 <= k < newly@.len() && #[trigger] newly@[k] == w;
+                                    assert(a.translate(newly@[k]) is None);
+                                }
+                            }
+                        }
+                        return None;
+                    },
+                };
+                let ghost mapped = *self;
+                self.reserved = kept;
+                proof {
+                    assert forall|w: u64| #[trigger] self.translate(w) == mapped.translate(w) by {}
+                    assert(self.fits(*frames));
+                }
+                let ghost before = *self;
+                let mut v = first;
+                while v < end
+                    invariant
+                        self.wf(),
+                        self.fits(*frames),
+                        self.others(*frames) == a.others(fa),
+                        a == *old(self),
+                        fa == *old(frames),
+                        frames.frames() == fa.frames(),
+                        self.layout() == before.layout(),
+                        self.brk_value() == a.brk_value(),
+                        pages_ok(first, count),
+                        end == first + count,
+                        first <= v <= end,
+                        forall|w: u64| first <= w < end ==> #[trigger] before.translate(w) is Some,
+                        forall|w: u64|
+                            first <= w < v ==> #[trigger] self.translate(w) == Some(
+                                Mapping { frame: before.translate(w).unwrap().frame, flags: f },
+                            ),
+                        forall|w: u64|
+                            w < VPN_LIMIT && !(first <= w < v) ==> #[trigger] self.translate(w)
+                                == before.translate(w),
+                    decreases end - v,
+                {
+                    self.protect_page(frames, v, f);
+                    v += 1;
+                }
+                proof {
+                    assert forall|w: u64| #[trigger]
+                        self.is_reserved(w) == (a.is_reserved(w) && !(first <= w < end)) by {
+                        assert(self.layout() == before.layout());
+                    }
+                    assert forall|w: u64| first <= w < end implies #[trigger] protected(
+                        a,
+                        *self,
+                        w,
+                        flags,
+                        fresh@,
+                    ) by {
+                        assert(mapped.translate(w) == before.translate(w));
+                    }
+                }
+                Some(fresh)
+            },
+        }
     }
 
     /// `brk`: moves the program break to `addr`, mapping or unmapping the
@@ -1118,6 +1610,7 @@ impl Memory {
             vpn < MMAP_LIMIT / PAGE,
         ensures
             r matches Some(end) ==> end > vpn,
+            r is Some ==> self.is_reserved(vpn),
             r is None ==> !self.is_reserved(vpn),
     {
         let mut i: usize = 0;
@@ -1130,6 +1623,7 @@ impl Memory {
         {
             let (start, len) = self.reserved[i];
             if start <= vpn && vpn - start < len {
+                assert(holds(self.reserved@[i as int], vpn));
                 assert(MMAP_LIMIT / PAGE < u64::MAX) by (compute);
                 return Some(
                     if len <= u64::MAX - start {
@@ -1431,5 +1925,26 @@ mod tests {
         }
         memory.release(&mut frames);
         assert_eq!(free_count(&mut frames), before);
+    }
+
+    #[test]
+    fn mprotect_opens_exactly_the_reserved_pages_it_covers() {
+        let mut frames = FrameAllocator::new(100, 40);
+        let mut memory = Memory::new(&mut frames, 0x40_1000).unwrap();
+        let (address, _) = memory.mmap(&mut frames, 3, None).unwrap();
+        let first = address / PAGE;
+        assert!((first..first + 3).all(|v| memory.reserved(v)));
+        let fresh = memory
+            .mprotect(&mut frames, first, 2, Some(USER_DATA))
+            .unwrap();
+        assert_eq!(fresh.len(), 2);
+        assert!(!memory.reserved(first) && !memory.reserved(first + 1));
+        // The neighbour it did not cover stays reserved; without access, it
+        // stays so, and unmapped.
+        assert!(memory.reserved(first + 2));
+        let fresh = memory.mprotect(&mut frames, first + 2, 1, None).unwrap();
+        assert!(fresh.is_empty());
+        assert!(memory.reserved(first + 2));
+        assert_eq!(memory.tables().lookup(first + 2), None);
     }
 }

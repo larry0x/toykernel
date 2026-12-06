@@ -479,7 +479,7 @@ spec fn page_set(a: PageTables, b: PageTables, t: int, k: int, m: Mapping) -> bo
     &&& 0 <= t < a.len()
     &&& 0 <= k < 512
     &&& a.levels@[t] == 3
-    &&& a.entry(t, k) == Entry::Empty
+    &&& (a.entry(t, k) is Empty || a.entry(t, k) is Page)
     &&& b.entry(t, k) == Entry::Page(m)
     &&& forall|u: int, i: int|
         0 <= u < a.len() && 0 <= i < 512 && !(u == t && i == k) ==> #[trigger] b.entry(u, i)
@@ -863,6 +863,94 @@ impl PageTables {
             r == self.frame(t as int),
     {
         self.frames[t]
+    }
+
+    /// Gives page `vpn`, if it is mapped, the flags `flags`, keeping its
+    /// frame; returns whether it was mapped.
+    pub(in crate::core) fn protect(&mut self, vpn: u64, flags: Flags) -> (r: bool)
+        requires
+            old(self).wf(),
+            vpn < VPN_LIMIT,
+        ensures
+            final(self).wf(),
+            forall|f: u64| final(self).holds_frame(f) == old(self).holds_frame(f),
+            r == old(self).translate(vpn) is Some,
+            final(self).translate(vpn) == match old(self).translate(vpn) {
+                Some(m) => Some(Mapping { frame: m.frame, flags }),
+                None => None,
+            },
+            forall|v: u64|
+                v < VPN_LIMIT && v != vpn ==> #[trigger] final(self).translate(v) == old(
+                    self,
+                ).translate(v),
+    {
+        let mut t: usize = 0;
+        let mut level: usize = 0;
+        while level < 3
+            invariant
+                self.wf(),
+                self == old(self),
+                vpn < VPN_LIMIT,
+                level <= 3,
+                self.reach(vpn, level as int) == Some(t as int),
+            decreases 3 - level,
+        {
+            let k = index_of(vpn, level);
+            proof {
+                self.lemma_reach(vpn, level as int);
+                lemma_slot(t as int, k as int, self.len());
+            }
+            let _ = self.entries.len();
+            match self.entries[t * ENTRIES + k] {
+                Entry::Table(j) => t = j,
+                _ => {
+                    proof {
+                        self.lemma_reach_stops(vpn, level as int + 1, 3);
+                    }
+                    return false;
+                },
+            }
+            level += 1;
+        }
+        let k = index_of(vpn, 3);
+        proof {
+            self.lemma_reach(vpn, 3);
+            lemma_slot(t as int, k as int, self.len());
+        }
+        let _ = self.entries.len();
+        let m = match self.entries[t * ENTRIES + k] {
+            Entry::Page(m) => m,
+            _ => return false,
+        };
+        let ghost a = *self;
+        let new = Mapping { frame: m.frame, flags };
+        self.entries.set(t * ENTRIES + k, Entry::Page(new));
+        proof {
+            let b = *self;
+            assert forall|u: int, j: int|
+                0 <= u < a.len() && 0 <= j < 512 && !(u == t && j == k) implies #[trigger] b.entry(
+                u,
+                j,
+            ) == a.entry(u, j) by {
+                lemma_slot(u, j, a.len());
+                if u * 512 + j == t * 512 + k {
+                    lemma_slot_unique(u, j, t as int, k as int);
+                }
+            }
+            assert(a.entry_ok(t as int, k as int));
+            assert forall|u: int, j: int|
+                0 <= u < b.len() && 0 <= j < 512 implies #[trigger] b.entry_ok(u, j) by {
+                if !(u == t && j == k) {
+                    assert(a.entry_ok(u, j));
+                }
+            }
+            lemma_set_translate(a, b, t as int, k as int, new, vpn, vpn);
+            assert forall|v: u64| v < VPN_LIMIT && v != vpn implies #[trigger] b.translate(v)
+                == a.translate(v) by {
+                lemma_set_translate(a, b, t as int, k as int, new, vpn, v);
+            }
+        }
+        true
     }
 
     /// Unmaps virtual page `vpn`, and returns what it mapped to, if
