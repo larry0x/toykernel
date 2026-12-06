@@ -236,8 +236,16 @@ Prove that the MMU's four-level walk over the descriptors the HAL writes to the 
 
 ### Step 6c: `execve`
 
-- **Delivers:** `execve` replacing a running process's address space with a program from the file tree, with its arguments and environment.
-- **Boot test:** with `init=/bin/sh -c "echo parent; /bin/echo child; exit 3"`, the output contains `parent`, `child`, then `toykernel: init exited with status 3`.
+- **Delivers:** `execve` replacing a running process's address space with a program from the file tree, with its arguments and environment. The core copies in the path, then each list's pointers and strings, a page at a time, within Linux's limit of 128 KiB per string and the kernel's of 128 KiB in all and 256 strings per list; finds the file as init's is found; reads its ELF header and program headers through a new action, `ReadFile`, since the initramfs stays in the HAL; builds the new memory and its stack; and, with nothing left to fail, replaces the memory, frees the old one's frames, and closes the descriptors marked close-on-exec. New actions tell the HAL to load each page from the file (`LoadPage`), write the stack into its frames (`WriteFrame`), and start the program (`Exec`), with every register 0 but the stack pointer and the program counter, under the new page tables. `elf::parse` splits into `parse_header` and `parse_segments`, which work from the header and the program headers alone.
+- **Proofs:**
+  - Each event of an `execve` asks for more bytes, or ends it with an error and the process as it was: `EFAULT`, `ENAMETOOLONG`, or `ENOENT` for the path; the errors of finding an executable file (`ENOENT`, `EACCES`, `ENOTDIR`, `ENAMETOOLONG`, `ELOOP`); `EFAULT` or `E2BIG` for the lists; `ENOEXEC` for a file that is not a static aarch64 executable; `ENOMEM` without frames enough.
+  - Once it starts the program, every `LoadPage` and `WriteFrame` writes only a frame of the new memory, within the frame, and reads only within the program's file; the stack pointer is in the stack; the descriptors are those close-on-exec leaves; the IDs, the signal mask, the current directory, and the other processes are as they were.
+  - Replacing the memory keeps what step 6b3b proves of the processes (`lemma_table_exec`): the new memory's frames were free, the old one's are freed, and every allocated frame still has exactly one owner.
+  - `parse_header` and `parse_segments` keep what `parse` proved of each segment.
+- **Boot test:** with `init=/bin/sh -c "echo parent; /bin/echo child; exit 3"`, the output contains `parent`, `child`, then `toykernel: init exited with status 3`: the shell forks for `/bin/echo`, which is not its last command, and the child calls `execve`.
+- **Checks:** unit tests refuse paths as Linux does, load a program and its stack, closing a descriptor marked close-on-exec, and refuse a file that is not ELF, an argument too long, and a fault inside an argument. As controls, not closing the descriptors marked close-on-exec, or writing the stack through the old memory, makes Verus reject the code, and so does loading a page from one byte past where it should; and the HAL starting the program under the old page tables makes the boot test fail.
+- **Limits:** the proofs say that the bytes loaded come from within the program's file, not which ones: a page loaded from the file's start instead of its segment's offset would pass. The order of errors differs from Linux's when several lists are wrong at once: the kernel copies the arguments, then the variables, where Linux counts both lists before copying either.
+- **Shortcuts:** no dynamic linking, which gives `ENOEXEC`; fixed bytes for `AT_RANDOM`; and no `#!` scripts.
 
 ### Step 6d: the boundary between the HAL and the core
 
@@ -287,7 +295,7 @@ Prove that the MMU's four-level walk over the descriptors the HAL writes to the 
 | 6b3a: copying and freeing an address space | done |
 | 6b3b: processes in the core | done |
 | 6b4: context switching | done |
-| 6c: `execve` | not started |
+| 6c: `execve` | done |
 | 6d: the boundary between the HAL and the core | not started |
 | 6e: preemption and the rest | not started |
 | 7: interactive shell | not started |
