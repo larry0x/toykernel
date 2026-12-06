@@ -31,6 +31,26 @@ pub struct WaitFor {
     pub rusage: u64,
 }
 
+/// A signal's action, as `rt_sigaction` reads and writes it: the handler,
+/// `SIG_DFL` (0), `SIG_IGN` (1), or an address; the flags; the address
+/// the handler returns through; and the signals blocked while it runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SigAction {
+    pub handler: u64,
+    pub flags: u64,
+    pub restorer: u64,
+    pub mask: u64,
+}
+
+/// A process's actions, one for each of signals 1 to 64.
+pub type SigActions = [SigAction; 64];
+
+/// The default action, `SIG_DFL`, which every signal starts with.
+pub const SIG_DFL: SigAction = SigAction { handler: 0, flags: 0, restorer: 0, mask: 0 };
+
+/// The handler that ignores a signal.
+pub const SIG_IGN: u64 = 1;
+
 /// A process that is not running: ready to run, or blocked in `wait4` if
 /// `wait` says so.
 pub struct Proc {
@@ -45,6 +65,7 @@ pub struct Proc {
     pub memory: Memory,
     pub fds: Fds,
     pub cwd: usize,
+    pub sigactions: SigActions,
 }
 
 /// A process that exited with status `code`, which its parent has not
@@ -141,6 +162,7 @@ pub open spec fn adopted(p: Proc, pid: u32) -> Proc {
             memory: p.memory,
             fds: p.fds,
             cwd: p.cwd,
+            sigactions: p.sigactions,
         }
     } else {
         p
@@ -400,6 +422,7 @@ pub(in crate::core) fn adopt(procs: &mut Vec<Proc>, pid: u32)
                 memory: p.memory,
                 fds: p.fds,
                 cwd: p.cwd,
+                sigactions: p.sigactions,
             };
             procs.insert(k, q);
         }

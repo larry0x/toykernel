@@ -224,7 +224,7 @@ Prove that the MMU's four-level walk over the descriptors the HAL writes to the 
   - `wait4` collects the first zombie child its `pid` selects, writes its status as Linux encodes it (`code << 8`), and returns its ID; afterwards no process has that ID. `EINVAL` for an unknown option, `ECHILD` with no such child, 0 with `WNOHANG`; otherwise it blocks, and the first process that may run runs, collecting a zombie if it was blocked in `wait4`.
   - Exit makes the zombie, gives the children to init, frees every frame and closes every descriptor of the exiting process, and runs the first process that may run.
 - **Checks:** unit tests fork and check each page's copy; refuse threads' flags and take `vfork`'s; run out of processes, then of frames; block in `wait4` until the child exits, then collect its status; give an orphan to init; and collect a zombie at once, writing the status and the resource usage. As controls, exit not giving its children to init, exit not freeing its frames, or `wait4` writing the status as `code`, makes Verus reject the code.
-- **Shortcuts:** one process group, so a `pid` of 0 selects any child and one below -1 none, until step 7; no threads; zeros for the resource usage; `vfork` as `fork`. The parent runs on after `fork`: a child runs only when its parent blocks in `wait4` or exits, until preemption in step 6e. That some process can always run when another blocks or exits holds by an argument over the tree of processes, which the proofs do not include; `Halt` covers it.
+- **Shortcuts:** one process group, so a `pid` of 0 selects any child and one below -1 none, until step 7; no threads; zeros for the resource usage; `vfork` as `fork`. The parent runs on after `fork`: a child runs only when its parent blocks in `wait4` or exits, until preemption in step 6e3. That some process can always run when another blocks or exits holds by an argument over the tree of processes, which the proofs do not include; `Halt` covers it.
 
 ### Step 6b4: context switching
 
@@ -253,9 +253,23 @@ Prove that the MMU's four-level walk over the descriptors the HAL writes to the 
 - **Proofs:** `boot`, `start_init`, and `start_builtin` keep the kernel's invariant, which the rest of the core's proofs rely on; `start_builtin` replaces the memory as `execve` does (`lemma_table_exec`). `FrameAllocator::below` tells whether every frame is below a limit, and `kernel_tables` builds the tables only for a layout that meets what step 1 proves them under.
 - **Checks:** unit tests refuse frame numbers that wrap around, check a limit on an empty range, refuse a layout whose regions overlap, refuse a bad archive, refuse in `start_init` what `execve` refuses, and load the built-in program. The boot tests of steps 0 to 6c still pass, starting init through the core. As a control, a HAL call to a core-only function, `PageTables::table_frame`, does not compile. The specification of `FrameAllocator::below` caught a bug before any test ran: it answered that an empty range has a frame past the limit.
 
-### Step 6e: preemption and the rest
+### Step 6e1: signal actions
 
-- **Delivers:** timer preemption; `mprotect`; `rt_sigaction` recording handlers (delivery comes in step 7).
+- **Delivers:** each process's signal actions, for signals 1 to 64, in the kernel's state for the running process and with each waiting one; `rt_sigaction`, which reads a new action and writes the old one, in aarch64's `struct sigaction` of 32 bytes; `fork` copies the actions, and `execve` resets them as Linux's `flush_signal_handlers` does. No signal is delivered yet: step 7 does that.
+- **Proofs:**
+  - `rt_sigaction` checks as Linux does, in Linux's order: `EINVAL` for a set size other than 8, `EFAULT` for a new action it cannot read, then `EINVAL` for a signal outside 1 to 64, or for changing `SIGKILL`'s or `SIGSTOP`'s action. The new action is the one read, its mask without `SIGKILL` and `SIGSTOP`; the old one is written as it was, `EFAULT` if it cannot be, the new one kept, as Linux keeps it.
+  - `fork` gives the child the parent's actions; a switch keeps each process's own.
+  - After `execve`, a signal that was ignored stays ignored, and any other gets the default action; every flag, restorer, and mask is cleared.
+- **Boot test:** with `init=/bin/sh -c "echo parent; /bin/echo child; exit 3"`, the output reports no unimplemented syscall: the shell's `rt_sigaction` calls were its last.
+- **Checks:** unit tests check `rt_sigaction`'s errors in order, set and read back an action, refuse `SIGKILL`'s, copy the actions on `fork`, and reset them on `execve`. As controls, `execve` keeping the actions, `rt_sigaction` keeping `SIGKILL` and `SIGSTOP` in a mask, or `fork` giving the child the default actions, makes Verus reject the code.
+
+### Step 6e2: `mprotect`
+
+- **Delivers:** `mprotect`, changing the access of mapped pages, and opening pages an `mmap` without access reserved.
+
+### Step 6e3: preemption
+
+- **Delivers:** timer preemption: the timer interrupts user code, and the core switches to the next process that may run, round robin.
 - **Proofs:** with $N$ runnable processes and a time slice of $q$ ticks, every runnable process runs within $N \cdot q$ ticks.
 - **Boot test:** with `init=/bin/sh -c "sleep 1; echo done"`, `done` appears no earlier than 1 second after boot.
 
@@ -299,6 +313,8 @@ Prove that the MMU's four-level walk over the descriptors the HAL writes to the 
 | 6b4: context switching | done |
 | 6c: `execve` | done |
 | 6d: the boundary between the HAL and the core | done |
-| 6e: preemption and the rest | not started |
+| 6e1: signal actions | done |
+| 6e2: `mprotect` | not started |
+| 6e3: preemption | not started |
 | 7: interactive shell | not started |
 | 8: target utilities and differential testing | not started |
