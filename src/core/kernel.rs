@@ -7537,30 +7537,34 @@ fn resume(state: &mut KernelState, wait: Option<WaitFor>) -> (actions: Vec<Actio
     }
 }
 
-/// Blocks the running process in `wait4` on `w`, and runs the first process
-/// that may run; with none, halts.
-fn block(state: &mut KernelState, w: Option<WaitFor>) -> (actions: Vec<Action>)
+/// Whether `b` is `a` once process `k`, which is not running, runs in place
+/// of the running process, which waits on `w`, last among the others.
+pub open spec fn switched(a: KernelState, b: KernelState, k: int, w: Option<WaitFor>) -> bool {
+    let o = b.procs().last();
+    &&& runs(b, a.procs()[k])
+    &&& b.procs().len() == a.procs().len() && b.procs().drop_last() == a.procs().remove(k)
+    &&& o.pid == a.pid() && o.ppid == a.ppid() && o.wait == w
+    &&& (o.uid, o.euid, o.gid, o.egid) == a.ids() && o.blocked == a.blocked()
+    &&& o.memory == a.memory() && o.cwd == a.cwd() && o.sigactions@ == a.sigactions()
+    &&& o.job == a.job() && o.signals == a.signals()
+    &&& forall|d: int| 0 <= d < MAX_FDS ==> #[trigger] o.fds.fd(d) == a.files().fd(d)
+    &&& b.zombies() == a.zombies() && b.next_pid() == a.next_pid() && b.ctty() == a.ctty()
+    &&& b.pending() == Pending::Nothing && b.ticks() == 0
+}
+
+/// Runs process `k` in place of the running process, which waits on `w`,
+/// as [`switched`] says; returns process `k`'s ID, and what it waits on.
+fn switch_to(state: &mut KernelState, k: usize, w: Option<WaitFor>) -> (r: (u32, Option<WaitFor>))
     requires
         old(state).wf(),
+        k < old(state).procs().len(),
     ensures
         final(state).wf(),
         same_fs(*old(state), *final(state)),
         final(state).tty() == old(state).tty(),
-        block_spec(*old(state), *final(state), w, actions@),
-        !(forall|k: int|
-            0 <= k < old(state).procs().len() ==> !procs::runnable(
-                #[trigger] old(state).procs()[k],
-                old(state).zombies(),
-            )) ==> final(state).ticks() == 0,
+        switched(*old(state), *final(state), k as int, w),
+        r.0 == old(state).procs()[k as int].pid && r.1 == old(state).procs()[k as int].wait,
 {
-    let k = match procs::first_runnable(state.procs.as_slice(), state.zombies.as_slice()) {
-        Some(k) => k,
-        None => {
-            let mut actions = Vec::new();
-            actions.push(Action::Halt);
-            return actions;
-        },
-    };
     let ghost a = *state;
     proof {
         lemma_table_stored(
@@ -7651,6 +7655,36 @@ fn block(state: &mut KernelState, w: Option<WaitFor>) -> (actions: Vec<Action>)
             == a.files.file(i) by {}
         assert(file::files_ok(state.fs, state.files));
     }
+    (pid, wait)
+}
+
+/// Blocks the running process in `wait4` on `w`, and runs the first process
+/// that may run; with none, halts.
+fn block(state: &mut KernelState, w: Option<WaitFor>) -> (actions: Vec<Action>)
+    requires
+        old(state).wf(),
+    ensures
+        final(state).wf(),
+        same_fs(*old(state), *final(state)),
+        final(state).tty() == old(state).tty(),
+        block_spec(*old(state), *final(state), w, actions@),
+        !(forall|k: int|
+            0 <= k < old(state).procs().len() ==> !procs::runnable(
+                #[trigger] old(state).procs()[k],
+                old(state).zombies(),
+            )) ==> final(state).ticks() == 0,
+{
+    let k = match procs::first_runnable(state.procs.as_slice(), state.zombies.as_slice()) {
+        Some(k) => k,
+        None => {
+            let mut actions = Vec::new();
+            actions.push(Action::Halt);
+            return actions;
+        },
+    };
+    let ghost a = *state;
+    let ghost p = a.procs@[k as int];
+    let (pid, wait) = switch_to(state, k, w);
     let mut actions = Vec::new();
     actions.push(Action::Switch { pid, save: true });
     let ghost mid = *state;
