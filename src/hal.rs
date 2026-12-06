@@ -9,15 +9,10 @@ mod uart;
 
 use crate::core::{
     addr::PAGE_SIZE,
-    cmdline, dtb, elf,
+    cmdline, dtb,
     frames::FrameAllocator,
-    fs::{Fs, ROOT},
     kernel::{self, Action, Event, KernelState, Sink},
-    memory::Memory,
     paging::{self, ENTRIES, KernelLayout, PageTables},
-    perm::Creds,
-    process::{self, INIT_CODE_VPN, INIT_STACK_VPN, STACK_BOTTOM, STACK_TOP},
-    stack::{self, *},
 };
 use alloc::{collections::BTreeMap, vec, vec::Vec};
 use arch::KERNEL_OFFSET;
@@ -52,17 +47,6 @@ struct Kernel {
 /// The initramfs: a cpio archive build.rs writes from
 /// `initramfs/initramfs.list`.
 static INITRAMFS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/initramfs.cpio"));
-
-/// Where init starts: its entry point, its stack pointer, and its page
-/// tables.
-struct Start {
-    entry: u64,
-    sp: u64,
-    /// The frame allocator, and the process's memory, whose frames it
-    /// allocated.
-    frames: FrameAllocator,
-    memory: Memory,
-}
 
 /// The kernel's state, which the trap handlers reach through [`kernel`]. It
 /// is set once, by `kmain`, before user code runs.
@@ -116,10 +100,11 @@ extern "C" fn kmain() -> ! {
     check_heap();
     println!("toykernel: heap ok");
 
-    let mut frames = FrameAllocator::new(
+    let mut frames = FrameAllocator::checked(
         tree.memory_base / PAGE_SIZE,
         (tree.memory_size / PAGE_SIZE) as usize,
-    );
+    )
+    .expect("the RAM's frame numbers fit 64 bits");
     // The device tree, and the kernel image, which holds the heap, the stack,
     // and the boot page tables.
     reserve(&mut frames, DTB_PHYS, DTB_PHYS + dtb.len() as u64);
@@ -148,7 +133,7 @@ extern "C" fn kmain() -> ! {
     }
     // SAFETY: the new tables map the kernel, its stack, its heap, and the
     // UART at the same addresses as the boot tables do.
-    unsafe { switch_kernel_tables(kernel_tables.table_frame(0) * PAGE_SIZE) };
+    unsafe { switch_kernel_tables(kernel_tables.root() * PAGE_SIZE) };
     println!(
         "toykernel: kernel page tables on: {} tables",
         kernel_tables.table_count()
@@ -183,162 +168,51 @@ extern "C" fn kmain() -> ! {
         println!("toykernel: the kernel's code is writable");
     }
 
-    let fs = Fs::from_archive(INITRAMFS).unwrap_or_else(|error| panic!("initramfs: {error:?}"));
-    println!("toykernel: initramfs: {} inodes", fs.count());
-
-    // The first process: the program `init=` names, looked up in the
-    // initramfs as root, or, without one, the built-in test program.
-    let init = cmdline::parse(bootargs.as_bytes());
-    let start = match init.path.as_deref() {
-        Some(path) => {
-            let root = Creds { uid: 0, gid: 0 };
-            let ino = fs.open_exec(ROOT, path, root).unwrap_or_else(|errno| {
-                let path = str::from_utf8(path).unwrap_or("<not UTF-8>");
-                panic!("cannot run init {path}: error {errno}")
-            });
-            let file = fs.get(ino);
-            let data = &INITRAMFS[file.data_at..file.data_at + file.data_len];
-            start_executable(frames, data, &init)
-        },
-        None => start_test_program(frames),
-    };
-    write_tables(start.memory.tables());
-    let root = start.memory.tables().table_frame(0) * PAGE_SIZE;
-    let (entry, sp, frames, memory) = (start.entry, start.sp, start.frames, start.memory);
-
+    let state = KernelState::boot(frames, INITRAMFS)
+        .unwrap_or_else(|error| panic!("kernel state: {error:?}"));
+    println!("toykernel: initramfs: {} inodes", state.inode_count());
     // SAFETY: no reference to the kernel's state exists yet.
     unsafe {
         (&raw mut KERNEL).write(Some(Kernel {
-            state: KernelState::new(frames, memory, fs, INITRAMFS.len()),
+            state,
             _kernel_tables: kernel_tables,
             epoch,
             pid: 1,
             contexts: BTreeMap::new(),
         }));
     }
+
+    // The first process: the program `init=` names, looked up in the
+    // initramfs as root and loaded as `execve` loads one, with its name as
+    // its first argument; or, without one, the built-in test program.
+    let init = cmdline::parse(bootargs.as_bytes());
+    // SAFETY: no other reference to the kernel's state is alive.
+    let state = unsafe { &mut kernel().state };
+    let actions = match init.path.as_deref() {
+        Some(path) => {
+            let mut args = vec![path.to_vec()];
+            args.extend(init.args.iter().cloned());
+            state.start_init(path, &args, &init.env)
+        },
+        None => state.start_builtin(arch::init_program()),
+    };
+    let mut frame = arch::fresh_context(0, 0).frame;
+    if let Some(error) = carry_out(actions, Some(&mut frame)) {
+        let path = init.path.as_deref().unwrap_or(b"<built-in>");
+        let path = str::from_utf8(path).unwrap_or("<not UTF-8>");
+        panic!("cannot run init {path}: error {}", -(error as i64))
+    }
+    // SAFETY: no other reference to the kernel's state is alive.
+    let root = unsafe { kernel() }.state.tables().root() * PAGE_SIZE;
     // SAFETY: init's tables are written, map its code executable by user
     // code, and the kernel's state is set.
-    unsafe { arch::run_user(entry, sp, root) }
-}
-
-/// Sets up the built-in test program from init.s: its code, copied into a
-/// page, and a page of stack.
-fn start_test_program(mut frames: FrameAllocator) -> Start {
-    let mut memory = Memory::new(&mut frames, (INIT_CODE_VPN + 1) * PAGE_SIZE)
-        .expect("a frame for init's page tables");
-    let (code, stack) = process::load_test_program(&mut memory, &mut frames)
-        .expect("frames for init's code and stack");
-    let program = arch::init_program();
-    fill_frame(code, program);
-    fill_frame(stack, &[]);
-    arch::sync_instructions(frame_bytes(code, program.len()));
-    Start {
-        entry: INIT_CODE_VPN * PAGE_SIZE,
-        sp: (INIT_STACK_VPN + 1) * PAGE_SIZE,
-        frames,
-        memory,
-    }
-}
-
-/// Sets up the executable `file` as init, with the arguments and
-/// environment the command line gives: its segments, and a stack laid out
-/// as Linux does.
-fn start_executable(mut frames: FrameAllocator, file: &[u8], init: &cmdline::InitCommand) -> Start {
-    let exe = elf::parse(file).unwrap_or_else(|error| panic!("init's executable: {error:?}"));
-    // The heap starts on the page after the last segment's end.
-    let end = exe
-        .segments
-        .iter()
-        .map(|s| s.vaddr + s.memsz)
-        .max()
-        .unwrap_or(0);
-    let mut memory = Memory::new(&mut frames, end.div_ceil(PAGE_SIZE) * PAGE_SIZE)
-        .expect("init's heap starts below MMAP_BASE, and a frame for its tables");
-    let fills = process::load(&mut memory, &mut frames, &exe, file.len() as u64)
-        .expect("frames for init's address space");
-    for fill in &fills {
-        let start = fill.offset as usize;
-        fill_frame_at(
-            fill.frame,
-            fill.at as usize,
-            &file[start..start + fill.len as usize],
-        );
-    }
-    for fill in &fills {
-        arch::sync_instructions(frame_bytes(fill.frame, PAGE_SIZE as usize));
-    }
-
-    // The program's name is its first argument.
-    let mut args = Vec::new();
-    args.push(init.path.clone().expect("init has a path"));
-    args.extend(init.args.iter().cloned());
-    let aux = [
-        (AT_PHDR, exe.phdr),
-        (AT_PHENT, exe.phent),
-        (AT_PHNUM, exe.phnum),
-        (AT_PAGESZ, PAGE_SIZE),
-        (AT_BASE, 0),
-        (AT_FLAGS, 0),
-        (AT_ENTRY, exe.entry),
-        (AT_UID, 0),
-        (AT_EUID, 0),
-        (AT_GID, 0),
-        (AT_EGID, 0),
-        // FP and ASIMD: every CPU the kernel runs on has both.
-        (AT_HWCAP, 0b11),
-        (AT_CLKTCK, 100),
-        (AT_SECURE, 0),
-    ];
-    // shortcut: fixed bytes, not random ones; read a hardware random number
-    // generator when the kernel has a driver for one.
-    let random = *b"toykernel random";
-    let path = init.path.as_deref().expect("init has a path");
-    let image = stack::initial_stack(
-        STACK_TOP,
-        STACK_BOTTOM,
-        &args,
-        &init.env,
-        path,
-        &aux,
-        random,
-    )
-    .expect("init's stack fits");
-    let words: Vec<u8> = image
-        .words
-        .iter()
-        .flat_map(|word| word.to_le_bytes())
-        .collect();
-    write_user_memory(memory.tables(), image.sp, &words);
-    write_user_memory(memory.tables(), image.bytes_at, &image.bytes);
-    Start {
-        entry: exe.entry,
-        sp: image.sp,
-        frames,
-        memory,
-    }
+    unsafe { arch::run_user(frame.elr, frame.sp, root) }
 }
 
 /// The first `len` bytes of frame `frame`, through the kernel's mapping.
 fn frame_bytes(frame: u64, len: usize) -> &'static [u8] {
     // SAFETY: the kernel's tables map every frame of the RAM at this address.
     unsafe { slice::from_raw_parts((KERNEL_OFFSET + frame * PAGE_SIZE) as *const u8, len) }
-}
-
-/// Writes `bytes` into the memory of the process whose page tables are
-/// `tables`, from address `address`, through the kernel's mapping of the
-/// frames those pages map to.
-fn write_user_memory(tables: &PageTables, address: u64, bytes: &[u8]) {
-    let mut done = 0;
-    while done < bytes.len() {
-        let at = address + done as u64;
-        let mapping = tables
-            .lookup(at / PAGE_SIZE)
-            .expect("the process's memory is mapped");
-        let offset = (at % PAGE_SIZE) as usize;
-        let len = (bytes.len() - done).min(PAGE_SIZE as usize - offset);
-        fill_frame_at_offset(mapping.frame, offset, &bytes[done..done + len]);
-        done += len;
-    }
 }
 
 /// Carries out a syscall of the running process, whose registers its trap
@@ -375,14 +249,22 @@ pub fn interrupt() {
 /// those of the events they lead to, until none follows; returns the value a
 /// syscall returns, if one does. `frame` holds the registers of the process
 /// that trapped, for a syscall, which may fork or switch processes.
-fn run(first: Event, mut frame: Option<&mut arch::TrapFrame>) -> Option<u64> {
+fn run(first: Event, frame: Option<&mut arch::TrapFrame>) -> Option<u64> {
     // SAFETY: a trap handler calls this, and holds no other reference.
+    let actions = kernel::step(&mut unsafe { kernel() }.state, first);
+    carry_out(actions, frame)
+}
+
+/// Carries out `actions`, and those of the events they lead to, until none
+/// follows; returns the value a syscall returns, if one does.
+fn carry_out(mut actions: Vec<Action>, mut frame: Option<&mut arch::TrapFrame>) -> Option<u64> {
+    // SAFETY: a trap handler, or the boot before any, calls this, and holds
+    // no other reference.
     let kernel = unsafe { kernel() };
-    let mut event = first;
     let mut value = None;
     loop {
         let mut next = None;
-        for action in kernel::step(&mut kernel.state, event) {
+        for action in actions {
             match action {
                 Action::CopyFromUser {
                     address,
@@ -458,7 +340,7 @@ fn run(first: Event, mut frame: Option<&mut arch::TrapFrame>) -> Option<u64> {
                     let tables = kernel.state.tables();
                     write_tables(tables);
                     // SAFETY: the tables are written.
-                    unsafe { arch::use_tables(tables.table_frame(0) * PAGE_SIZE) };
+                    unsafe { arch::use_tables(tables.root() * PAGE_SIZE) };
                 },
                 Action::Halt => panic!("no process can run"),
                 Action::ReadFile { at, len } => {
@@ -483,7 +365,10 @@ fn run(first: Event, mut frame: Option<&mut arch::TrapFrame>) -> Option<u64> {
                     frame,
                     offset,
                     bytes,
-                } => fill_frame_at_offset(frame, offset as usize, &bytes),
+                } => {
+                    fill_frame_at_offset(frame, offset as usize, &bytes);
+                    arch::sync_instructions(frame_bytes(frame, PAGE_SIZE as usize));
+                },
                 Action::Exec { entry, sp } => {
                     let frame = frame
                         .as_deref_mut()
@@ -492,12 +377,12 @@ fn run(first: Event, mut frame: Option<&mut arch::TrapFrame>) -> Option<u64> {
                     let tables = kernel.state.tables();
                     write_tables(tables);
                     // SAFETY: the tables are written.
-                    unsafe { arch::use_tables(tables.table_frame(0) * PAGE_SIZE) };
+                    unsafe { arch::use_tables(tables.root() * PAGE_SIZE) };
                 },
             }
         }
         match next {
-            Some(reported) => event = reported,
+            Some(reported) => actions = kernel::step(&mut kernel.state, reported),
             None => break,
         }
     }
@@ -614,12 +499,16 @@ fn reserve(frames: &mut FrameAllocator, start: u64, end: u64) {
 /// Writes `tables` to their frames.
 fn write_tables(tables: &PageTables) {
     for t in 0..tables.table_count() {
-        let base = (KERNEL_OFFSET + tables.table_frame(t) * PAGE_SIZE) as *mut u64;
+        let frame = tables.frame_of(t).expect("each table has a frame");
+        let base = (KERNEL_OFFSET + frame * PAGE_SIZE) as *mut u64;
         for k in 0..ENTRIES {
+            let descriptor = tables
+                .descriptor_of(t, k)
+                .expect("each table has ENTRIES entries");
             // SAFETY: the frame allocator handed out this frame for this
             // table alone, and the current page tables map all RAM as normal,
             // writable memory.
-            unsafe { base.add(k).write(tables.descriptor(t, k)) };
+            unsafe { base.add(k).write(descriptor) };
         }
     }
 }

@@ -153,6 +153,8 @@ pub const EAGAIN: i64 = 11;
 
 pub const ECHILD: i64 = 10;
 
+pub const EBUSY: i64 = 16;
+
 pub const E2BIG: i64 = 7;
 
 pub const ENOEXEC: i64 = 8;
@@ -6685,6 +6687,254 @@ fn exec_load(
     actions
 }
 
+/// Why the kernel's state could not be made: the frames lie past what page
+/// tables translate, or leave none for a memory; or the initramfs is not a
+/// valid archive.
+#[derive(Debug)]
+pub enum BootError {
+    Frames,
+    Archive(super::fs::Error),
+}
+
+/// A copy of `bytes`.
+fn copy_bytes(bytes: &[u8]) -> (r: Vec<u8>)
+    ensures
+        r@ == bytes@,
+{
+    let mut r = Vec::new();
+    let mut k = 0;
+    while k < bytes.len()
+        invariant
+            k <= bytes@.len(),
+            r@ == bytes@.take(k as int),
+        decreases bytes@.len() - k,
+    {
+        r.push(bytes[k]);
+        k += 1;
+        proof {
+            assert(r@ =~= bytes@.take(k as int));
+        }
+    }
+    proof {
+        assert(bytes@.take(bytes@.len() as int) =~= bytes@);
+    }
+    r
+}
+
+/// A copy of each of `list`'s strings, and their bytes with a zero byte
+/// each; `None` if one has `MAX_ARG_STRLEN` bytes or more, or they have
+/// more than `ARG_MAX` in all, with `total` before them.
+fn copy_strings(list: &[Vec<u8>], total: usize) -> (r: Option<(Vec<Vec<u8>>, usize)>)
+    requires
+        total <= ARG_MAX,
+    ensures
+        r matches Some((copy, t)) ==> copy@.len() == list@.len() && t <= ARG_MAX,
+{
+    let mut copy: Vec<Vec<u8>> = Vec::new();
+    let mut t = total;
+    let mut i = 0;
+    while i < list.len()
+        invariant
+            i <= list@.len(),
+            copy@.len() == i,
+            t <= ARG_MAX,
+        decreases list@.len() - i,
+    {
+        let s = &list[i];
+        if s.len() >= MAX_ARG_STRLEN || s.len() + 1 > ARG_MAX - t {
+            return None;
+        }
+        t = t + s.len() + 1;
+        copy.push(copy_bytes(s.as_slice()));
+        i += 1;
+    }
+    Some((copy, t))
+}
+
+impl KernelState {
+    /// The kernel's state at boot, with frames from `frames`, and the file
+    /// tree from the initramfs `archive`: init, as root, in the root, with
+    /// an empty memory and `/dev/console` open on descriptors 0 to 2.
+    pub fn boot(frames: FrameAllocator, archive: &[u8]) -> (r: Result<Self, BootError>)
+        requires
+            frames.wf(),
+        ensures
+            r matches Ok(state) ==> state.wf() && state.pending() == Pending::Nothing,
+    {
+        let mut frames = frames;
+        if !frames.below(super::paging::FRAME_LIMIT) {
+            return Err(BootError::Frames);
+        }
+        let fs = match Fs::from_archive(archive) {
+            Ok(fs) => fs,
+            Err(e) => return Err(BootError::Archive(e)),
+        };
+        let memory = match Memory::new(&mut frames, 0) {
+            Some(memory) => memory,
+            None => return Err(BootError::Frames),
+        };
+        Ok(KernelState::new(frames, memory, fs, archive.len()))
+    }
+
+    /// The number of inodes in the file tree.
+    pub fn inode_count(&self) -> usize
+        requires
+            self.wf(),
+    {
+        self.fs.count()
+    }
+
+    /// Starts init, as `execve` would start program `path`, with the
+    /// arguments `args` and the variables `env`: the actions to carry out,
+    /// whose events go to [`step`]. They end in the program's start, or in
+    /// `Return` with an error, for a path that names no executable file,
+    /// lists beyond `execve`'s limits, or a program that cannot load.
+    pub fn start_init(&mut self, path: &[u8], args: &[Vec<u8>], env: &[Vec<u8>]) -> (actions: Vec<
+        Action,
+    >)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+    {
+        let mut actions = Vec::new();
+        if !matches!(self.pending, Pending::Nothing) {
+            actions.push(Action::Return(-EBUSY));
+            return actions;
+        }
+        if args.len() > super::stack::MAX_STRINGS || env.len() > super::stack::MAX_STRINGS {
+            actions.push(Action::Return(-E2BIG));
+            return actions;
+        }
+        let (mut copied_args, total) = match copy_strings(args, 0) {
+            Some(r) => r,
+            None => {
+                actions.push(Action::Return(-E2BIG));
+                return actions;
+            },
+        };
+        let (copied_env, total) = match copy_strings(env, total) {
+            Some(r) => r,
+            None => {
+                actions.push(Action::Return(-E2BIG));
+                return actions;
+            },
+        };
+        let mut total = total;
+        if copied_args.len() == 0 {
+            if total >= ARG_MAX {
+                actions.push(Action::Return(-E2BIG));
+                return actions;
+            }
+            copied_args.push(Vec::new());
+            total += 1;
+        }
+        let creds = Creds { uid: self.euid, gid: self.egid };
+        match self.fs.open_exec(self.cwd, path, creds) {
+            Err(e) => {
+                actions.push(Action::Return(-e));
+                actions
+            },
+            Ok(ino) => {
+                self.exec = ExecCopy {
+                    ino,
+                    path: copy_bytes(path),
+                    argv: 0,
+                    envp: 0,
+                    args: copied_args,
+                    env: copied_env,
+                    total,
+                    cur: Vec::new(),
+                };
+                exec_header(self)
+            },
+        }
+    }
+
+    /// Starts the built-in test program, `program`, as init: its code in a
+    /// page at [`INIT_CODE_VPN`](super::process::INIT_CODE_VPN), and a page
+    /// of stack, in a new memory that replaces the running process's. The
+    /// actions end in the program's start, or in `Return` with an error,
+    /// for a program over a page or without frames enough.
+    pub fn start_builtin(&mut self, program: &[u8]) -> (actions: Vec<Action>)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+    {
+        use super::process::{INIT_CODE_VPN, INIT_STACK_VPN};
+        let mut actions = Vec::new();
+        if !matches!(self.pending, Pending::Nothing) {
+            actions.push(Action::Return(-EBUSY));
+            return actions;
+        }
+        if program.len() as u64 > PAGE {
+            actions.push(Action::Return(-E2BIG));
+            return actions;
+        }
+        let ghost a = *self;
+        let ghost fa = self.frames;
+        proof {
+            a.memory.lemma_fits_frames(fa);
+        }
+        let mut memory = match Memory::new(&mut self.frames, (INIT_CODE_VPN + 1) * PAGE) {
+            Some(memory) => memory,
+            None => {
+                proof {
+                    lemma_table_same_frames(a, self.frames);
+                }
+                actions.push(Action::Return(-ENOMEM));
+                return actions;
+            },
+        };
+        let (code, stack) = match super::process::load_test_program(&mut memory, &mut self.frames) {
+            Some(frames) => frames,
+            None => {
+                memory.release(&mut self.frames);
+                proof {
+                    lemma_table_same_frames(a, self.frames);
+                }
+                actions.push(Action::Return(-ENOMEM));
+                return actions;
+            },
+        };
+        let ghost fb = self.frames;
+        let ghost fresh = memory;
+        proof {
+            assert forall|f: u64| #[trigger]
+                fa.allocated().contains(f) implies fb.allocated().contains(f) by {
+                fresh.lemma_others_def(fb, f);
+            }
+            fresh.lemma_fits_frames(fb);
+            a.memory.lemma_grow(fa, fb);
+        }
+        core::mem::swap(&mut self.memory, &mut memory);
+        memory.release(&mut self.frames);
+        proof {
+            lemma_table_exec(
+                a.pid,
+                a.ppid,
+                a.procs@,
+                a.zombies@,
+                a.next_pid,
+                fa,
+                a.memory,
+                a.files,
+                a.fs,
+                a.kernel@,
+                fresh,
+                fb,
+                self.frames,
+            );
+        }
+        actions.push(Action::ZeroFrame(code));
+        actions.push(Action::WriteFrame { frame: code, offset: 0, bytes: copy_bytes(program) });
+        actions.push(Action::ZeroFrame(stack));
+        actions.push(Action::Exec { entry: INIT_CODE_VPN * PAGE, sp: (INIT_STACK_VPN + 1) * PAGE });
+        actions
+    }
+}
+
 fn memory_syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> (actions: Vec<Action>)
     requires
         old(state).wf(),
@@ -10406,5 +10656,66 @@ mod tests {
         copied_in(&mut state, &0x3000u64.to_le_bytes());
         assert_eq!(copied_in(&mut state, b"ab"), [Action::Return(-EFAULT)]);
         assert_eq!(state.pending, Pending::Nothing);
+    }
+
+    #[test]
+    fn boot_refuses_a_bad_archive() {
+        let frames = FrameAllocator::new(0x80000, 32);
+        assert!(matches!(
+            KernelState::boot(frames, b"not an archive"),
+            Err(BootError::Archive(_))
+        ));
+    }
+
+    #[test]
+    fn start_init_refuses_what_execve_refuses() {
+        let (mut state, _) = exec_state();
+        let args = vec![b"/bin/nope".to_vec()];
+        assert_eq!(
+            state.start_init(b"/bin/nope", &args, &[]),
+            [Action::Return(-ENOENT)]
+        );
+        let many = vec![b"x".to_vec(); crate::core::stack::MAX_STRINGS + 1];
+        assert_eq!(
+            state.start_init(b"/bin/prog", &many, &[]),
+            [Action::Return(-E2BIG)]
+        );
+        // The file's header first, as for execve.
+        let actions = state.start_init(b"/bin/prog", &args, &[]);
+        assert!(matches!(actions[..], [Action::ReadFile { len: 64, .. }]));
+        assert_eq!(state.pending, Pending::ExecHeader);
+        // Not twice at once.
+        assert_eq!(
+            state.start_init(b"/bin/prog", &args, &[]),
+            [Action::Return(-EBUSY)]
+        );
+    }
+
+    #[test]
+    fn start_builtin_loads_a_page_of_code_and_one_of_stack() {
+        let mut state = state();
+        assert_eq!(
+            state.start_builtin(&[0u8; PAGE as usize + 1]),
+            [Action::Return(-E2BIG)]
+        );
+        let actions = state.start_builtin(&[1, 2, 3, 4]);
+        let code = state.tables().lookup(0x400).unwrap().frame;
+        let stack = state.tables().lookup(0x7_ffff).unwrap().frame;
+        assert_eq!(
+            actions,
+            [
+                Action::ZeroFrame(code),
+                Action::WriteFrame {
+                    frame: code,
+                    offset: 0,
+                    bytes: vec![1, 2, 3, 4]
+                },
+                Action::ZeroFrame(stack),
+                Action::Exec {
+                    entry: 0x40_0000,
+                    sp: 0x8000_0000
+                }
+            ]
+        );
     }
 }
