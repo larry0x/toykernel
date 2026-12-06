@@ -484,3 +484,19 @@ fn the_shell_runs_a_program_in_a_child() {
     // implements.
     assert!(!output.contains("unimplemented syscall"), "{output}");
 }
+
+#[test]
+#[ignore = "needs the kernel image; run `just kernel-boot-test`"]
+fn the_timer_preempts_a_busy_process() {
+    // The shell starts `/bin/echo` in the background, then counts in a loop
+    // without a syscall: the child prints only if the timer preempts the
+    // shell. Without preemption, the shell would end, and with it the
+    // kernel, first. No `=` in the script: the command line would make the
+    // word an environment variable.
+    let output = boot(
+        r#"init=/bin/sh -c "/bin/echo child & set -- 0; while [ $1 -lt 50000 ]; do set -- $(($1 + 1)); done; echo parent""#,
+    );
+    let child = output.find("child\n").expect(&output);
+    let parent = output.find("parent\n").expect(&output);
+    assert!(child < parent, "{output}");
+}

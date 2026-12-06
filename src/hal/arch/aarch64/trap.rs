@@ -77,10 +77,10 @@ extern "C" fn handle_user_trap(frame: &mut TrapFrame) {
 }
 
 /// An IRQ from user space: the HAL handles it, and user code resumes where
-/// it was.
+/// it was, or, after a tick that switches processes, another process does.
 #[unsafe(no_mangle)]
-extern "C" fn handle_user_irq(_frame: &mut TrapFrame) {
-    hal::interrupt();
+extern "C" fn handle_user_irq(frame: &mut TrapFrame) {
+    hal::interrupt(frame);
 }
 
 #[unsafe(no_mangle)]
