@@ -236,6 +236,17 @@ pub const TIOCGWINSZ: u64 = 0x5413;
 
 pub const TIOCSWINSZ: u64 = 0x5414;
 
+/// The controlling terminal's `ioctl` requests: make it the running
+/// process's, and read or set its foreground process group, or read its
+/// session.
+pub const TIOCSCTTY: u64 = 0x540e;
+
+pub const TIOCGPGRP: u64 = 0x540f;
+
+pub const TIOCSPGRP: u64 = 0x5410;
+
+pub const TIOCGSID: u64 = 0x5429;
+
 /// `rt_sigprocmask`'s ways to change the mask.
 pub const SIG_BLOCK: u64 = 0;
 
@@ -459,6 +470,8 @@ pub enum Pending {
     /// A `ppoll` waiting for one of its entries to be ready, until the time
     /// since boot reaches `end` nanoseconds, or with no end if `None`.
     Polling { fds: u64, end: Option<u64> },
+    /// An `ioctl` reading the console's new foreground process group.
+    PgrpIn,
     /// A `ppoll` writing back the returned events of entry `entry` of those at
     /// `fds`, which the state keeps with them, after which it writes the
     /// next entry's, or returns `count`.
@@ -473,6 +486,14 @@ pub enum PathCall {
     Access { dirfd: u64, mode: u64 },
     /// `readlinkat`, writing at most `size` bytes to `buf`.
     Readlink { dirfd: u64, buf: u64, size: u64 },
+}
+
+/// The session whose controlling terminal the console is, and its
+/// foreground process group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ctty {
+    pub sid: u32,
+    pub pgrp: u32,
 }
 
 /// What the core remembers between events: the running process.
@@ -518,6 +539,8 @@ pub struct KernelState {
     sigactions: SigActions,
     /// The running process's process group and session.
     job: Job,
+    /// The session the console controls, if any.
+    ctty: Option<Ctty>,
     /// The ticks of its time slice the running process has used.
     ticks: u64,
 }
@@ -1155,6 +1178,16 @@ impl KernelState {
         KernelState { ticks, ..self }
     }
 
+    /// The session the console controls, and its foreground process group.
+    pub closed spec fn ctty(&self) -> Option<Ctty> {
+        self.ctty
+    }
+
+    /// This state, with the console controlling `ctty`.
+    pub closed spec fn with_ctty(self, ctty: Option<Ctty>) -> KernelState {
+        KernelState { ctty, ..self }
+    }
+
     /// The file of the `execve` in progress.
     pub closed spec fn exec_file(&self) -> int {
         self.exec.ino as int
@@ -1227,6 +1260,9 @@ impl KernelState {
             sigactions: [SIG_DFL;64],
             // As Linux starts init: in process group 0 and session 0.
             job: Job { pgid: 0, sid: 0, execed: false },
+            // Opening the console gives no process a controlling terminal,
+            // as on Linux.
+            ctty: None,
             ticks: 0,
             exec: ExecCopy {
                 ino: 0,
@@ -1375,8 +1411,8 @@ pub open spec fn gone(b: KernelState, pid: u32) -> bool {
     &&& forall|l: int| 0 <= l < b.zombies().len() ==> #[trigger] b.zombies()[l].pid != pid
 }
 
-/// Whether `b` has `a`'s running process and processes, but zombies and
-/// what it waits on.
+/// Whether `b` has `a`'s running process and processes, and the console's
+/// session, but zombies and what it waits on.
 pub open spec fn same_running(a: KernelState, b: KernelState) -> bool {
     &&& b.ids() == a.ids()
     &&& b.blocked() == a.blocked()
@@ -1389,6 +1425,7 @@ pub open spec fn same_running(a: KernelState, b: KernelState) -> bool {
     &&& b.next_pid() == a.next_pid()
     &&& b.sigactions() == a.sigactions()
     &&& b.job() == a.job()
+    &&& b.ctty() == a.ctty()
     &&& b.ticks() == a.ticks()
 }
 
@@ -1447,8 +1484,8 @@ pub open spec fn exit_spec(a: KernelState, b: KernelState, code: u8, actions: Se
         } else {
             exists|k: int| #[trigger]
                 procs::chosen(a.procs(), zs, k) && runs(b, rp[k]) && b.procs() == rp.remove(k)
-                    && b.next_pid() == a.next_pid() && actions.len() >= 1 && actions[0]
-                    == Action::Switch { pid: rp[k].pid, save: false } && resumed(
+                    && b.next_pid() == a.next_pid() && b.ctty() == released(a) && actions.len() >= 1
+                    && actions[0] == Action::Switch { pid: rp[k].pid, save: false } && resumed(
                     zs,
                     rp[k].pid,
                     rp[k].wait,
@@ -2674,6 +2711,143 @@ pub open spec fn job_spec(
     }
 }
 
+/// Whether a process of `a`, running or not, has ID `pid`, and is in
+/// session `sid` unless `None`.
+pub open spec fn has_pid(a: KernelState, pid: u32, sid: Option<u32>) -> bool {
+    ||| a.pid() == pid && (sid matches Some(s) ==> a.job().sid == s)
+    ||| exists|k: int|
+        0 <= k < a.procs().len() && #[trigger] a.procs()[k].pid == pid && (sid matches Some(s)
+            ==> a.procs()[k].job.sid == s)
+}
+
+/// Whether the console is the running process's controlling terminal: its
+/// session's.
+pub open spec fn controls(a: KernelState) -> bool {
+    a.ctty() matches Some(c) && c.sid == a.job().sid
+}
+
+/// The controlling terminal's `ioctl` requests.
+pub open spec fn ctty_request(request: u64) -> bool {
+    request == TIOCSCTTY || request == TIOCGPGRP || request == TIOCSPGRP || request == TIOCGSID
+}
+
+/// What the controlling terminal's `ioctl` requests do, as Linux's
+/// `tiocsctty`, `tiocgpgrp`, `tiocspgrp`, and `tiocgsid` say. `EBADF` for a
+/// descriptor not open, and `ENOTTY` for one not the console's. `TIOCSCTTY`
+/// does nothing if the console is already the session leader's terminal;
+/// otherwise `EPERM` unless the process leads its session, if the console
+/// is another session's, unless `arg` is 1 from root, which takes it over,
+/// or if the descriptor is not open to read, but for root. The others give
+/// `ENOTTY` unless the console is the process's controlling terminal, and
+/// `EFAULT` for an `int` at `arg` outside user space; then `TIOCSPGRP`
+/// reads the new foreground process group, and the others write it, or
+/// the session.
+/// shortcut: root has every capability, as no capability is modelled.
+#[verifier::opaque]
+pub open spec fn ctty_spec(
+    a: KernelState,
+    b: KernelState,
+    args: [u64; 6],
+    actions: Seq<Action>,
+) -> bool {
+    let fd = args[0] & 0xffff_ffff;
+    let request = args[1] & 0xffff_ffff;
+    let arg = args[2];
+    let root = a.ids().1 == 0;
+    if !file::is_open(a.files(), fd) {
+        refused(a, b, EBADF, actions)
+    } else if !file::console(a.fs(), file::open_file(a.files(), fd).ino as int) {
+        refused(a, b, ENOTTY, actions)
+    } else if request == TIOCSCTTY {
+        if a.job().sid == a.pid() && controls(a) {
+            actions == seq![Action::Return(0)] && b == a
+        } else if a.job().sid != a.pid() || (a.ctty() is Some && !(arg == 1 && root)) || (
+        !file::readable(file::open_file(a.files(), fd).flags) && !root) {
+            refused(a, b, EPERM, actions)
+        } else {
+            &&& actions == seq![Action::Return(0)]
+            &&& b == a.with_ctty(Some(Ctty { sid: a.job().sid, pgrp: a.job().pgid }))
+        }
+    } else if !controls(a) {
+        refused(a, b, ENOTTY, actions)
+    } else if !user_range(arg, 4) {
+        refused(a, b, EFAULT, actions)
+    } else if request == TIOCSPGRP {
+        &&& actions == seq![Action::CopyFromUser { address: arg, len: 4, to: Sink::Kernel }]
+        &&& b.pending() == Pending::PgrpIn && b.ctty() == a.ctty()
+    } else {
+        let c = a.ctty().unwrap();
+        &&& copies(
+            actions,
+            arg,
+            meta::le(
+                if request == TIOCGPGRP {
+                    c.pgrp
+                } else {
+                    c.sid
+                } as u64,
+                4,
+            ),
+        )
+        &&& b.pending() == Pending::Fill { size: 4 } && b.ctty() == a.ctty()
+    }
+}
+
+/// The `int` the first four bytes of `bytes` hold.
+pub open spec fn int_at(bytes: Seq<u8>) -> u32 {
+    (bytes[0] as u32) | ((bytes[1] as u32) << 8u32) | ((bytes[2] as u32) << 16u32) | ((
+    bytes[3] as u32) << 24u32)
+}
+
+/// What a new foreground process group `bytes` hold does, as Linux's
+/// `tiocspgrp` says: `EINVAL` if negative; `ESRCH` if no process has its
+/// ID, as its own or as its process group; `EPERM` unless the process group
+/// has a process in the running process's session, or, with none in it,
+/// the process of its ID is in that session. Otherwise it is the console's
+/// foreground process group.
+pub open spec fn pgrp_in_spec(
+    a: KernelState,
+    b: KernelState,
+    bytes: Seq<u8>,
+    actions: Seq<Action>,
+) -> bool {
+    let g = int_at(bytes);
+    let sid = a.job().sid;
+    let ok = if group(a, g, None) {
+        group(a, g, Some(sid))
+    } else {
+        has_pid(a, g, Some(sid))
+    };
+    &&& b.pending() == Pending::Nothing
+    &&& if bytes.len() < 4 {
+        actions == seq![Action::Return((-EFAULT) as i64)] && b.ctty() == a.ctty()
+    } else if g >= 0x8000_0000 {
+        actions == seq![Action::Return((-EINVAL) as i64)] && b.ctty() == a.ctty()
+    } else if !(group(a, g, None) || has_pid(a, g, None)) {
+        actions == seq![Action::Return((-ESRCH) as i64)] && b.ctty() == a.ctty()
+    } else if !ok {
+        actions == seq![Action::Return((-EPERM) as i64)] && b.ctty() == a.ctty()
+    } else {
+        &&& actions == seq![Action::Return(0)]
+        &&& b.ctty() == match a.ctty() {
+            Some(c) => Some(Ctty { pgrp: g, ..c }),
+            None => None,
+        }
+    }
+}
+
+/// The console's controlling session once the running process of `a`
+/// exits: none if it led that session, as Linux's `disassociate_ctty`
+/// leaves it.
+/// shortcut: no SIGHUP to the foreground process group, until step 7d.
+pub open spec fn released(a: KernelState) -> Option<Ctty> {
+    if a.ctty() matches Some(c) && c.sid == a.pid() && a.job().sid == a.pid() {
+        None
+    } else {
+        a.ctty()
+    }
+}
+
 /// What `getpgid`, or else `getsid`, returns of `job`.
 pub open spec fn job_id(number: u64, job: Job) -> i64 {
     if number == SYS_GETPGID {
@@ -2731,6 +2905,8 @@ pub open spec fn syscall_spec(
             ]
             &&& b.pending() == Pending::WritevSegments { count }
         }
+    } else if number == SYS_IOCTL && ctty_request(args[1] & 0xffff_ffff) {
+        ctty_spec(a, b, args, actions)
     } else if number == SYS_IOCTL {
         let fd = args[0] & 0xffff_ffff;
         let (request, arg) = (args[1] & 0xffff_ffff, args[2]);
@@ -3559,6 +3735,7 @@ pub open spec fn copied_in_spec(
                     == Pending::SleepClock { ns, wall, abs },
             }
         },
+        Pending::PgrpIn => pgrp_in_spec(a, b, bytes, actions),
         Pending::PollTimeout { fds, nfds, bad } => if bytes.len() < 16 {
             actions == seq![Action::Return((-EFAULT) as i64)] && b.pending() == Pending::Nothing
         } else {
@@ -3851,6 +4028,9 @@ fn syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> (actions: Ve
             state.pending = Pending::WritevSegments { count };
             actions.push(Action::CopyFromUser { address: iov, len: 16 * count, to: Sink::Kernel });
         }
+    } else if number == SYS_IOCTL && (args[1] & 0xffff_ffff == TIOCSCTTY || args[1] & 0xffff_ffff
+        == TIOCGPGRP || args[1] & 0xffff_ffff == TIOCSPGRP || args[1] & 0xffff_ffff == TIOCGSID) {
+        return ctty_ioctl(state, args);
     } else if number == SYS_IOCTL {
         let fd = args[0] & 0xffff_ffff;
         let request = args[1] & 0xffff_ffff;
@@ -4485,6 +4665,158 @@ fn setpgid(state: &mut KernelState, args: [u64; 6]) -> (actions: Vec<Action>)
                 actions.push(Action::Return(0));
             }
         }
+    }
+    actions
+}
+
+/// The controlling terminal's `ioctl` requests, as [`ctty_spec`] says.
+fn ctty_ioctl(state: &mut KernelState, args: [u64; 6]) -> (actions: Vec<Action>)
+    requires
+        old(state).wf(),
+        ctty_request(args[1] & 0xffff_ffff),
+    ensures
+        final(state).wf(),
+        same_tree(*old(state), *final(state)),
+        final(state).tty() == old(state).tty(),
+        final(state).files() == old(state).files(),
+        ctty_spec(*old(state), *final(state), args, actions@),
+{
+    reveal(ctty_spec);
+    let fd = args[0] & 0xffff_ffff;
+    let request = args[1] & 0xffff_ffff;
+    let arg = args[2];
+    let root = state.euid == 0;
+    let mut actions = Vec::new();
+    let open = state.files.get(fd);
+    let f = match open {
+        Some(f) => f,
+        None => {
+            actions.push(Action::Return(-EBADF));
+            return actions;
+        },
+    };
+    proof {
+        assert(state.files.file(state.files.fd(fd as int).unwrap().file as int) is Some);
+    }
+    if !is_console(&state.fs, f.ino) {
+        actions.push(Action::Return(-ENOTTY));
+        return actions;
+    }
+    let sid = state.job.sid;
+    let controls = match state.ctty {
+        Some(c) => c.sid == sid,
+        None => false,
+    };
+    if request == TIOCSCTTY {
+        let leader = sid == state.pid;
+        if leader && controls {
+            actions.push(Action::Return(0));
+        } else if !leader || (state.ctty.is_some() && !(arg == 1 && root)) || (!(f.flags & 3 == 0
+            || f.flags & 3 == 2) && !root) {
+            actions.push(Action::Return(-EPERM));
+        } else {
+            state.ctty = Some(Ctty { sid, pgrp: state.job.pgid });
+            actions.push(Action::Return(0));
+        }
+    } else if !controls {
+        actions.push(Action::Return(-ENOTTY));
+    } else if arg > USER_LIMIT - 4 {
+        actions.push(Action::Return(-EFAULT));
+    } else if request == TIOCSPGRP {
+        state.pending = Pending::PgrpIn;
+        actions.push(Action::CopyFromUser { address: arg, len: 4, to: Sink::Kernel });
+    } else if let Some(c) = state.ctty {
+        let mut bytes = Vec::new();
+        meta::push_le(
+            &mut bytes,
+            if request == TIOCGPGRP {
+                c.pgrp
+            } else {
+                c.sid
+            } as u64,
+            4,
+        );
+        proof {
+            assert(bytes@ =~= Seq::<u8>::empty() + meta::le(
+                if request == TIOCGPGRP {
+                    c.pgrp
+                } else {
+                    c.sid
+                } as u64,
+                4,
+            ));
+        }
+        state.pending = Pending::Fill { size: 4 };
+        actions.push(Action::CopyToUser { address: arg, bytes });
+    }
+    actions
+}
+
+/// A new foreground process group for the console, as [`pgrp_in_spec`]
+/// says.
+fn pgrp_in(state: &mut KernelState, bytes: &[u8]) -> (actions: Vec<Action>)
+    requires
+        old(state).wf(),
+        old(state).pending() == Pending::PgrpIn,
+    ensures
+        final(state).wf(),
+        same_tree(*old(state), *final(state)),
+        final(state).tty() == old(state).tty(),
+        final(state).files() == old(state).files(),
+        pgrp_in_spec(*old(state), *final(state), bytes@, actions@),
+{
+    state.pending = Pending::Nothing;
+    let mut actions = Vec::new();
+    if bytes.len() < 4 {
+        actions.push(Action::Return(-EFAULT));
+        return actions;
+    }
+    let g = (bytes[0] as u32) | ((bytes[1] as u32) << 8u32) | ((bytes[2] as u32) << 16u32) | ((
+    bytes[3] as u32) << 24u32);
+    if g >= 0x8000_0000 {
+        actions.push(Action::Return(-EINVAL));
+        return actions;
+    }
+    let sid = state.job.sid;
+    let member = state.job.pgid == g || procs::has_group(&state.procs, g, None);
+    let member_here = (state.job.pgid == g && state.job.sid == sid) || procs::has_group(
+        &state.procs,
+        g,
+        Some(sid),
+    );
+    let found = if g == state.pid {
+        Some(state.job.sid)
+    } else {
+        match procs::index_of(&state.procs, g) {
+            Some(k) => Some(state.procs[k].job.sid),
+            None => None,
+        }
+    };
+    proof {
+        reveal(ids_ok);
+        let a = *old(state);
+        // The process of ID `g`, if any, is the one found: IDs are distinct.
+        if g == a.pid {
+            assert forall|k: int| 0 <= k < a.procs@.len() implies #[trigger] a.procs@[k].pid
+                != g by {}
+        }
+    }
+    if !member && found.is_none() {
+        actions.push(Action::Return(-ESRCH));
+    } else if !(if member {
+        member_here
+    } else {
+        match found {
+            Some(s) => s == sid,
+            None => false,
+        }
+    }) {
+        actions.push(Action::Return(-EPERM));
+    } else {
+        if let Some(c) = state.ctty {
+            state.ctty = Some(Ctty { pgrp: g, ..c });
+        }
+        actions.push(Action::Return(0));
     }
     actions
 }
@@ -6774,6 +7106,14 @@ fn exit_process(state: &mut KernelState, code: u8) -> (actions: Vec<Action>)
             files1.lemma_shared_open(i);
         }
     }
+    if state.job.sid == state.pid {
+        if let Some(c) = state.ctty {
+            if c.sid == state.pid {
+                state.ctty = None;
+            }
+        }
+    }
+    assert(state.ctty == released(a));
     procs::adopt(&mut state.procs, state.pid);
     state.zombies = zs;
     let ghost rp = state.procs@;
@@ -6852,7 +7192,7 @@ fn exit_process(state: &mut KernelState, code: u8) -> (actions: Vec<Action>)
             0 <= j < a.procs().len() ==> !procs::runnable(#[trigger] a.procs()[j], zsa)));
         assert(procs::chosen(a.procs(), zsa, k as int) && runs(*state, rpa[k as int])
             && state.procs() == rpa.remove(k as int) && state.next_pid() == a.next_pid()
-            && actions@.len() >= 1 && actions@[0] == Action::Switch {
+            && state.ctty() == released(a) && actions@.len() >= 1 && actions@[0] == Action::Switch {
             pid: rpa[k as int].pid,
             save: false,
         } && resumed(zsa, rpa[k as int].pid, rpa[k as int].wait, *state, actions@.drop_first()));
@@ -10051,6 +10391,9 @@ fn copied_in(state: &mut KernelState, bytes: &[u8]) -> (actions: Vec<Action>)
     }
     if let Pending::WritevData { next, off, done } = state.pending {
         return writev_done(state, bytes, next, off, done);
+    }
+    if let Pending::PgrpIn = state.pending {
+        return pgrp_in(state, bytes);
     }
     if let Pending::PollTimeout { fds, nfds, bad } = state.pending {
         state.pending = Pending::Nothing;
@@ -13279,5 +13622,131 @@ mod tests {
             syscall(&mut state, SYS_SETSID, [0, 0, 0, 0, 0, 0]),
             [Action::Return(-EPERM)]
         );
+    }
+
+    /// The result of an `ioctl` of the console that returns at once.
+    fn ioctl(state: &mut KernelState, fd: u64, request: u64, arg: u64) -> i64 {
+        match syscall(state, SYS_IOCTL, [fd, request, arg, 0, 0, 0]).as_slice() {
+            [Action::Return(r)] => *r,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_session_leader_takes_the_console_and_sets_its_foreground_group() {
+        let mut state = state();
+        // Init has no controlling terminal, as on Linux, and does not lead a
+        // session.
+        assert_eq!(ioctl(&mut state, 0, TIOCGPGRP, 0x1000), -ENOTTY);
+        assert_eq!(ioctl(&mut state, 0, TIOCSCTTY, 0), -EPERM);
+        assert_eq!(ioctl(&mut state, 9, TIOCSCTTY, 0), -EBADF);
+        assert_eq!(open(&mut state, b"/etc/passwd", 0), 3);
+        assert_eq!(ioctl(&mut state, 3, TIOCSCTTY, 0), -ENOTTY);
+        syscall(&mut state, SYS_SETSID, [0; 6]);
+        assert_eq!(ioctl(&mut state, 0, TIOCSCTTY, 0), 0);
+        assert_eq!(state.ctty, Some(Ctty { sid: 1, pgrp: 1 }));
+        // Again, it changes nothing.
+        assert_eq!(ioctl(&mut state, 0, TIOCSCTTY, 0), 0);
+        // The foreground process group and the session, as `int`s.
+        for request in [TIOCGPGRP, TIOCGSID] {
+            assert_eq!(
+                syscall(&mut state, SYS_IOCTL, [1, request, 0x1000, 0, 0, 0]),
+                [Action::CopyToUser {
+                    address: 0x1000,
+                    bytes: vec![1, 0, 0, 0]
+                }]
+            );
+            assert_eq!(
+                step(&mut state, Event::Copied { len: 4 }),
+                [Action::Return(0)]
+            );
+        }
+        assert_eq!(ioctl(&mut state, 0, TIOCGPGRP, USER_LIMIT - 2), -EFAULT);
+        // A child leads a process group of its own, which becomes the
+        // foreground one.
+        let child = fork(&mut state);
+        syscall(&mut state, SYS_SETPGID, [child as u64, 0, 0, 0, 0, 0]);
+        let set = |state: &mut KernelState, bytes: Vec<u8>| {
+            assert_eq!(
+                syscall(state, SYS_IOCTL, [0, TIOCSPGRP, 0x1000, 0, 0, 0]),
+                [Action::CopyFromUser {
+                    address: 0x1000,
+                    len: 4,
+                    to: Sink::Kernel
+                }]
+            );
+            step(state, Event::CopiedIn { bytes })
+        };
+        assert_eq!(
+            set(&mut state, child.to_le_bytes().to_vec()),
+            [Action::Return(0)]
+        );
+        assert_eq!(
+            state.ctty,
+            Some(Ctty {
+                sid: 1,
+                pgrp: child
+            })
+        );
+        // No process with the ID; a negative one; one not all copied.
+        assert_eq!(
+            set(&mut state, 99u32.to_le_bytes().to_vec()),
+            [Action::Return(-ESRCH)]
+        );
+        assert_eq!(
+            set(&mut state, vec![0, 0, 0, 0x80]),
+            [Action::Return(-EINVAL)]
+        );
+        assert_eq!(set(&mut state, vec![1, 0, 0]), [Action::Return(-EFAULT)]);
+        assert_eq!(
+            state.ctty,
+            Some(Ctty {
+                sid: 1,
+                pgrp: child
+            })
+        );
+    }
+
+    #[test]
+    fn only_root_takes_the_console_from_another_session() {
+        let mut state = state();
+        syscall(&mut state, SYS_SETSID, [0; 6]);
+        state.ctty = Some(Ctty { sid: 77, pgrp: 78 });
+        assert_eq!(ioctl(&mut state, 0, TIOCSCTTY, 0), -EPERM);
+        // Another session's terminal is not this process's.
+        assert_eq!(ioctl(&mut state, 0, TIOCGSID, 0x1000), -ENOTTY);
+        state.euid = 1000;
+        assert_eq!(ioctl(&mut state, 0, TIOCSCTTY, 1), -EPERM);
+        state.euid = 0;
+        assert_eq!(ioctl(&mut state, 0, TIOCSCTTY, 1), 0);
+        assert_eq!(state.ctty, Some(Ctty { sid: 1, pgrp: 1 }));
+    }
+
+    #[test]
+    fn the_console_is_released_when_its_session_leader_exits() {
+        let mut state = state();
+        let child = fork(&mut state);
+        assert_eq!(
+            syscall(&mut state, SYS_WAIT4, [child as u64, 0, 0, 0, 0, 0]),
+            [Action::Switch {
+                pid: child,
+                save: true
+            }]
+        );
+        assert_eq!(
+            syscall(&mut state, SYS_SETSID, [0; 6]),
+            [Action::Return(child as i64)]
+        );
+        assert_eq!(ioctl(&mut state, 0, TIOCSCTTY, 0), 0);
+        assert_eq!(
+            state.ctty,
+            Some(Ctty {
+                sid: child,
+                pgrp: child
+            })
+        );
+        syscall(&mut state, SYS_EXIT, [0; 6]);
+        assert_eq!(state.pid, 1);
+        assert_eq!(state.ctty, None);
     }
 }
