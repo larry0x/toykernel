@@ -448,16 +448,22 @@ pub struct KernelState {
     next_pid: u32,
     /// The frames the kernel holds: no process owns them.
     kernel: Ghost<ISet<u64>>,
-    /// An `execve` in progress: its file, the addresses of its lists, the
-    /// arguments and variables copied so far, their bytes with their zero
-    /// bytes, and the string being copied.
-    exec_ino: usize,
-    exec_argv: u64,
-    exec_envp: u64,
-    exec_args: Vec<Vec<u8>>,
-    exec_env: Vec<Vec<u8>>,
-    exec_total: usize,
-    exec_cur: Vec<u8>,
+    /// An `execve` in progress.
+    exec: ExecCopy,
+}
+
+/// What an `execve` in progress has: its file and the path it was given,
+/// the addresses of its lists, the arguments and variables copied so far,
+/// their bytes with their zero bytes, and the string being copied.
+pub struct ExecCopy {
+    ino: usize,
+    path: Vec<u8>,
+    argv: u64,
+    envp: u64,
+    args: Vec<Vec<u8>>,
+    env: Vec<Vec<u8>>,
+    total: usize,
+    cur: Vec<u8>,
 }
 
 /// What the processes keep true, with process `pid` running, child of
@@ -876,20 +882,20 @@ impl KernelState {
     /// What an `execve` in progress keeps true: its file is a regular one,
     /// and its strings are within its limits.
     closed spec fn exec_ok(&self) -> bool {
-        &&& self.exec_args@.len() <= super::stack::MAX_STRINGS
-        &&& self.exec_env@.len() <= super::stack::MAX_STRINGS
-        &&& self.exec_total <= ARG_MAX
-        &&& self.exec_cur@.len() < MAX_ARG_STRLEN
+        &&& self.exec.args@.len() <= super::stack::MAX_STRINGS
+        &&& self.exec.env@.len() <= super::stack::MAX_STRINGS
+        &&& self.exec.total <= ARG_MAX
+        &&& self.exec.cur@.len() < MAX_ARG_STRLEN
         &&& self.pending matches Pending::ExecPath { asked, .. } ==> asked <= PATH_MAX
         &&& self.pending matches Pending::ExecString { at, asked, .. } ==> asked <= PAGE && at
             < USER_LIMIT
         &&& (self.pending is ExecPointer || self.pending is ExecString || self.pending is ExecHeader
-            || self.pending is ExecTable) ==> self.exec_ino < self.fs.len() && self.fs.inode(
-            self.exec_ino as int,
+            || self.pending is ExecTable) ==> self.exec.ino < self.fs.len() && self.fs.inode(
+            self.exec.ino as int,
         ).kind == Kind::Regular
         &&& ((self.pending matches Pending::ExecPointer { env, .. } && env) || (
         self.pending matches Pending::ExecString { env, .. } && env) || self.pending is ExecHeader
-            || self.pending is ExecTable) ==> self.exec_args@.len() >= 1
+            || self.pending is ExecTable) ==> self.exec.args@.len() >= 1
         &&& self.pending matches Pending::ExecTable { header } ==> header.phnum <= elf::MAX_PHNUM
             && header.phoff <= u64::MAX - elf::MAX_PHNUM * elf::PHENT
     }
@@ -1005,7 +1011,7 @@ impl KernelState {
 
     /// The file of the `execve` in progress.
     pub closed spec fn exec_file(&self) -> int {
-        self.exec_ino as int
+        self.exec.ino as int
     }
 
     /// The real and effective user and group IDs.
@@ -1066,13 +1072,16 @@ impl KernelState {
             zombies: Vec::new(),
             next_pid: INIT + 1,
             kernel: Ghost(memory.others(frames)),
-            exec_ino: 0,
-            exec_argv: 0,
-            exec_envp: 0,
-            exec_args: Vec::new(),
-            exec_env: Vec::new(),
-            exec_total: 0,
-            exec_cur: Vec::new(),
+            exec: ExecCopy {
+                ino: 0,
+                path: Vec::new(),
+                argv: 0,
+                envp: 0,
+                args: Vec::new(),
+                env: Vec::new(),
+                total: 0,
+                cur: Vec::new(),
+            },
         };
         proof {
             reveal(ids_ok);
@@ -5988,10 +5997,10 @@ fn exec_fail(state: &mut KernelState, e: i64) -> (actions: Vec<Action>)
         final(state).pending() == Pending::Nothing,
 {
     state.pending = Pending::Nothing;
-    state.exec_args = Vec::new();
-    state.exec_env = Vec::new();
-    state.exec_cur = Vec::new();
-    state.exec_total = 0;
+    state.exec.args = Vec::new();
+    state.exec.env = Vec::new();
+    state.exec.cur = Vec::new();
+    state.exec.total = 0;
     let mut actions = Vec::new();
     actions.push(Action::Return(-e));
     actions
@@ -6001,9 +6010,9 @@ fn exec_fail(state: &mut KernelState, e: i64) -> (actions: Vec<Action>)
 fn exec_header(state: &mut KernelState) -> (actions: Vec<Action>)
     requires
         old(state).wf(),
-        old(state).exec_ino < old(state).fs.len(),
-        old(state).fs.inode(old(state).exec_ino as int).kind == Kind::Regular,
-        old(state).exec_args@.len() >= 1,
+        old(state).exec.ino < old(state).fs.len(),
+        old(state).fs.inode(old(state).exec.ino as int).kind == Kind::Regular,
+        old(state).exec.args@.len() >= 1,
     ensures
         final(state).wf(),
         same_fs(*old(state), *final(state)),
@@ -6011,7 +6020,7 @@ fn exec_header(state: &mut KernelState) -> (actions: Vec<Action>)
         exec_frame(*old(state), *final(state)),
         exec_progress(*old(state), *final(state), actions@),
 {
-    let n = state.fs.get(state.exec_ino);
+    let n = state.fs.get(state.exec.ino);
     if (n.data_len as u64) < elf::HEADER_SIZE {
         return exec_fail(state, ENOEXEC);
     }
@@ -6026,9 +6035,9 @@ fn exec_header(state: &mut KernelState) -> (actions: Vec<Action>)
 fn exec_next(state: &mut KernelState, env: bool, index: u64) -> (actions: Vec<Action>)
     requires
         old(state).wf(),
-        old(state).exec_ino < old(state).fs.len(),
-        old(state).fs.inode(old(state).exec_ino as int).kind == Kind::Regular,
-        env ==> old(state).exec_args@.len() >= 1,
+        old(state).exec.ino < old(state).fs.len(),
+        old(state).fs.inode(old(state).exec.ino as int).kind == Kind::Regular,
+        env ==> old(state).exec.args@.len() >= 1,
     ensures
         final(state).wf(),
         same_fs(*old(state), *final(state)),
@@ -6037,9 +6046,9 @@ fn exec_next(state: &mut KernelState, env: bool, index: u64) -> (actions: Vec<Ac
         exec_progress(*old(state), *final(state), actions@),
 {
     let list = if env {
-        state.exec_envp
+        state.exec.envp
     } else {
-        state.exec_argv
+        state.exec.argv
     };
     if list == 0 {
         return if env {
@@ -6062,8 +6071,8 @@ fn exec_next(state: &mut KernelState, env: bool, index: u64) -> (actions: Vec<Ac
 fn exec_args_end(state: &mut KernelState) -> (actions: Vec<Action>)
     requires
         old(state).wf(),
-        old(state).exec_ino < old(state).fs.len(),
-        old(state).fs.inode(old(state).exec_ino as int).kind == Kind::Regular,
+        old(state).exec.ino < old(state).fs.len(),
+        old(state).fs.inode(old(state).exec.ino as int).kind == Kind::Regular,
     ensures
         final(state).wf(),
         same_fs(*old(state), *final(state)),
@@ -6071,14 +6080,14 @@ fn exec_args_end(state: &mut KernelState) -> (actions: Vec<Action>)
         exec_frame(*old(state), *final(state)),
         exec_progress(*old(state), *final(state), actions@),
 {
-    if state.exec_args.len() == 0 {
-        if state.exec_total >= ARG_MAX {
+    if state.exec.args.len() == 0 {
+        if state.exec.total >= ARG_MAX {
             return exec_fail(state, E2BIG);
         }
-        state.exec_args.push(Vec::new());
-        state.exec_total += 1;
+        state.exec.args.push(Vec::new());
+        state.exec.total += 1;
     }
-    let list = state.exec_envp;
+    let list = state.exec.envp;
     if list == 0 {
         return exec_header(state);
     }
@@ -6159,13 +6168,14 @@ fn exec_copied(state: &mut KernelState, bytes: &[u8]) -> (actions: Vec<Action>)
             match state.fs.open_exec(state.cwd, path.as_slice(), creds) {
                 Err(e) => exec_fail(state, e),
                 Ok(ino) => {
-                    state.exec_ino = ino;
-                    state.exec_argv = argv;
-                    state.exec_envp = envp;
-                    state.exec_args = Vec::new();
-                    state.exec_env = Vec::new();
-                    state.exec_cur = Vec::new();
-                    state.exec_total = 0;
+                    state.exec.ino = ino;
+                    state.exec.path = path;
+                    state.exec.argv = argv;
+                    state.exec.envp = envp;
+                    state.exec.args = Vec::new();
+                    state.exec.env = Vec::new();
+                    state.exec.cur = Vec::new();
+                    state.exec.total = 0;
                     exec_next(state, false, 0)
                 },
             }
@@ -6183,9 +6193,9 @@ fn exec_copied(state: &mut KernelState, bytes: &[u8]) -> (actions: Vec<Action>)
                 };
             }
             let count = if env {
-                state.exec_env.len()
+                state.exec.env.len()
             } else {
-                state.exec_args.len()
+                state.exec.args.len()
             };
             if count >= super::stack::MAX_STRINGS {
                 return exec_fail(state, E2BIG);
@@ -6193,7 +6203,7 @@ fn exec_copied(state: &mut KernelState, bytes: &[u8]) -> (actions: Vec<Action>)
             if ptr >= USER_LIMIT {
                 return exec_fail(state, EFAULT);
             }
-            state.exec_cur = Vec::new();
+            state.exec.cur = Vec::new();
             let asked = string_chunk(ptr);
             state.pending = Pending::ExecString { env, index, at: ptr, asked };
             let mut actions = Vec::new();
@@ -6203,15 +6213,15 @@ fn exec_copied(state: &mut KernelState, bytes: &[u8]) -> (actions: Vec<Action>)
         Pending::ExecString { env, index, at, asked } => {
             match find_nul(bytes) {
                 Some(n) => {
-                    if n >= MAX_ARG_STRLEN - state.exec_cur.len() {
+                    if n >= MAX_ARG_STRLEN - state.exec.cur.len() {
                         return exec_fail(state, E2BIG);
                     }
-                    let len = state.exec_cur.len() + n;
-                    if state.exec_total + len + 1 > ARG_MAX {
+                    let len = state.exec.cur.len() + n;
+                    if state.exec.total + len + 1 > ARG_MAX {
                         return exec_fail(state, E2BIG);
                     }
                     let mut string = Vec::new();
-                    core::mem::swap(&mut string, &mut state.exec_cur);
+                    core::mem::swap(&mut string, &mut state.exec.cur);
                     let mut k = 0;
                     while k < n
                         invariant
@@ -6223,36 +6233,36 @@ fn exec_copied(state: &mut KernelState, bytes: &[u8]) -> (actions: Vec<Action>)
                         k += 1;
                     }
                     let count = if env {
-                        state.exec_env.len()
+                        state.exec.env.len()
                     } else {
-                        state.exec_args.len()
+                        state.exec.args.len()
                     };
                     if count >= super::stack::MAX_STRINGS || index == u64::MAX {
                         return exec_fail(state, E2BIG);
                     }
                     if env {
-                        state.exec_env.push(string);
+                        state.exec.env.push(string);
                     } else {
-                        state.exec_args.push(string);
+                        state.exec.args.push(string);
                     }
-                    state.exec_total = state.exec_total + len + 1;
+                    state.exec.total = state.exec.total + len + 1;
                     exec_next(state, env, index + 1)
                 },
                 None => {
                     if (bytes.len() as u64) < asked {
                         return exec_fail(state, EFAULT);
                     }
-                    if bytes.len() >= MAX_ARG_STRLEN - state.exec_cur.len() {
+                    if bytes.len() >= MAX_ARG_STRLEN - state.exec.cur.len() {
                         return exec_fail(state, E2BIG);
                     }
                     let mut k = 0;
                     while k < bytes.len()
                         invariant
                             k <= bytes@.len(),
-                            state.exec_cur@.len() == old(state).exec_cur@.len() + k,
+                            state.exec.cur@.len() == old(state).exec.cur@.len() + k,
                         decreases bytes@.len() - k,
                     {
-                        state.exec_cur.push(bytes[k]);
+                        state.exec.cur.push(bytes[k]);
                         k += 1;
                     }
                     let next = at + asked;
@@ -6270,7 +6280,7 @@ fn exec_copied(state: &mut KernelState, bytes: &[u8]) -> (actions: Vec<Action>)
             }
         },
         Pending::ExecHeader => {
-            let n = state.fs.get(state.exec_ino);
+            let n = state.fs.get(state.exec.ino);
             let (data_at, data_len) = (n.data_at, n.data_len as u64);
             let h = match elf::parse_header(bytes) {
                 Ok(h) => h,
@@ -6283,7 +6293,7 @@ fn exec_copied(state: &mut KernelState, bytes: &[u8]) -> (actions: Vec<Action>)
                 return exec_fail(state, ENOEXEC);
             }
             proof {
-                state.fs.lemma_file_in(state.initramfs_len as int, state.exec_ino as int);
+                state.fs.lemma_file_in(state.initramfs_len as int, state.exec.ino as int);
             }
             state.pending = Pending::ExecTable { header: h };
             let mut actions = Vec::new();
@@ -6291,10 +6301,10 @@ fn exec_copied(state: &mut KernelState, bytes: &[u8]) -> (actions: Vec<Action>)
             actions
         },
         Pending::ExecTable { header } => {
-            let n = state.fs.get(state.exec_ino);
+            let n = state.fs.get(state.exec.ino);
             let (data_at, data_len) = (n.data_at, n.data_len);
             proof {
-                state.fs.lemma_file_in(state.initramfs_len as int, state.exec_ino as int);
+                state.fs.lemma_file_in(state.initramfs_len as int, state.exec.ino as int);
             }
             match elf::parse_segments(header, bytes, data_len as u64) {
                 // shortcut: no dynamic linking; load the interpreter when a
@@ -6436,7 +6446,7 @@ fn exec_load(
 ) -> (actions: Vec<Action>)
     requires
         old(state).wf(),
-        old(state).exec_args@.len() >= 1,
+        old(state).exec.args@.len() >= 1,
         data_at + data_len <= old(state).initramfs_len,
         old(state).pending() is ExecTable,
         data_at == old(state).fs().inode(old(state).exec_file()).data_at,
@@ -6507,8 +6517,9 @@ fn exec_load(
     let image = match super::stack::initial_stack(
         super::process::STACK_TOP,
         super::process::STACK_BOTTOM,
-        state.exec_args.as_slice(),
-        state.exec_env.as_slice(),
+        state.exec.args.as_slice(),
+        state.exec.env.as_slice(),
+        state.exec.path.as_slice(),
         aux.as_slice(),
         random,
     ) {
@@ -6644,10 +6655,10 @@ fn exec_load(
     }
     state.pending = Pending::Nothing;
     state.segments = Vec::new();
-    state.exec_args = Vec::new();
-    state.exec_env = Vec::new();
-    state.exec_cur = Vec::new();
-    state.exec_total = 0;
+    state.exec.args = Vec::new();
+    state.exec.env = Vec::new();
+    state.exec.cur = Vec::new();
+    state.exec.total = 0;
     let ghost before = actions@;
     actions.push(Action::Exec { entry: exe.entry, sp: image.sp });
     proof {
@@ -10347,6 +10358,13 @@ mod tests {
             |a| matches!(a, Action::WriteFrame { frame, offset, bytes } if *frame == stack
                 && *offset == *sp % PAGE && bytes[..8] == 1u64.to_le_bytes())
         ));
+        // AT_EXECFN's string is the path, not the first argument.
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, Action::WriteFrame { bytes, .. }
+            if bytes.windows(10).any(|w| w == b"/bin/prog\0")))
+        );
         assert!(state.files.get(1).is_none());
         assert!(state.files.get(0).is_some() && state.files.get(2).is_some());
         assert_eq!(state.pending, Pending::Nothing);
@@ -10360,7 +10378,7 @@ mod tests {
             Action::ReadFile {
                 at: match state.pending {
                     Pending::ExecHeader => {
-                        let n = state.fs.get(state.exec_ino);
+                        let n = state.fs.get(state.exec.ino);
                         n.data_at
                     },
                     _ => panic!(),

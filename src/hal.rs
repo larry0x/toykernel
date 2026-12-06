@@ -292,8 +292,17 @@ fn start_executable(mut frames: FrameAllocator, file: &[u8], init: &cmdline::Ini
     // shortcut: fixed bytes, not random ones; read a hardware random number
     // generator when the kernel has a driver for one.
     let random = *b"toykernel random";
-    let image = stack::initial_stack(STACK_TOP, STACK_BOTTOM, &args, &init.env, &aux, random)
-        .expect("init's stack fits");
+    let path = init.path.as_deref().expect("init has a path");
+    let image = stack::initial_stack(
+        STACK_TOP,
+        STACK_BOTTOM,
+        &args,
+        &init.env,
+        path,
+        &aux,
+        random,
+    )
+    .expect("init's stack fits");
     let words: Vec<u8> = image
         .words
         .iter()
