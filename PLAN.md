@@ -249,7 +249,9 @@ Prove that the MMU's four-level walk over the descriptors the HAL writes to the 
 
 ### Step 6d: the boundary between the HAL and the core
 
-- **Delivers:** fewer core functions the HAL calls, none with a precondition the HAL could break: Verus checks preconditions only at calls inside `verus!` blocks, and the HAL has none. Starting init moves into the core, through `execve`'s path from step 6c, checking at run time what the HAL passes in, including the device tree's layout of memory; accessors such as `PageTables::descriptor` return `Option` instead of requiring bounds; and every core function the HAL must not call becomes visible only inside the core, so that the compiler enforces the boundary.
+- **Delivers:** a HAL that calls no core function with a precondition it could break: Verus checks preconditions only at calls inside `verus!` blocks, and the HAL has none. Every function the HAL may call either has no precondition, or requires only the invariant of a type whose fields are private and whose every constructor and mutator ensures it, so that no value the HAL can hold breaks it. Starting init moves into the core: `KernelState::boot` makes the state from the frame allocator and the raw initramfs, so the file tree and the initramfs's length match by construction; `start_init` starts init as `execve` starts a program, through its own loading path, with the arguments and environment checked against `execve`'s limits at run time; and `start_builtin` starts the built-in test program the same way. `FrameAllocator::checked` refuses frame numbers that wrap around; `kernel_tables` checks the device tree's layout at run time, refusing overlapping regions with `BadLayout`; and the page tables' accessors for the HAL return `Option` instead of requiring bounds. Every other core function is visible only inside the core (`pub(in crate::core)`), so that the compiler refuses a HAL call to one.
+- **Proofs:** `boot`, `start_init`, and `start_builtin` keep the kernel's invariant, which the rest of the core's proofs rely on; `start_builtin` replaces the memory as `execve` does (`lemma_table_exec`). `FrameAllocator::below` tells whether every frame is below a limit, and `kernel_tables` builds the tables only for a layout that meets what step 1 proves them under.
+- **Checks:** unit tests refuse frame numbers that wrap around, check a limit on an empty range, refuse a layout whose regions overlap, refuse a bad archive, refuse in `start_init` what `execve` refuses, and load the built-in program. The boot tests of steps 0 to 6c still pass, starting init through the core. As a control, a HAL call to a core-only function, `PageTables::table_frame`, does not compile. The specification of `FrameAllocator::below` caught a bug before any test ran: it answered that an empty range has a frame past the limit.
 
 ### Step 6e: preemption and the rest
 
@@ -296,7 +298,7 @@ Prove that the MMU's four-level walk over the descriptors the HAL writes to the 
 | 6b3b: processes in the core | done |
 | 6b4: context switching | done |
 | 6c: `execve` | done |
-| 6d: the boundary between the HAL and the core | not started |
+| 6d: the boundary between the HAL and the core | done |
 | 6e: preemption and the rest | not started |
 | 7: interactive shell | not started |
 | 8: target utilities and differential testing | not started |
