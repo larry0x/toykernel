@@ -354,6 +354,9 @@ fn carry_out(mut actions: Vec<Action>, mut frame: Option<&mut arch::TrapFrame>) 
                     unsafe { arch::use_tables(tables.root() * PAGE_SIZE) };
                 },
                 Action::Halt => panic!("no process can run"),
+                Action::Reap(pid) => {
+                    kernel.contexts.remove(&pid);
+                },
                 Action::ReadFile { at, len } => {
                     next = Some(Event::CopiedIn {
                         bytes: INITRAMFS[at..at + len as usize].to_vec(),
