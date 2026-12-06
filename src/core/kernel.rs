@@ -11681,4 +11681,29 @@ mod tests {
             [Action::Return(-file::ENXIO)]
         );
     }
+
+    #[test]
+    fn a_tick_resumes_a_parent_whose_wait4_completes() {
+        let mut state = state_with(FrameAllocator::new(0x80000, 64));
+        let first = fork(&mut state);
+        let second = fork(&mut state);
+        // Init waits for the first child, which runs and exits; the second
+        // child, before init in the queue, runs next.
+        syscall(&mut state, SYS_WAIT4, [first as u64, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            syscall(&mut state, SYS_EXIT, [7, 0, 0, 0, 0, 0]),
+            [Action::Switch {
+                pid: second,
+                save: false
+            }]
+        );
+        // A tick resumes init, whose wait4 returns the child's ID.
+        assert_eq!(
+            slice(&mut state),
+            [
+                Action::Switch { pid: 1, save: true },
+                Action::Return(first as i64)
+            ]
+        );
+    }
 }

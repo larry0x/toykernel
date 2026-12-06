@@ -241,7 +241,11 @@ pub fn interrupt(frame: &mut arch::TrapFrame) {
     }
     if intid == arch::timer::TICK_INTID {
         arch::timer::next_tick();
-        run(Event::Tick, Some(frame));
+        // A tick may resume a process whose wait4 completes as it does:
+        // its return value goes to x0, as a syscall's does.
+        if let Some(value) = run(Event::Tick, Some(frame)) {
+            frame.x[0] = value;
+        }
     }
     if intid == uart::INTID {
         let bytes = uart::take_input();
