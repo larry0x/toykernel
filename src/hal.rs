@@ -37,13 +37,16 @@ const DTB_MAX_SIZE: usize = 0x20_0000;
 
 /// What the kernel keeps once it runs user code.
 struct Kernel {
-    /// The running process: its memory, which holds the frame allocator,
-    /// and the rest the core keeps.
+    /// The processes, and the rest the core keeps.
     state: KernelState,
     /// Kept for the steps to come, which switch between processes.
     _kernel_tables: PageTables,
     /// The time since 1970 at boot, in nanoseconds.
     epoch: u64,
+    /// The running process's ID, and the registers of the others, by ID,
+    /// which the core keeps no copy of.
+    pid: u32,
+    contexts: BTreeMap<u32, arch::Context>,
 }
 
 /// The initramfs: a cpio archive build.rs writes from
@@ -209,6 +212,8 @@ extern "C" fn kmain() -> ! {
             state: KernelState::new(frames, memory, fs, INITRAMFS.len()),
             _kernel_tables: kernel_tables,
             epoch,
+            pid: 1,
+            contexts: BTreeMap::new(),
         }));
     }
     // SAFETY: init's tables are written, map its code executable by user
@@ -327,10 +332,18 @@ fn write_user_memory(tables: &PageTables, address: u64, bytes: &[u8]) {
     }
 }
 
-/// Carries out a syscall of the running process, and returns the value for
-/// register x0.
-pub fn syscall(number: u64, args: [u64; 6]) -> u64 {
-    run(Event::Syscall { number, args }).expect("the core returns from every syscall")
+/// Carries out a syscall of the running process, whose registers its trap
+/// saved in `frame`. After a switch, `frame` holds the registers of the
+/// process that runs then.
+pub fn syscall(frame: &mut arch::TrapFrame) {
+    let x = &frame.x;
+    let event = Event::Syscall {
+        number: x[8],
+        args: [x[0], x[1], x[2], x[3], x[4], x[5]],
+    };
+    if let Some(value) = run(event, Some(frame)) {
+        frame.x[0] = value;
+    }
 }
 
 /// Handles an IRQ from user space: typed bytes, which the core echoes and
@@ -343,7 +356,7 @@ pub fn interrupt() {
     if intid == uart::INTID {
         let bytes = uart::take_input();
         if !bytes.is_empty() {
-            run(Event::Input { bytes });
+            run(Event::Input { bytes }, None);
         }
     }
     arch::gic::end(intid);
@@ -351,8 +364,9 @@ pub fn interrupt() {
 
 /// Hands `event` to the core and carries out the actions it returns, and
 /// those of the events they lead to, until none follows; returns the value a
-/// syscall returns, if one does.
-fn run(first: Event) -> Option<u64> {
+/// syscall returns, if one does. `frame` holds the registers of the process
+/// that trapped, for a syscall, which may fork or switch processes.
+fn run(first: Event, mut frame: Option<&mut arch::TrapFrame>) -> Option<u64> {
     // SAFETY: a trap handler calls this, and holds no other reference.
     let kernel = unsafe { kernel() };
     let mut event = first;
@@ -403,10 +417,39 @@ fn run(first: Event) -> Option<u64> {
                 Action::Unimplemented(number) => {
                     println!("toykernel: unimplemented syscall {number}");
                 },
-                // FIXME: step 6b4 copies frames and switches between
-                // processes' registers.
-                Action::Fork { .. } | Action::Switch { .. } => {
-                    panic!("processes come in step 6b4")
+                Action::Fork { pid, sp, copies } => {
+                    let frame = frame.as_deref().expect("only a syscall forks");
+                    // shortcut: each copy invalidates the whole instruction
+                    // cache; sync only executable pages' frames when forking
+                    // grows slow.
+                    for (from, to) in copies {
+                        fill_frame(to, frame_bytes(from, PAGE_SIZE as usize));
+                        arch::sync_instructions(frame_bytes(to, PAGE_SIZE as usize));
+                    }
+                    let mut child = arch::save_context(frame);
+                    child.frame.x[0] = 0;
+                    if sp != 0 {
+                        child.frame.sp = sp;
+                    }
+                    kernel.contexts.insert(pid, child);
+                },
+                Action::Switch { pid, save } => {
+                    let frame = frame.as_deref_mut().expect("only a syscall switches");
+                    if save {
+                        kernel
+                            .contexts
+                            .insert(kernel.pid, arch::save_context(frame));
+                    }
+                    let next = kernel
+                        .contexts
+                        .remove(&pid)
+                        .expect("the core switches to a process that was running");
+                    arch::load_context(frame, &next);
+                    kernel.pid = pid;
+                    let tables = kernel.state.tables();
+                    write_tables(tables);
+                    // SAFETY: the tables are written.
+                    unsafe { arch::use_tables(tables.table_frame(0) * PAGE_SIZE) };
                 },
                 Action::Halt => panic!("no process can run"),
             }

@@ -17,11 +17,12 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 /// What the kernel prints when something went wrong that it cannot carry on
 /// from. Each ends in a power-off as clean as a normal end, so only the
 /// output tells them apart.
-const FAILURES: [&str; 4] = [
+const FAILURES: [&str; 5] = [
     "toykernel: panic",
     "toykernel: kernel fault",
     "toykernel: unexpected exception",
-    "toykernel: init faulted",
+    "toykernel: user code faulted",
+    "toykernel: user code trapped",
 ];
 
 /// Boots the kernel with `cmdline` as its command line, and returns what it
@@ -162,9 +163,11 @@ fn qemu(cmdline: &str) -> Command {
 #[test]
 #[ignore = "needs the kernel image; run `just kernel-boot-test`"]
 fn runs_init_in_user_mode() {
-    // init.s checks each outcome of `write`, and exits with status 0 only if
-    // every one was as expected; its output comes from its two writes that
-    // succeed, the second cut short by a fault.
+    // init.s checks each outcome of `write`, and that a forked child's
+    // registers, TPIDR_EL0 and the floating-point ones included, leave the
+    // parent's; it exits with status 0 only if every one was as expected.
+    // Its output comes from its two writes that succeed, the second cut
+    // short by a fault.
     let output = boot("");
     assert_eq!(
         output,
@@ -444,4 +447,23 @@ fn sleep_takes_its_time() {
         Duration::from_secs(1) <= slept && slept < Duration::from_secs(3),
         "init took {slept:?}"
     );
+}
+
+#[test]
+#[ignore = "needs the kernel image; run `just kernel-boot-test`"]
+fn the_shell_forks_and_waits() {
+    // A subshell is a forked child: it changes its copy of the positional
+    // parameter, and exits with 3, which the parent's `wait4` reports. A
+    // second child shows the first was collected. No `=` in the script:
+    // the command line would make the word an environment variable.
+    let output = boot(
+        r#"init=/bin/sh -c "set -- 1; (set -- 2; echo child $1; exit 3); echo parent $1 status $?; (exit 4); echo again $?""#,
+    );
+    let child = output.find("child 2\n").expect(&output);
+    let parent = output.find("parent 1 status 3\n").expect(&output);
+    let again = output.find("again 4\n").expect(&output);
+    let exit = output
+        .find("toykernel: init exited with status 0")
+        .expect(&output);
+    assert!(child < parent && parent < again && again < exit, "{output}");
 }
