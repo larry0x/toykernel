@@ -186,7 +186,7 @@ pub open spec fn close_spec(a: Files, b: Files, fd: u64, r: i64) -> bool {
 }
 
 #[allow(unused_variables, reason = "the specifications use it, and the normal build erases those")]
-pub fn close(fs: &Fs, files: &mut Files, fd: u64) -> (r: i64)
+pub(in crate::core) fn close(fs: &Fs, files: &mut Files, fd: u64) -> (r: i64)
     requires
         old(files).wf(),
         files_ok(*fs, *old(files)),
@@ -208,7 +208,7 @@ pub fn close(fs: &Fs, files: &mut Files, fd: u64) -> (r: i64)
 }
 
 /// Closes every descriptor, as exit does.
-pub fn close_all(fs: &Fs, files: &mut Files)
+pub(in crate::core) fn close_all(fs: &Fs, files: &mut Files)
     requires
         old(files).wf(),
         files_ok(*fs, *old(files)),
@@ -251,7 +251,7 @@ pub open spec fn exec_fd(a: Files, d: int) -> Option<Fd> {
 }
 
 /// Closes every descriptor with close-on-exec set, as `execve` does.
-pub fn close_cloexec(fs: &Fs, files: &mut Files)
+pub(in crate::core) fn close_cloexec(fs: &Fs, files: &mut Files)
     requires
         old(files).wf(),
         files_ok(*fs, *old(files)),
@@ -301,7 +301,7 @@ pub open spec fn dup_spec(a: Files, b: Files, fd: u64, r: i64) -> bool {
 }
 
 #[allow(unused_variables, reason = "the specifications use it, and the normal build erases those")]
-pub fn dup(fs: &Fs, files: &mut Files, fd: u64) -> (r: i64)
+pub(in crate::core) fn dup(fs: &Fs, files: &mut Files, fd: u64) -> (r: i64)
     requires
         old(files).wf(),
         files_ok(*fs, *old(files)),
@@ -329,7 +329,7 @@ pub open spec fn dup3_spec(a: Files, b: Files, fd: u64, new: u64, flags: u64, r:
 }
 
 #[allow(unused_variables, reason = "the specifications use it, and the normal build erases those")]
-pub fn dup3(fs: &Fs, files: &mut Files, fd: u64, new: u64, flags: u64) -> (r: i64)
+pub(in crate::core) fn dup3(fs: &Fs, files: &mut Files, fd: u64, new: u64, flags: u64) -> (r: i64)
     requires
         old(files).wf(),
         files_ok(*fs, *old(files)),
@@ -393,7 +393,7 @@ pub open spec fn fcntl_spec(a: Files, b: Files, fd: u64, cmd: u64, arg: u64, r: 
 }
 
 #[allow(unused_variables, reason = "the specifications use it, and the normal build erases those")]
-pub fn fcntl(fs: &Fs, files: &mut Files, fd: u64, cmd: u64, arg: u64) -> (r: i64)
+pub(in crate::core) fn fcntl(fs: &Fs, files: &mut Files, fd: u64, cmd: u64, arg: u64) -> (r: i64)
     requires
         old(files).wf(),
         files_ok(*fs, *old(files)),
@@ -497,7 +497,8 @@ pub open spec fn lseek_spec(
     }
 }
 
-pub fn lseek(fs: &Fs, files: &mut Files, fd: u64, offset: i64, whence: u64) -> (r: i64)
+pub(in crate::core) fn lseek(fs: &Fs, files: &mut Files, fd: u64, offset: i64, whence: u64) -> (r:
+    i64)
     requires
         old(files).wf(),
         fs.wf(),
@@ -618,8 +619,14 @@ pub open spec fn read_spec(
 }
 
 #[allow(unused_variables, reason = "the specifications use it, and the normal build erases those")]
-pub fn read(fs: &Fs, files: &Files, fd: u64, buf: u64, count: u64, initramfs_len: usize) -> (r:
-    ReadStart)
+pub(in crate::core) fn read(
+    fs: &Fs,
+    files: &Files,
+    fd: u64,
+    buf: u64,
+    count: u64,
+    initramfs_len: usize,
+) -> (r: ReadStart)
     requires
         files.wf(),
         fs.wf(),
@@ -714,8 +721,14 @@ pub open spec fn read_done_spec(
 }
 
 #[allow(unused_variables, reason = "the specifications use it, and the normal build erases those")]
-pub fn read_done(fs: &Fs, files: &mut Files, fd: usize, offset: u64, asked: u64, len: u64) -> (r:
-    i64)
+pub(in crate::core) fn read_done(
+    fs: &Fs,
+    files: &mut Files,
+    fd: usize,
+    offset: u64,
+    asked: u64,
+    len: u64,
+) -> (r: i64)
     requires
         old(files).wf(),
         files_ok(*fs, *old(files)),
@@ -994,7 +1007,7 @@ fn open_from(fs: &Fs, files: &mut Files, start: usize, path: &[u8], flags: u64, 
     }
 }
 
-pub fn open(
+pub(in crate::core) fn open(
     fs: &Fs,
     files: &mut Files,
     cwd: usize,
@@ -1085,7 +1098,7 @@ pub open spec fn lookup_spec(
     }
 }
 
-pub fn lookup(
+pub(in crate::core) fn lookup(
     fs: &Fs,
     files: &Files,
     cwd: usize,

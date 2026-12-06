@@ -42,9 +42,8 @@ pub const STACK_BOTTOM: u64 = STACK_TOP - STACK_PAGES * PAGE;
 /// Maps the built-in test program's code page, executable by user code, and
 /// its stack page, writable by user code, into the empty `memory`. Returns
 /// their frames; afterwards nothing else is mapped.
-pub fn load_test_program(memory: &mut Memory, frames: &mut FrameAllocator) -> (r: Option<
-    (u64, u64),
->)
+pub(in crate::core) fn load_test_program(memory: &mut Memory, frames: &mut FrameAllocator) -> (r:
+    Option<(u64, u64)>)
     requires
         old(memory).wf(),
         old(memory).fits(*old(frames)),
@@ -121,7 +120,7 @@ pub open spec fn fills_ok(memory: Memory, fills: Seq<PageFill>, file_len: u64) -
 /// how to fill each page: no copy runs past its frame or past the file,
 /// which is `file_len` bytes long.
 #[allow(unused_variables, reason = "only the specification reads file_len")]
-pub fn load(
+pub(in crate::core) fn load(
     memory: &mut Memory,
     frames: &mut FrameAllocator,
     exe: &Executable,

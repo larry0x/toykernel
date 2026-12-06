@@ -595,7 +595,7 @@ impl Fs {
     }
 
     /// [`Fs::children`], computed.
-    pub fn list(&self, dir: usize) -> (r: Vec<(usize, Vec<u8>)>)
+    pub(in crate::core) fn list(&self, dir: usize) -> (r: Vec<(usize, Vec<u8>)>)
         requires
             self.wf(),
         ensures
@@ -737,7 +737,7 @@ impl Fs {
     /// The path of directory `dir`, as `getcwd` reports it: `/`, then the
     /// names that lead from the root to it, separated by `/`. Its
     /// components are those names.
-    pub fn path_of(&self, dir: usize) -> (r: Vec<u8>)
+    pub(in crate::core) fn path_of(&self, dir: usize) -> (r: Vec<u8>)
         requires
             self.wf(),
             self.named_all(),
@@ -833,7 +833,7 @@ impl Fs {
     /// root.
     /// shortcut: the archive's `.` entry does not set the root's mode and
     /// owner; read it when an initramfs needs another.
-    pub fn new() -> (r: Fs)
+    pub(in crate::core) fn new() -> (r: Fs)
         ensures
             r.wf(),
             r.named_all(),
@@ -861,7 +861,7 @@ impl Fs {
     }
 
     /// Inode `ino`.
-    pub fn get(&self, ino: usize) -> (r: &Inode)
+    pub(in crate::core) fn get(&self, ino: usize) -> (r: &Inode)
         requires
             self.wf(),
             ino < self.len(),
@@ -872,7 +872,7 @@ impl Fs {
     }
 
     /// The number of inodes.
-    pub fn count(&self) -> (r: usize)
+    pub(in crate::core) fn count(&self) -> (r: usize)
         requires
             self.wf(),
         ensures
@@ -883,7 +883,8 @@ impl Fs {
 
     /// The inode of the entry named by the `len` bytes of `buf` at `at` in
     /// directory `dir`, if it has one.
-    pub fn lookup(&self, dir: usize, buf: &[u8], at: usize, len: usize) -> (r: Option<usize>)
+    pub(in crate::core) fn lookup(&self, dir: usize, buf: &[u8], at: usize, len: usize) -> (r:
+        Option<usize>)
         requires
             self.wf(),
             at + len <= buf@.len(),
@@ -996,10 +997,13 @@ impl Fs {
     /// The inode `path` names, looked up from directory `cwd` if it is
     /// relative, for `creds`; following a symlink it ends in if
     /// `follow_last`, or if a `/` follows it.
-    pub fn resolve(&self, cwd: usize, path: &[u8], follow_last: bool, creds: Creds) -> (r: Result<
-        usize,
-        i64,
-    >)
+    pub(in crate::core) fn resolve(
+        &self,
+        cwd: usize,
+        path: &[u8],
+        follow_last: bool,
+        creds: Creds,
+    ) -> (r: Result<usize, i64>)
         requires
             self.wf(),
             self.is_dir(cwd as int),
@@ -1148,7 +1152,10 @@ impl Fs {
     /// `execve` would run, looked up as Linux's `do_open_execat` does. A
     /// file that is not regular, or that `creds` may not execute, gives
     /// `EACCES`.
-    pub fn open_exec(&self, cwd: usize, path: &[u8], creds: Creds) -> (r: Result<usize, i64>)
+    pub(in crate::core) fn open_exec(&self, cwd: usize, path: &[u8], creds: Creds) -> (r: Result<
+        usize,
+        i64,
+    >)
         requires
             self.wf(),
             self.is_dir(cwd as int),
@@ -1393,7 +1400,7 @@ impl Fs {
     }
 
     /// The tree the archive holds. Every regular file's data lies in it.
-    pub fn from_archive(archive: &[u8]) -> (r: Result<Fs, Error>)
+    pub(in crate::core) fn from_archive(archive: &[u8]) -> (r: Result<Fs, Error>)
         ensures
             r matches Ok(fs) ==> fs.wf() && fs.named_all() && fs.files_in(archive@.len() as int),
     {

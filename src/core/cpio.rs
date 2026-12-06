@@ -178,7 +178,7 @@ fn is_trailer(archive: &[u8], at: usize, len: usize) -> bool
 
 /// Reads the entries of the archive, up to its trailer. Every read stays
 /// inside the archive, and every entry's name and data lie in it.
-pub fn parse(archive: &[u8]) -> (r: Result<Vec<Entry>, Error>)
+pub(in crate::core) fn parse(archive: &[u8]) -> (r: Result<Vec<Entry>, Error>)
     ensures
         r matches Ok(entries) ==> {
             &&& entries@.len() <= MAX_ENTRIES
@@ -316,7 +316,7 @@ pub mod tests {
 
     /// An archive in the newc format, with these entries: name, mode, and
     /// data; owned by root. Every character device is the console, 5, 1.
-    pub fn archive(entries: &[(&str, u32, &[u8])]) -> Vec<u8> {
+    pub(in crate::core) fn archive(entries: &[(&str, u32, &[u8])]) -> Vec<u8> {
         let mut out = Vec::new();
         let mut push = |name: &str, mode: u32, data: &[u8]| {
             let rdev = if mode & 0o170000 == 0o020000 {

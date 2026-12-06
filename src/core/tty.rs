@@ -121,7 +121,7 @@ impl Termios {
     /// and newline, canonical mode with echo, and Linux's default control
     /// characters (`^C`, `^\`, DEL to erase, `^U` to kill, `^D` for end of
     /// file, and the rest).
-    pub fn console() -> (r: Termios)
+    pub(in crate::core) fn console() -> (r: Termios)
         ensures
             r == console_termios(),
     {
@@ -691,7 +691,7 @@ pub open spec fn winsize_bytes(w: (u16, u16, u16, u16)) -> Seq<u8> {
 }
 
 /// [`termios_bytes`], computed.
-pub fn termios_to_bytes(t: Termios) -> (r: Vec<u8>)
+pub(in crate::core) fn termios_to_bytes(t: Termios) -> (r: Vec<u8>)
     ensures
         r@ == termios_bytes(t),
 {
@@ -718,7 +718,7 @@ pub fn termios_to_bytes(t: Termios) -> (r: Vec<u8>)
 }
 
 /// [`winsize_bytes`], computed.
-pub fn winsize_to_bytes(w: (u16, u16, u16, u16)) -> (r: Vec<u8>)
+pub(in crate::core) fn winsize_to_bytes(w: (u16, u16, u16, u16)) -> (r: Vec<u8>)
     ensures
         r@ == winsize_bytes(w),
 {
@@ -772,7 +772,7 @@ fn u16_at(b: &[u8], at: usize) -> (r: u16)
 }
 
 /// The settings whose bytes are the first 36 of `b`.
-pub fn termios_from_bytes(b: &[u8]) -> (r: Termios)
+pub(in crate::core) fn termios_from_bytes(b: &[u8]) -> (r: Termios)
     requires
         b@.len() >= TERMIOS_SIZE,
     ensures
@@ -806,7 +806,7 @@ pub fn termios_from_bytes(b: &[u8]) -> (r: Termios)
 }
 
 /// The window size whose bytes are the first 8 of `b`.
-pub fn winsize_from_bytes(b: &[u8]) -> (r: (u16, u16, u16, u16))
+pub(in crate::core) fn winsize_from_bytes(b: &[u8]) -> (r: (u16, u16, u16, u16))
     requires
         b@.len() >= WINSIZE_SIZE,
     ensures
@@ -927,7 +927,7 @@ impl Tty {
     }
 
     /// The settings.
-    pub fn get_termios(&self) -> (r: Termios)
+    pub(in crate::core) fn get_termios(&self) -> (r: Termios)
         ensures
             r == self.settings(),
     {
@@ -935,7 +935,7 @@ impl Tty {
     }
 
     /// The window size.
-    pub fn get_winsize(&self) -> (r: (u16, u16, u16, u16))
+    pub(in crate::core) fn get_winsize(&self) -> (r: (u16, u16, u16, u16))
         ensures
             r == self.window(),
     {
@@ -943,7 +943,7 @@ impl Tty {
     }
 
     /// Changes the settings, and nothing else.
-    pub fn set_termios(&mut self, t: Termios)
+    pub(in crate::core) fn set_termios(&mut self, t: Termios)
         requires
             old(self).wf(),
         ensures
@@ -959,7 +959,7 @@ impl Tty {
     }
 
     /// Changes the window size, and nothing else.
-    pub fn set_winsize(&mut self, w: (u16, u16, u16, u16))
+    pub(in crate::core) fn set_winsize(&mut self, w: (u16, u16, u16, u16))
         requires
             old(self).wf(),
         ensures
@@ -976,7 +976,7 @@ impl Tty {
 
     /// A console with its default settings, an empty window size, and no
     /// input.
-    pub fn new() -> (r: Tty)
+    pub(in crate::core) fn new() -> (r: Tty)
         ensures
             r.wf(),
             r.settings() == console_termios(),
@@ -1005,7 +1005,7 @@ impl Tty {
     /// Takes typed byte `c`, as [`cook`] says, and returns the bytes to
     /// echo, after output processing ([`out`]), which moves the columns. A
     /// line it completes joins the record of cooked bytes.
-    pub fn input(&mut self, c: u8) -> (echo: Vec<u8>)
+    pub(in crate::core) fn input(&mut self, c: u8) -> (echo: Vec<u8>)
         requires
             old(self).wf(),
         ensures
@@ -1165,7 +1165,7 @@ impl Tty {
 
     /// Takes typed `bytes`, one after another, as [`type_bytes`] says, and
     /// returns everything they echo.
-    pub fn feed(&mut self, bytes: &[u8]) -> (echo: Vec<u8>)
+    pub(in crate::core) fn feed(&mut self, bytes: &[u8]) -> (echo: Vec<u8>)
         requires
             old(self).wf(),
         ensures
@@ -1211,7 +1211,7 @@ impl Tty {
 
     /// The start of the oldest completed line, up to `count` bytes, which
     /// [`Tty::read`] would take, without taking it; `None` without a line.
-    pub fn peek(&self, count: usize) -> (r: Option<Vec<u8>>)
+    pub(in crate::core) fn peek(&self, count: usize) -> (r: Option<Vec<u8>>)
         requires
             self.wf(),
         ensures
@@ -1259,7 +1259,7 @@ impl Tty {
     }
 
     /// Whether a completed line waits for `read`.
-    pub fn has_line(&self) -> (r: bool)
+    pub(in crate::core) fn has_line(&self) -> (r: bool)
         requires
             self.wf(),
         ensures
@@ -1271,7 +1271,7 @@ impl Tty {
     /// Writes `bytes` to the terminal, as a program's `write` does: returns
     /// what [`out`] sends, and moves the columns as it says. Nothing else
     /// changes.
-    pub fn output(&mut self, bytes: &[u8]) -> (sent: Vec<u8>)
+    pub(in crate::core) fn output(&mut self, bytes: &[u8]) -> (sent: Vec<u8>)
         requires
             old(self).wf(),
         ensures
@@ -1335,7 +1335,7 @@ impl Tty {
     /// for a `read` in canonical mode: at most one line. `None` when there
     /// is no completed line, which changes nothing. An empty line, an end
     /// of file, gives no byte and is taken.
-    pub fn read(&mut self, count: usize) -> (r: Option<Vec<u8>>)
+    pub(in crate::core) fn read(&mut self, count: usize) -> (r: Option<Vec<u8>>)
         requires
             old(self).wf(),
             count > 0,
@@ -1439,7 +1439,7 @@ impl Tty {
 
     /// Discards the line being edited and every completed line, which
     /// count as taken.
-    pub fn flush(&mut self)
+    pub(in crate::core) fn flush(&mut self)
         requires
             old(self).wf(),
         ensures

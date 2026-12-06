@@ -136,7 +136,7 @@ pub open spec fn table_size(h: Header) -> int {
 }
 
 /// Reads the ELF header from `head`, the file's first bytes.
-pub fn parse_header(head: &[u8]) -> (r: Result<Header, Error>)
+pub(in crate::core) fn parse_header(head: &[u8]) -> (r: Result<Header, Error>)
     ensures
         r matches Ok(h) ==> h.phnum <= MAX_PHNUM && h.phoff <= u64::MAX - MAX_PHNUM * PHENT,
 {
@@ -183,7 +183,10 @@ pub fn parse_header(head: &[u8]) -> (r: Result<Header, Error>)
 
 /// Reads the loadable segments from `table`, the program headers `h` names,
 /// of a file of `file_len` bytes.
-pub fn parse_segments(h: Header, table: &[u8], file_len: u64) -> (r: Result<Executable, Error>)
+pub(in crate::core) fn parse_segments(h: Header, table: &[u8], file_len: u64) -> (r: Result<
+    Executable,
+    Error,
+>)
     requires
         h.phnum <= MAX_PHNUM,
         h.phoff <= u64::MAX - MAX_PHNUM * PHENT,
@@ -284,7 +287,7 @@ pub fn parse_segments(h: Header, table: &[u8], file_len: u64) -> (r: Result<Exec
 
 /// Reads the loadable segments, and where the program headers are, from the
 /// executable `file`.
-pub fn parse(file: &[u8]) -> (r: Result<Executable, Error>)
+pub(in crate::core) fn parse(file: &[u8]) -> (r: Result<Executable, Error>)
     ensures
         r matches Ok(exe) ==> {
             &&& forall|i: int|

@@ -152,7 +152,7 @@ proof fn lemma_page_bits(frame: u64, attr: u64, ro: u64, user: u64, pxn: u64, ux
 }
 
 /// The page descriptor for `m`. Decoding it gives back `m`.
-pub fn encode_page(m: Mapping) -> (d: u64)
+pub(in crate::core) fn encode_page(m: Mapping) -> (d: u64)
     requires
         m.frame < FRAME_LIMIT,
     ensures
@@ -201,7 +201,7 @@ pub fn encode_page(m: Mapping) -> (d: u64)
 
 /// The table descriptor pointing to the table in frame `frame`. Decoding it
 /// gives back `frame`.
-pub fn encode_table(frame: u64) -> (d: u64)
+pub(in crate::core) fn encode_table(frame: u64) -> (d: u64)
     requires
         frame < FRAME_LIMIT,
     ensures
@@ -771,7 +771,7 @@ impl PageTables {
     }
 
     /// Tables with one level-0 table, in `frame`, which maps nothing.
-    pub fn new(frame: u64) -> (r: Self)
+    pub(in crate::core) fn new(frame: u64) -> (r: Self)
         requires
             frame < FRAME_LIMIT,
         ensures
@@ -855,7 +855,7 @@ impl PageTables {
     }
 
     /// The frame of table `t`.
-    pub fn table_frame(&self, t: usize) -> (r: u64)
+    pub(in crate::core) fn table_frame(&self, t: usize) -> (r: u64)
         requires
             self.wf(),
             t < self.len(),
@@ -868,7 +868,7 @@ impl PageTables {
     /// Unmaps virtual page `vpn`, and returns what it mapped to, if
     /// anything. Afterwards `vpn` translates to nothing, and no other page's
     /// translation changes.
-    pub fn unmap(&mut self, vpn: u64) -> (r: Option<Mapping>)
+    pub(in crate::core) fn unmap(&mut self, vpn: u64) -> (r: Option<Mapping>)
         requires
             old(self).wf(),
             vpn < VPN_LIMIT,
@@ -950,7 +950,7 @@ impl PageTables {
     }
 
     /// Frees every table's frame, giving `frames` back what the tables took.
-    pub fn release(&self, frames: &mut FrameAllocator)
+    pub(in crate::core) fn release(&self, frames: &mut FrameAllocator)
         requires
             self.wf(),
             old(frames).wf(),
@@ -1008,7 +1008,7 @@ impl PageTables {
     }
 
     /// What virtual page `vpn` translates to: [`PageTables::translate`], computed.
-    pub fn lookup(&self, vpn: u64) -> (r: Option<Mapping>)
+    pub(in crate::core) fn lookup(&self, vpn: u64) -> (r: Option<Mapping>)
         requires
             self.wf(),
             vpn < VPN_LIMIT,
@@ -1055,7 +1055,7 @@ impl PageTables {
     }
 
     /// Frees the frame of every page the tables map, and no other frame.
-    pub fn free_pages(&self, frames: &mut FrameAllocator)
+    pub(in crate::core) fn free_pages(&self, frames: &mut FrameAllocator)
         requires
             self.wf(),
             old(frames).wf(),
@@ -1213,7 +1213,7 @@ impl PageTables {
 
     /// Every page the tables map, with its mapping; a page may be listed
     /// more than once.
-    pub fn pages(&self) -> (r: Vec<(u64, Mapping)>)
+    pub(in crate::core) fn pages(&self) -> (r: Vec<(u64, Mapping)>)
         requires
             self.wf(),
         ensures
@@ -1348,7 +1348,7 @@ impl PageTables {
         }
     }
 
-    pub fn descriptor(&self, t: usize, k: usize) -> (d: u64)
+    pub(in crate::core) fn descriptor(&self, t: usize, k: usize) -> (d: u64)
         requires
             self.wf(),
             t < self.len(),
@@ -1499,10 +1499,8 @@ impl PageTables {
     /// Maps virtual page `vpn` to `m`, taking frames for new tables from
     /// `frames`. On success, `vpn` translates to `m`, and no other page's
     /// translation changes. On failure, no translation changes.
-    pub fn map(&mut self, frames: &mut FrameAllocator, vpn: u64, m: Mapping) -> (r: Result<
-        (),
-        MapError,
-    >)
+    pub(in crate::core) fn map(&mut self, frames: &mut FrameAllocator, vpn: u64, m: Mapping) -> (r:
+        Result<(), MapError>)
         requires
             old(self).wf(),
             old(frames).wf(),

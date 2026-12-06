@@ -8,7 +8,7 @@ verus! {
 pub const PAGE_SIZE: u64 = 4096;
 
 /// Rounds `addr` down to a multiple of [`PAGE_SIZE`].
-pub fn align_down(addr: u64) -> (aligned: u64)
+pub(in crate::core) fn align_down(addr: u64) -> (aligned: u64)
     ensures
         aligned % PAGE_SIZE == 0,
         aligned <= addr,

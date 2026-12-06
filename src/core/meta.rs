@@ -42,7 +42,7 @@ pub open spec fn zeros(n: nat) -> Seq<u8> {
 }
 
 /// Appends the `n` low bytes of `v` to `out`, least significant first.
-pub fn push_le(out: &mut Vec<u8>, v: u64, n: usize)
+pub(in crate::core) fn push_le(out: &mut Vec<u8>, v: u64, n: usize)
     requires
         n <= 8,
     ensures
@@ -63,7 +63,7 @@ pub fn push_le(out: &mut Vec<u8>, v: u64, n: usize)
 }
 
 /// Appends `n` zero bytes to `out`.
-pub fn push_zeros(out: &mut Vec<u8>, n: usize)
+pub(in crate::core) fn push_zeros(out: &mut Vec<u8>, n: usize)
     ensures
         final(out)@ == old(out)@ + zeros(n as nat),
 {
@@ -211,7 +211,7 @@ fn count(fs: &Fs, ino: usize) -> (r: (u64, u64))
 }
 
 /// [`stat_bytes`], computed.
-pub fn stat(fs: &Fs, ino: usize) -> (r: Vec<u8>)
+pub(in crate::core) fn stat(fs: &Fs, ino: usize) -> (r: Vec<u8>)
     requires
         fs.wf(),
         ino < fs.len(),
@@ -360,7 +360,7 @@ fn push_record(out: &mut Vec<u8>, fs: &Fs, ino: usize, name: &[u8], next: u64)
 
 /// [`dents`], computed, for directory `dir` from position `pos`: the bytes,
 /// and the position after the last record.
-pub fn getdents(fs: &Fs, dir: usize, pos: u64, room: u64) -> (r: (Vec<u8>, u64))
+pub(in crate::core) fn getdents(fs: &Fs, dir: usize, pos: u64, room: u64) -> (r: (Vec<u8>, u64))
     requires
         fs.wf(),
         fs.is_dir(dir as int),

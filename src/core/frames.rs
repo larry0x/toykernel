@@ -63,7 +63,7 @@ impl FrameAllocator {
 
     /// An allocator for the `count` frames from frame `first`, all
     /// unallocated.
-    pub fn new(first: u64, count: usize) -> (r: Self)
+    pub(in crate::core) fn new(first: u64, count: usize) -> (r: Self)
         requires
             first + count <= u64::MAX + 1,
         ensures
@@ -102,7 +102,7 @@ impl FrameAllocator {
     }
 
     /// Whether every frame of the range is below `limit`.
-    pub fn below(&self, limit: u64) -> (r: bool)
+    pub(in crate::core) fn below(&self, limit: u64) -> (r: bool)
         requires
             self.wf(),
         ensures
@@ -153,7 +153,7 @@ impl FrameAllocator {
     /// Allocates an unallocated frame, and returns its number; or returns
     /// `None` if every frame is allocated. It never returns a frame that is
     /// already allocated.
-    pub fn alloc(&mut self) -> (r: Option<u64>)
+    pub(in crate::core) fn alloc(&mut self) -> (r: Option<u64>)
         requires
             old(self).wf(),
         ensures
@@ -193,7 +193,7 @@ impl FrameAllocator {
 
     /// Frees the allocated frame `f`; or, if `f` is not allocated, changes
     /// nothing and returns an error.
-    pub fn free(&mut self, f: u64) -> (r: Result<(), FreeError>)
+    pub(in crate::core) fn free(&mut self, f: u64) -> (r: Result<(), FreeError>)
         requires
             old(self).wf(),
         ensures

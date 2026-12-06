@@ -1027,7 +1027,12 @@ impl KernelState {
     /// `initramfs_len` bytes. Its current directory is the root, and, as
     /// Linux does for init, it has `/dev/console` open for reading and
     /// writing on descriptors 0, 1, and 2, if the tree has it.
-    pub fn new(frames: FrameAllocator, memory: Memory, fs: Fs, initramfs_len: usize) -> (r: Self)
+    pub(in crate::core) fn new(
+        frames: FrameAllocator,
+        memory: Memory,
+        fs: Fs,
+        initramfs_len: usize,
+    ) -> (r: Self)
         requires
             memory.wf(),
             memory.fits(frames),
