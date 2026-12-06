@@ -1,11 +1,12 @@
 //! File descriptors: a process's table of descriptors, each referring to an
 //! open file, its inode, offset, and flags. After `dup`, several descriptors
-//! share one open file, and with it one offset.
+//! share one open file, and with it one offset; after `fork`, several
+//! processes' descriptors do.
 //!
 //! Both tables have [`MAX_FDS`] slots. Each open file counts the descriptors
 //! referring to it, in every process: closing the last one frees it. The
 //! descriptors of the running process are in [`Files`], beside the open
-//! files.
+//! files; the other processes' wait in an [`Fds`] each.
 
 use super::kernel::EBADF;
 use alloc::vec::Vec;
@@ -48,6 +49,11 @@ pub struct Files {
     fds: Vec<Option<Fd>>,
     files: Vec<Option<OpenFile>>,
     counts: Vec<u64>,
+}
+
+/// A descriptor table of a process that is not running.
+pub struct Fds {
+    fds: Vec<Option<Fd>>,
 }
 
 /// Whether descriptor slot `fd` refers to open file `i`.
@@ -130,6 +136,16 @@ proof fn lemma_refs_len(s: Seq<Option<Fd>>, i: int)
     }
 }
 
+/// The references among the first `k + 1` descriptors.
+proof fn lemma_refs_take(s: Seq<Option<Fd>>, k: int, i: int)
+    requires
+        0 <= k < s.len(),
+    ensures
+        refs(s.take(k + 1), i) == refs(s.take(k), i) + one(s[k], i),
+{
+    assert(s.take(k + 1).drop_last() =~= s.take(k));
+}
+
 /// Whether `b` is `a` with `file` opened on descriptor `d`, the lowest closed
 /// one, in a slot no open file used, and which `execve` closes if
 /// `cloexec`; with no other descriptor or open file changed.
@@ -201,6 +217,23 @@ pub open spec fn file_set(a: Files, b: Files, d: int, file: OpenFile) -> bool {
 /// processes' descriptors as `a`.
 pub open spec fn same_others(a: Files, b: Files) -> bool {
     forall|i: int| 0 <= i < MAX_FDS ==> #[trigger] b.others(i) == a.others(i)
+}
+
+impl Fds {
+    /// Descriptor `d`.
+    pub closed spec fn fd(&self, d: int) -> Option<Fd> {
+        self.fds@[d]
+    }
+
+    /// How many descriptors refer to open file `i`.
+    pub closed spec fn held(&self, i: int) -> nat {
+        refs(self.fds@, i)
+    }
+
+    /// The table has `MAX_FDS` slots.
+    pub closed spec fn wf(&self) -> bool {
+        self.fds@.len() == MAX_FDS
+    }
 }
 
 impl Files {
@@ -685,7 +718,111 @@ impl Files {
         self.files.set(f.file, Some(file));
     }
 
+    /// A copy of the running process's descriptors, for a child it forks:
+    /// they refer to the same open files, which count the copy's references
+    /// as other processes'.
+    pub fn fork(&mut self) -> (r: Fds)
+        requires
+            old(self).wf(),
+            forall|i: int| 0 <= i < MAX_FDS ==> old(self).others(i) + old(self).held(i) <= MAX_SHARED,
+        ensures
+            final(self).wf(),
+            r.wf(),
+            forall|d: int| 0 <= d < MAX_FDS ==> #[trigger] final(self).fd(d) == old(self).fd(d) && r.fd(d) == old(self).fd(d),
+            forall|i: int| 0 <= i < MAX_FDS ==> #[trigger] final(self).file(i) == old(self).file(i),
+            forall|i: int|
+                0 <= i < MAX_FDS ==> #[trigger] final(self).others(i) == old(self).others(i) + old(self).held(i),
+            forall|i: int| 0 <= i < MAX_FDS ==> #[trigger] r.held(i) == old(self).held(i),
+    {
+        let ghost a = *self;
+        let mut copy: Vec<Option<Fd>> = Vec::new();
+        let mut k = 0;
+        while k < MAX_FDS
+            invariant
+                a.wf(),
+                k <= MAX_FDS,
+                self.fds@ == a.fds@,
+                self.files@ == a.files@,
+                self.counts@.len() == MAX_FDS,
+                copy@ == a.fds@.take(k as int),
+                forall|i: int| 0 <= i < MAX_FDS ==> #[trigger] self.counts@[i] == a.counts@[i] + refs(a.fds@.take(k as int), i),
+            decreases MAX_FDS - k,
+        {
+            let fd = self.fds[k];
+            proof {
+                assert forall|i: int| 0 <= i < MAX_FDS implies #[trigger] refs(a.fds@.take(k + 1), i) == refs(a.fds@.take(k as int), i)
+                    + one(fd, i) by {
+                    lemma_refs_take(a.fds@, k as int, i);
+                }
+            }
+            if let Some(f) = fd {
+                proof {
+                    lemma_refs_len(a.fds@.take(k as int), f.file as int);
+                    lemma_refs_len(a.fds@, f.file as int);
+                }
+                let c = self.counts[f.file];
+                self.counts.set(f.file, c + 1);
+            }
+            copy.push(fd);
+            k += 1;
+            proof {
+                assert(copy@ =~= a.fds@.take(k as int));
+            }
+        }
+        proof {
+            assert(a.fds@.take(MAX_FDS as int) =~= a.fds@);
+            assert(copy@ =~= a.fds@);
+            assert forall|i: int| 0 <= i < MAX_FDS implies (self.files@[i] is Some <==> #[trigger] self.counts@[i] > 0) && refs(
+                self.fds@,
+                i,
+            ) <= self.counts@[i] <= refs(self.fds@, i) + MAX_SHARED by {
+                assert(a.others(i) + a.held(i) <= MAX_SHARED);
+                assert(a.files@[i] is Some <==> a.counts@[i] > 0);
+                assert(refs(a.fds@, i) <= a.counts@[i]);
+            }
+        }
+        Fds { fds: copy }
+    }
 
+    /// Makes `fds` the running process's descriptors, as when another
+    /// process runs, and returns the descriptors that were. Their open files
+    /// count the references of the descriptors returned as other
+    /// processes', and no longer those of `fds`.
+    pub fn switch(&mut self, fds: Fds) -> (r: Fds)
+        requires
+            old(self).wf(),
+            fds.wf(),
+            forall|d: int|
+                0 <= d < MAX_FDS && #[trigger] fds.fd(d) is Some ==> fds.fd(d).unwrap().file < MAX_FDS && old(self).file(
+                    fds.fd(d).unwrap().file as int,
+                ) is Some,
+            forall|i: int| 0 <= i < MAX_FDS ==> fds.held(i) <= #[trigger] old(self).others(i),
+            forall|i: int| 0 <= i < MAX_FDS ==> #[trigger] old(self).others(i) + old(self).held(i) - fds.held(i) <= MAX_SHARED,
+        ensures
+            final(self).wf(),
+            r.wf(),
+            forall|d: int| 0 <= d < MAX_FDS ==> #[trigger] final(self).fd(d) == fds.fd(d) && r.fd(d) == old(self).fd(d),
+            forall|i: int| 0 <= i < MAX_FDS ==> #[trigger] final(self).file(i) == old(self).file(i),
+            forall|i: int|
+                0 <= i < MAX_FDS ==> #[trigger] final(self).others(i) == old(self).others(i) + old(self).held(i) - fds.held(i),
+            forall|i: int| 0 <= i < MAX_FDS ==> #[trigger] r.held(i) == old(self).held(i),
+    {
+        let ghost a = *self;
+        let mut v = fds.fds;
+        core::mem::swap(&mut self.fds, &mut v);
+        proof {
+            assert forall|i: int| 0 <= i < MAX_FDS implies refs(self.fds@, i) <= #[trigger] self.counts@[i] <= refs(self.fds@, i)
+                + MAX_SHARED by {
+                assert(fds.held(i) <= a.others(i));
+                assert(a.others(i) + a.held(i) - fds.held(i) <= MAX_SHARED);
+            }
+            assert forall|d: int| 0 <= d < MAX_FDS && #[trigger] self.fds@[d] is Some implies self.fds@[d].unwrap().file < MAX_FDS
+                && self.files@[self.fds@[d].unwrap().file as int] is Some by {
+                assert(fds.fd(d) is Some);
+            }
+        }
+        Fds { fds: v }
+    }
 }
 
 } // verus!
@@ -748,5 +885,54 @@ mod tests {
         assert_eq!(files.dup_to(3, 5, false), Err(EBADF));
         // The open file at offset 42 was freed: its slot is reused.
         assert_eq!(files.open_file(file(9), false), Ok(1));
+    }
+
+    #[test]
+    fn a_forked_child_shares_open_files_and_their_offsets() {
+        let mut files = Files::new();
+        files.open_file(file(7), false).unwrap();
+        let slot = files.fd_of(0).unwrap().file;
+        let child = files.fork();
+        // The child runs, and seeks.
+        let parent = files.switch(child);
+        let moved = OpenFile {
+            offset: 42,
+            ..file(7)
+        };
+        files.set_file(0, moved);
+        // The child closes its descriptor: the parent still holds the file.
+        assert!(files.close(0));
+        assert!(files.get(0).is_none());
+        let child = files.switch(parent);
+        assert_eq!(files.get(0), Some(moved));
+        // The parent closes its descriptor too: the file is freed, and its
+        // slot is the first free again.
+        assert!(files.close(0));
+        assert_eq!(files.open_file(file(8), false), Ok(0));
+        assert_eq!(files.fd_of(0).unwrap().file, slot);
+        drop(child);
+    }
+
+    #[test]
+    fn an_open_file_lives_while_another_process_refers_to_it() {
+        let mut files = Files::new();
+        files.open_file(file(7), false).unwrap();
+        let slot = files.fd_of(0).unwrap().file;
+        let child = files.fork();
+        // The parent closes its only descriptor; the child, not running,
+        // still refers to the file, so a new open takes another slot.
+        assert!(files.close(0));
+        assert_eq!(files.open_file(file(8), false), Ok(0));
+        assert_ne!(files.fd_of(0).unwrap().file, slot);
+        assert!(files.close(0));
+        let parent = files.switch(child);
+        assert_eq!(files.get(0), Some(file(7)));
+        // dup3 onto the child's descriptor drops the last reference.
+        files.open_file(file(9), false).unwrap();
+        assert_eq!(files.dup_to(1, 0, false), Ok(()));
+        assert_eq!(files.get(0), Some(file(9)));
+        assert_eq!(files.open_file(file(10), false), Ok(2));
+        assert_eq!(files.fd_of(2).unwrap().file, slot);
+        drop(parent);
     }
 }
