@@ -316,6 +316,9 @@ pub enum Action {
     /// `from` into it, from byte `offset`; it holds code or data of a
     /// program `execve` loads.
     LoadPage { frame: u64, offset: u64, from: usize, len: u64 },
+    /// Make frame `frame`'s bytes visible to instruction fetch: its page
+    /// became executable.
+    SyncInstructions(u64),
     /// Write `bytes` into frame `frame`, from byte `offset`; if `code`, they
     /// are instructions, which instruction fetch must then see.
     WriteFrame { frame: u64, offset: u64, bytes: Vec<u8>, code: bool },
@@ -2714,7 +2717,8 @@ pub open spec fn munmap_spec(a: Memory, b: Memory, args: [u64; 6], actions: Seq<
 /// What `mprotect` with access `flags` makes of page `v`, mapped or
 /// reserved in `a`, in `b`: a mapped page keeps its frame, with the access,
 /// or none; a reserved one gets a frame `actions` zero, with the access,
-/// and is reserved no longer; or, without access, stays reserved.
+/// and is reserved no longer; or, without access, stays reserved. A page
+/// made executable has its frame's bytes made visible to instruction fetch.
 pub open spec fn mprotected(
     a: Memory,
     b: Memory,
@@ -2735,11 +2739,16 @@ pub open spec fn mprotected(
             )
             &&& flags is Some ==> !b.is_reserved(v)
             &&& flags is None ==> b.is_reserved(v) == a.is_reserved(v)
+            &&& (flags matches Some(f) && f.executable) ==> actions.contains(
+                Action::SyncInstructions(m.frame),
+            )
         },
         None => match flags {
             Some(f) => b.translate(v) matches Some(m) && m.flags == f && actions.contains(
                 Action::ZeroFrame(m.frame),
-            ) && !b.is_reserved(v),
+            ) && !b.is_reserved(v) && (f.executable ==> actions.contains(
+                Action::SyncInstructions(m.frame),
+            )),
             None => b.translate(v) is None && b.is_reserved(v) == a.is_reserved(v),
         },
     }
@@ -7192,6 +7201,73 @@ impl KernelState {
     }
 }
 
+/// Adds a [`Action::SyncInstructions`] for the frame of each mapped page of
+/// the `count` from `first` in `memory`, which became executable.
+fn sync_code(memory: &Memory, first: u64, count: u64, actions: &mut Vec<Action>)
+    requires
+        memory.wf(),
+        first + count <= VPN_LIMIT,
+    ensures
+        forall|x: Action| #[trigger] old(actions)@.contains(x) ==> final(actions)@.contains(x),
+        forall|j: int|
+            0 <= j < old(actions)@.len() ==> #[trigger] final(actions)@[j] == old(actions)@[j],
+        final(actions)@.len() >= old(actions)@.len(),
+        forall|v: u64|
+            first <= v < first + count && #[trigger] memory.translate(v) is Some
+                ==> final(actions)@.contains(
+                Action::SyncInstructions(memory.translate(v).unwrap().frame),
+            ),
+{
+    let ghost start = actions@;
+    let mut v = first;
+    while v < first + count
+        invariant
+            memory.wf(),
+            first + count <= VPN_LIMIT,
+            first <= v <= first + count,
+            actions@.len() >= start.len(),
+            start == old(actions)@,
+            forall|j: int| 0 <= j < start.len() ==> #[trigger] actions@[j] == start[j],
+            forall|w: u64|
+                first <= w < v && #[trigger] memory.translate(w) is Some ==> actions@.contains(
+                    Action::SyncInstructions(memory.translate(w).unwrap().frame),
+                ),
+        decreases first + count - v,
+    {
+        let ghost prior = actions@;
+        if let Some(m) = memory.tables().lookup(v) {
+            actions.push(Action::SyncInstructions(m.frame));
+        }
+        proof {
+            assert forall|w: u64|
+                first <= w < v + 1 && #[trigger] memory.translate(
+                    w,
+                ) is Some implies actions@.contains(
+                Action::SyncInstructions(memory.translate(w).unwrap().frame),
+            ) by {
+                if w < v {
+                    let i = choose|i: int|
+                        0 <= i < prior.len() && prior[i] == Action::SyncInstructions(
+                            memory.translate(w).unwrap().frame,
+                        );
+                    assert(actions@[i] == prior[i]);
+                } else {
+                    assert(actions@[actions@.len() - 1] == Action::SyncInstructions(
+                        memory.translate(w).unwrap().frame,
+                    ));
+                }
+            }
+        }
+        v += 1;
+    }
+    proof {
+        assert forall|x: Action| #[trigger] start.contains(x) implies actions@.contains(x) by {
+            let i = choose|i: int| 0 <= i < start.len() && start[i] == x;
+            assert(actions@[i] == start[i]);
+        }
+    }
+}
+
 fn memory_syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> (actions: Vec<Action>)
     requires
         old(state).wf(),
@@ -7326,9 +7402,47 @@ fn memory_op(state: &mut KernelState, number: u64, args: [u64; 6]) -> (actions: 
                 return actions;
             },
             Some(fresh) => {
-                let actions = zero_sync_return(&fresh, 0);
+                let mut actions = Vec::new();
+                let mut k = 0;
+                while k < fresh.len()
+                    invariant
+                        k <= fresh@.len(),
+                        actions@.len() == k,
+                        forall|j: int|
+                            0 <= j < k ==> #[trigger] actions@[j] == Action::ZeroFrame(fresh@[j]),
+                    decreases fresh@.len() - k,
+                {
+                    actions.push(Action::ZeroFrame(fresh[k]));
+                    k += 1;
+                }
+                let ghost zeroed = actions@;
+                proof {
+                    assert forall|j: int| 0 <= j < fresh@.len() implies #[trigger] zeroed.contains(
+                        Action::ZeroFrame(fresh@[j]),
+                    ) by {
+                        assert(zeroed[j] == Action::ZeroFrame(fresh@[j]));
+                    }
+                }
+                if prot & PROT_EXEC != 0 {
+                    sync_code(&state.memory, first, pages, &mut actions);
+                }
+                let ghost synced = actions@;
+                actions.push(Action::SyncTables);
+                actions.push(Action::Return(0));
                 proof {
                     assert(flags == prot_flags(prot));
+                    // What the actions held, they still hold.
+                    assert forall|x: Action| #[trigger]
+                        synced.contains(x) implies actions@.contains(x) by {
+                        let i = choose|i: int| 0 <= i < synced.len() && synced[i] == x;
+                        assert(actions@[i] == synced[i]);
+                    }
+                    assert forall|x: Action| #[trigger] zeroed.contains(x) implies synced.contains(
+                        x,
+                    ) by {
+                        let i = choose|i: int| 0 <= i < zeroed.len() && zeroed[i] == x;
+                        assert(synced[i] == zeroed[i]);
+                    }
                     assert forall|v: u64| first <= v < first + pages implies #[trigger] mprotected(
                         before,
                         state.memory,
@@ -7337,6 +7451,17 @@ fn memory_op(state: &mut KernelState, number: u64, args: [u64; 6]) -> (actions: 
                         actions@,
                     ) by {
                         assert(super::memory::protected(before, state.memory, v, flags, fresh@));
+                        if before.translate(v) is None && flags is Some {
+                            let m = state.memory.translate(v).unwrap();
+                            let j = choose|j: int| 0 <= j < fresh@.len() && fresh@[j] == m.frame;
+                            assert(zeroed.contains(Action::ZeroFrame(fresh@[j])));
+                        }
+                        if prot & PROT_EXEC != 0 {
+                            assert(prot & 4 != 0 ==> prot & 7 != 0) by (bit_vector);
+                            assert(PROT_READ | PROT_WRITE | PROT_EXEC == 7) by (compute);
+                            assert(flags is Some);
+                            assert(state.memory.translate(v) is Some);
+                        }
                     }
                 }
                 return actions;
@@ -11242,14 +11367,21 @@ mod tests {
             assert!(actions.contains(&Action::ZeroFrame(m.frame)));
         }
         assert_eq!(actions[2..], [Action::SyncTables, Action::Return(0)]);
-        // No longer reserved: a new reservation of two pages goes
-        // elsewhere.
-        let actions = syscall(
-            &mut state,
-            SYS_MMAP,
-            [0, PAGE, 0, MAP_PRIVATE | MAP_ANONYMOUS, u64::MAX, 0],
+        // Made executable, the first page's bytes become visible to
+        // instruction fetch.
+        let frame = state.tables().lookup(first).unwrap().frame;
+        assert_eq!(
+            syscall(
+                &mut state,
+                SYS_MPROTECT,
+                [address as u64, PAGE, PROT_READ | PROT_EXEC, 0, 0, 0],
+            ),
+            [
+                Action::SyncInstructions(frame),
+                Action::SyncTables,
+                Action::Return(0)
+            ]
         );
-        assert!(matches!(actions.last(), Some(&Action::Return(a)) if a != address));
     }
 
     #[test]

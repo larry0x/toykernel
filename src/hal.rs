@@ -361,6 +361,9 @@ fn carry_out(mut actions: Vec<Action>, mut frame: Option<&mut arch::TrapFrame>) 
                     );
                     arch::sync_instructions(frame_bytes(frame, PAGE_SIZE as usize));
                 },
+                Action::SyncInstructions(frame) => {
+                    arch::sync_instructions(frame_bytes(frame, PAGE_SIZE as usize));
+                },
                 Action::WriteFrame {
                     frame,
                     offset,
