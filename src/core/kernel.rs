@@ -19,7 +19,7 @@ use super::{
     fs::{ENOTDIR, Fs, Kind, PATH_MAX, ROOT},
     memory::{HEAP, Memory},
     meta::{self, STAT_SIZE},
-    paging::{Flags, PageTables, VPN_LIMIT},
+    paging::{Flags, Mapping, PageTables, VPN_LIMIT},
     perm::Creds,
     procs::{
         self, INIT, MAX_PROCS, Proc, SIG_DFL, SIG_IGN, SigAction, SigActions, WaitFor, Zombie,
@@ -133,6 +133,8 @@ pub const SYS_GETEGID: u64 = 177;
 pub const SYS_BRK: u64 = 214;
 
 pub const SYS_MUNMAP: u64 = 215;
+
+pub const SYS_MPROTECT: u64 = 226;
 
 pub const SYS_MMAP: u64 = 222;
 
@@ -2367,7 +2369,8 @@ pub open spec fn syscall_spec(
         } else {
             actions == seq![Action::Return(0)] && unchanged
         }
-    } else if number == SYS_BRK || number == SYS_MMAP || number == SYS_MUNMAP {
+    } else if number == SYS_BRK || number == SYS_MMAP || number == SYS_MUNMAP || number
+        == SYS_MPROTECT {
         memory_spec(a, b, number, args, actions)
     } else if number == SYS_OPENAT {
         let path = args[1];
@@ -2588,6 +2591,8 @@ pub open spec fn memory_spec(
         brk_spec(a.memory(), b.memory(), args[0], actions)
     } else if number == SYS_MMAP {
         mmap_spec(a.memory(), b.memory(), args, actions)
+    } else if number == SYS_MPROTECT {
+        mprotect_spec(a.memory(), b.memory(), args, actions)
     } else {
         munmap_spec(a.memory(), b.memory(), args, actions)
     }
@@ -2700,6 +2705,81 @@ pub open spec fn munmap_spec(a: Memory, b: Memory, args: [u64; 6], actions: Seq<
                 v < VPN_LIMIT && !(first <= v < first + pages) ==> #[trigger] b.translate(v)
                     == a.translate(v)
             &&& forall|v: u64| first <= v < first + pages ==> !#[trigger] b.is_reserved(v)
+            &&& forall|v: u64|
+                !(first <= v < first + pages) ==> #[trigger] b.is_reserved(v) == a.is_reserved(v)
+        }
+    }
+}
+
+/// What `mprotect` with access `flags` makes of page `v`, mapped or
+/// reserved in `a`, in `b`: a mapped page keeps its frame, with the access,
+/// or none; a reserved one gets a frame `actions` zero, with the access,
+/// and is reserved no longer; or, without access, stays reserved.
+pub open spec fn mprotected(
+    a: Memory,
+    b: Memory,
+    v: u64,
+    flags: Option<Flags>,
+    actions: Seq<Action>,
+) -> bool {
+    match a.translate(v) {
+        Some(m) => {
+            &&& b.translate(v) == Some(
+                Mapping {
+                    frame: m.frame,
+                    flags: match flags {
+                        Some(f) => f,
+                        None => super::memory::NOACCESS,
+                    },
+                },
+            )
+            &&& flags is Some ==> !b.is_reserved(v)
+            &&& flags is None ==> b.is_reserved(v) == a.is_reserved(v)
+        },
+        None => match flags {
+            Some(f) => b.translate(v) matches Some(m) && m.flags == f && actions.contains(
+                Action::ZeroFrame(m.frame),
+            ) && !b.is_reserved(v),
+            None => b.translate(v) is None && b.is_reserved(v) == a.is_reserved(v),
+        },
+    }
+}
+
+/// `mprotect(addr, len, prot)`: `EINVAL` for an address not on a page, or a
+/// bit of `prot` other than `PROT_READ`, `PROT_WRITE`, and `PROT_EXEC`; 0
+/// for no page; `ENOMEM` past user space, or for a page neither mapped nor
+/// reserved. Otherwise each page gets the access, as [`mprotected`] says,
+/// and no other page changes; or, without frames or room for the reserved
+/// ranges, `ENOMEM`, and nothing changes.
+/// shortcut: no `PROT_GROWSDOWN` nor `PROT_GROWSUP`, which give `EINVAL`;
+/// and a failure changes no page, where Linux may have changed the first
+/// ones.
+pub open spec fn mprotect_spec(a: Memory, b: Memory, args: [u64; 6], actions: Seq<Action>) -> bool {
+    let (addr, len, prot) = (args[0], args[1], args[2] & 0xffff_ffff);
+    let first = addr as int / PAGE as int;
+    let pages = (len as int + PAGE as int - 1) / PAGE as int;
+    if addr % PAGE != 0 || prot & !(PROT_READ | PROT_WRITE | PROT_EXEC) != 0 {
+        actions == seq![Action::Return((-EINVAL) as i64)] && same_pages(a, b)
+    } else if len == 0 {
+        actions == seq![Action::Return(0)] && same_pages(a, b)
+    } else if !user_range(addr, len) || exists|v: u64|
+        first <= v < first + pages && #[trigger] a.translate(v) is None && !a.is_reserved(v) {
+        actions == seq![Action::Return((-ENOMEM) as i64)] && same_pages(a, b)
+    } else {
+        ||| actions == seq![Action::Return((-ENOMEM) as i64)] && same_pages(a, b)
+        ||| {
+            &&& actions.last() == Action::Return(0)
+            &&& forall|v: u64|
+                first <= v < first + pages ==> #[trigger] mprotected(
+                    a,
+                    b,
+                    v,
+                    prot_flags(prot),
+                    actions,
+                )
+            &&& forall|v: u64|
+                v < VPN_LIMIT && !(first <= v < first + pages) ==> #[trigger] b.translate(v)
+                    == a.translate(v)
             &&& forall|v: u64|
                 !(first <= v < first + pages) ==> #[trigger] b.is_reserved(v) == a.is_reserved(v)
         }
@@ -3405,7 +3485,8 @@ fn syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> (actions: Ve
         } else {
             actions.push(Action::Return(0));
         }
-    } else if number == SYS_BRK || number == SYS_MMAP || number == SYS_MUNMAP {
+    } else if number == SYS_BRK || number == SYS_MMAP || number == SYS_MUNMAP || number
+        == SYS_MPROTECT {
         return memory_syscall(state, number, args);
     } else if number == SYS_OPENAT {
         let path = args[1];
@@ -7114,7 +7195,7 @@ impl KernelState {
 fn memory_syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> (actions: Vec<Action>)
     requires
         old(state).wf(),
-        number == SYS_BRK || number == SYS_MMAP || number == SYS_MUNMAP,
+        number == SYS_BRK || number == SYS_MMAP || number == SYS_MUNMAP || number == SYS_MPROTECT,
     ensures
         final(state).wf(),
         same_tree(*old(state), *final(state)),
@@ -7148,7 +7229,7 @@ fn memory_syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> (acti
 fn memory_op(state: &mut KernelState, number: u64, args: [u64; 6]) -> (actions: Vec<Action>)
     requires
         old(state).base_wf(),
-        number == SYS_BRK || number == SYS_MMAP || number == SYS_MUNMAP,
+        number == SYS_BRK || number == SYS_MMAP || number == SYS_MUNMAP || number == SYS_MPROTECT,
     ensures
         final(state).base_wf(),
         same_tree(*old(state), *final(state)),
@@ -7207,6 +7288,60 @@ fn memory_op(state: &mut KernelState, number: u64, args: [u64; 6]) -> (actions: 
         actions.push(Action::SyncTables);
         actions.push(Action::Return(0));
         return actions;
+    }
+    if number == SYS_MPROTECT {
+        let prot = args[2] & 0xffff_ffff;
+        if address % PAGE != 0 || prot & !(PROT_READ | PROT_WRITE | PROT_EXEC) != 0 {
+            actions.push(Action::Return(-EINVAL));
+            return actions;
+        }
+        if len == 0 {
+            actions.push(Action::Return(0));
+            return actions;
+        }
+        if len > USER_LIMIT || address > USER_LIMIT - len {
+            actions.push(Action::Return(-ENOMEM));
+            return actions;
+        }
+        let flags = if prot & (PROT_READ | PROT_WRITE | PROT_EXEC) == 0 {
+            None
+        } else {
+            Some(
+                Flags {
+                    writable: prot & PROT_WRITE != 0,
+                    executable: prot & PROT_EXEC != 0,
+                    user: true,
+                    device: false,
+                },
+            )
+        };
+        let ghost before = state.memory;
+        let (first, pages) = (address / PAGE, (len + PAGE - 1) / PAGE);
+        match state.memory.mprotect(&mut state.frames, first, pages, flags) {
+            None => {
+                actions.push(Action::Return(-ENOMEM));
+                proof {
+                    assert(actions@ =~= seq![Action::Return((-ENOMEM) as i64)]);
+                }
+                return actions;
+            },
+            Some(fresh) => {
+                let actions = zero_sync_return(&fresh, 0);
+                proof {
+                    assert(flags == prot_flags(prot));
+                    assert forall|v: u64| first <= v < first + pages implies #[trigger] mprotected(
+                        before,
+                        state.memory,
+                        v,
+                        flags,
+                        actions@,
+                    ) by {
+                        assert(super::memory::protected(before, state.memory, v, flags, fresh@));
+                    }
+                }
+                return actions;
+            },
+        }
     }
     // mmap
 
@@ -11042,6 +11177,114 @@ mod tests {
                 restorer: 0,
                 mask: 0
             }
+        );
+    }
+
+    #[test]
+    fn mprotect_changes_mapped_pages_and_opens_reserved_ones() {
+        let mut state = state_with(FrameAllocator::new(0x80000, 64));
+        let flags = |state: &KernelState, vpn: u64| state.tables().lookup(vpn).map(|m| m.flags);
+        // The heap's page at 0x56_2000.
+        syscall(&mut state, SYS_BRK, [0x56_3000, 0, 0, 0, 0, 0]);
+        let frame = state.tables().lookup(0x562).unwrap().frame;
+        for (args, r) in [
+            ([0x56_2001, PAGE, PROT_READ], -EINVAL),
+            ([0x56_2000, PAGE, 0x10], -EINVAL),
+            ([0x56_2000, 0, PROT_READ], 0),
+            ([0x56_2000, USER_LIMIT, PROT_READ], -ENOMEM),
+            // The page after the heap is neither mapped nor reserved.
+            ([0x56_2000, 2 * PAGE, PROT_READ], -ENOMEM),
+        ] {
+            assert_eq!(
+                syscall(
+                    &mut state,
+                    SYS_MPROTECT,
+                    [args[0], args[1], args[2], 0, 0, 0]
+                ),
+                [Action::Return(r)],
+                "{args:?}"
+            );
+        }
+        assert!(flags(&state, 0x562).unwrap().writable);
+        // Read-only, then no access, keeping the frame.
+        assert_eq!(
+            syscall(&mut state, SYS_MPROTECT, [0x56_2000, 1, PROT_READ, 0, 0, 0]),
+            [Action::SyncTables, Action::Return(0)]
+        );
+        assert!(!flags(&state, 0x562).unwrap().writable);
+        syscall(&mut state, SYS_MPROTECT, [0x56_2000, PAGE, 0, 0, 0, 0]);
+        assert_eq!(
+            state.tables().lookup(0x562),
+            Some(Mapping {
+                frame,
+                flags: crate::core::memory::NOACCESS
+            })
+        );
+        // Two pages reserved without access: opening them maps two zeroed
+        // frames.
+        let actions = syscall(
+            &mut state,
+            SYS_MMAP,
+            [0, 2 * PAGE, 0, MAP_PRIVATE | MAP_ANONYMOUS, u64::MAX, 0],
+        );
+        let Some(&Action::Return(address)) = actions.last() else {
+            panic!("{actions:?}");
+        };
+        let first = address as u64 / PAGE;
+        let actions = syscall(
+            &mut state,
+            SYS_MPROTECT,
+            [address as u64, 2 * PAGE, PROT_READ | PROT_WRITE, 0, 0, 0],
+        );
+        for vpn in [first, first + 1] {
+            let m = state.tables().lookup(vpn).unwrap();
+            assert!(m.flags.writable && m.flags.user);
+            assert!(actions.contains(&Action::ZeroFrame(m.frame)));
+        }
+        assert_eq!(actions[2..], [Action::SyncTables, Action::Return(0)]);
+        // No longer reserved: a new reservation of two pages goes
+        // elsewhere.
+        let actions = syscall(
+            &mut state,
+            SYS_MMAP,
+            [0, PAGE, 0, MAP_PRIVATE | MAP_ANONYMOUS, u64::MAX, 0],
+        );
+        assert!(matches!(actions.last(), Some(&Action::Return(a)) if a != address));
+    }
+
+    #[test]
+    fn mprotect_takes_a_range_half_mapped_and_half_reserved() {
+        let mut state = state_with(FrameAllocator::new(0x80000, 64));
+        let actions = syscall(
+            &mut state,
+            SYS_MMAP,
+            [0, 2 * PAGE, 0, MAP_PRIVATE | MAP_ANONYMOUS, u64::MAX, 0],
+        );
+        let Some(&Action::Return(address)) = actions.last() else {
+            panic!("{actions:?}");
+        };
+        let first = address as u64 / PAGE;
+        syscall(
+            &mut state,
+            SYS_MPROTECT,
+            [address as u64, PAGE, PROT_READ, 0, 0, 0],
+        );
+        let mapped = state.tables().lookup(first).unwrap().frame;
+        let actions = syscall(
+            &mut state,
+            SYS_MPROTECT,
+            [address as u64, 2 * PAGE, PROT_READ | PROT_WRITE, 0, 0, 0],
+        );
+        // The mapped page keeps its frame; the reserved one gets a new one.
+        assert_eq!(state.tables().lookup(first).unwrap().frame, mapped);
+        let new = state.tables().lookup(first + 1).unwrap().frame;
+        assert_eq!(
+            actions,
+            [
+                Action::ZeroFrame(new),
+                Action::SyncTables,
+                Action::Return(0)
+            ]
         );
     }
 }
