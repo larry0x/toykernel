@@ -100,6 +100,15 @@ pub const VKILL: usize = 3;
 
 pub const VEOF: usize = 4;
 
+/// The least bytes a non-canonical read waits for, and how long, in
+/// tenths of a second.
+/// shortcut: a read waits for one byte at most, and never for a time: a
+/// `VMIN` above 1 counts as 1, and `VTIME` is ignored; heed them when a
+/// program needs them.
+pub const VTIME: usize = 5;
+
+pub const VMIN: usize = 6;
+
 pub const VEOL: usize = 11;
 
 pub const VEOL2: usize = 16;
@@ -477,8 +486,28 @@ proof fn lemma_flat_push(lines: Seq<Seq<u8>>, line: Seq<u8>)
 /// A byte with no room left is dropped: a line ends only within
 /// `N_TTY_BUF_SIZE` bytes and `MAX_LINES` lines, and an ordinary byte
 /// leaves room for the line's end.
-/// shortcut: canonical mode only, and `ISIG`'s characters are ordinary;
-/// step 7 brings non-canonical mode and signals.
+/// - Without `ICANON`, in non-canonical mode, no byte edits: each one,
+///   after the line before it, is ready to read at once, as a line of its
+///   own.
+///
+/// shortcut: `ISIG`'s characters are ordinary; step 7d brings signals.
+/// Whether terminal `u` is `t` with new settings: if they turn `ICANON` on
+/// or off, the line being edited, unless empty, joins the completed lines,
+/// as Linux's `n_tty_set_termios` makes every unread byte readable;
+/// shortcut: with `MAX_LINES` lines already, it stays being edited, until a
+/// read makes room. Nothing else changes.
+pub open spec fn retuned(t: Tty, u: Tty) -> bool {
+    &&& u.window() == t.window() && u.taken() == t.taken()
+    &&& if (t.settings().lflag ^ u.settings().lflag) & ICANON != 0 && t.line().len() > 0
+        && t.lines().len() < MAX_LINES {
+        &&& u.line().len() == 0
+        &&& u.lines() == t.lines().push(t.line())
+        &&& u.cooked() == t.cooked() + t.line()
+    } else {
+        u.line() == t.line() && u.lines() == t.lines() && u.cooked() == t.cooked()
+    }
+}
+
 pub open spec fn cook(t: Termios, canon: u32, line: Seq<u8>, lines: Seq<Seq<u8>>, c0: u8) -> (
     Seq<u8>,
     Seq<Seq<u8>>,
@@ -497,6 +526,27 @@ pub open spec fn cook(t: Termios, canon: u32, line: Seq<u8>, lines: Seq<Seq<u8>>
     let full = used + 1 > N_TTY_BUF_SIZE || lines.len() >= MAX_LINES;
     if c0 == CR && t.iflag & IGNCR != 0 {
         (line, lines, Seq::empty(), false)
+    } else if t.lflag & ICANON == 0 {
+        // Non-canonical: the byte, after the line before it, is ready to
+        // read at once; no byte edits. A carriage return made a newline
+        // echoes as one, as Linux's n_tty_receive_char_special does; any
+        // other byte, a typed newline too, as echo_char says.
+        if full {
+            (line, lines, Seq::empty(), false)
+        } else {
+            (
+                Seq::empty(),
+                lines.push(line.push(c)),
+                if !echo {
+                    Seq::empty()
+                } else if c0 == CR && t.iflag & ICRNL != 0 {
+                    seq![NL]
+                } else {
+                    echo_char(t, c)
+                },
+                false,
+            )
+        }
     } else if is_cc(t, VERASE as int, c) {
         let n = erased(t, line);
         if n == 0 {
@@ -619,13 +669,14 @@ pub open spec fn typed(t: Termios, line: Seq<u8>, lines: Seq<Seq<u8>>, bytes: Se
 }
 
 /// Typing bytes that only edit, from an empty line and with room for them
-/// all, gives the line [`edited`] says, and completes no line; without
-/// `IUTF8`, where an erase takes back one byte.
+/// all, gives the line [`edited`] says, and completes no line; in canonical
+/// mode, and without `IUTF8`, where an erase takes back one byte.
 pub proof fn lemma_typed_is_edited(t: Termios, lines: Seq<Seq<u8>>, bytes: Seq<u8>)
     requires
         forall|i: int| 0 <= i < bytes.len() ==> edits(t, #[trigger] bytes[i]),
         flat(lines).len() + bytes.len() + 1 <= N_TTY_BUF_SIZE,
         t.iflag & IUTF8 == 0,
+        t.lflag & ICANON != 0,
     ensures
         typed(t, Seq::empty(), lines, bytes) == (edited(t, bytes), lines),
         edited(t, bytes).len() <= bytes.len(),
@@ -657,6 +708,7 @@ pub proof fn lemma_newline_delivers(t: Termios, lines: Seq<Seq<u8>>, bytes: Seq<
         lines.len() < MAX_LINES,
         t.iflag & INLCR == 0,
         t.iflag & IUTF8 == 0,
+        t.lflag & ICANON != 0,
         !is_cc(t, VERASE as int, NL) && !is_cc(t, VKILL as int, NL) && !is_cc(t, VEOF as int, NL),
     ensures
         typed(t, Seq::empty(), lines, bytes.push(NL)) == (
@@ -942,20 +994,20 @@ impl Tty {
         self.winsize
     }
 
-    /// Changes the settings, and nothing else.
+    /// Changes the settings to `t`, as [`retuned`] says.
     pub(in crate::core) fn set_termios(&mut self, t: Termios)
         requires
             old(self).wf(),
         ensures
             final(self).wf(),
             final(self).settings() == t,
-            final(self).window() == old(self).window(),
-            final(self).line() == old(self).line(),
-            final(self).lines() == old(self).lines(),
-            final(self).cooked() == old(self).cooked(),
-            final(self).taken() == old(self).taken(),
+            retuned(*old(self), *final(self)),
     {
+        let toggled = (self.termios.lflag ^ t.lflag) & ICANON != 0;
         self.termios = t;
+        if toggled && self.line.len() > 0 && self.lines.len() < MAX_LINES {
+            self.complete();
+        }
     }
 
     /// Changes the window size, and nothing else.
@@ -1060,6 +1112,16 @@ impl Tty {
         }
         if typed == CR && t.iflag & IGNCR != 0 {
             // Ignored, before any mapping.
+        } else if t.lflag & ICANON == 0 {
+            if !full {
+                if echo && typed == CR && t.iflag & ICRNL != 0 {
+                    out.push(NL);
+                } else if echo {
+                    push_echo(&mut out, t, c);
+                }
+                self.line.push(c);
+                self.complete();
+            }
         } else if t.cc[VERASE] != 0 && t.cc[VERASE] == c {
             let n = erase_count(t, self.line.as_slice());
             if n > 0 {
@@ -1315,6 +1377,7 @@ impl Tty {
             final(self).settings() == old(self).settings(),
             final(self).window() == old(self).window(),
             final(self).taken() == old(self).taken(),
+            final(self).cooked() == old(self).cooked() + old(self).line(),
             final(self).column() == old(self).column(),
             final(self).canon() == old(self).canon(),
     {
@@ -1907,5 +1970,56 @@ mod tests {
         assert_eq!(echoed.len(), N_TTY_BUF_SIZE - 1);
         assert_eq!(type_in(&mut tty, b"\r"), b"\r\n");
         assert_eq!(tty.read(N_TTY_BUF_SIZE).unwrap().len(), N_TTY_BUF_SIZE);
+    }
+
+    #[test]
+    fn non_canonical_mode_gives_each_byte_at_once() {
+        let mut tty = Tty::new();
+        let mut t = tty.get_termios();
+        t.lflag &= !(ICANON | ECHO);
+        tty.set_termios(t);
+        // Erase and end of file are data; nothing is echoed; a carriage
+        // return still becomes a newline.
+        assert_eq!(type_in(&mut tty, b"a\x7f\x04\r"), b"");
+        for byte in [b'a', 0x7f, 0x04, b'\n'] {
+            assert_eq!(tty.read(10), Some(vec![byte]));
+        }
+        assert_eq!(tty.read(10), None);
+        // With echo, each byte echoes as it would in canonical mode.
+        t.lflag |= ECHO;
+        tty.set_termios(t);
+        assert_eq!(type_in(&mut tty, b"x\x01"), b"x^A");
+    }
+
+    #[test]
+    fn leaving_canonical_mode_makes_the_line_being_edited_readable() {
+        let mut tty = Tty::new();
+        type_in(&mut tty, b"ab");
+        assert!(!tty.has_line());
+        let mut t = tty.get_termios();
+        t.lflag &= !ICANON;
+        tty.set_termios(t);
+        // It is readable at once, before another byte.
+        assert_eq!(tty.read(10), Some(b"ab".to_vec()));
+        type_in(&mut tty, b"c");
+        assert_eq!(tty.read(10), Some(b"c".to_vec()));
+        // Going back to canonical mode leaves nothing being edited behind.
+        t.lflag |= ICANON;
+        tty.set_termios(t);
+        assert!(!tty.has_line());
+    }
+
+    #[test]
+    fn non_canonical_enter_echoes_a_newline_and_ctrl_j_a_caret() {
+        let mut tty = Tty::new();
+        let mut t = tty.get_termios();
+        t.lflag &= !ICANON;
+        tty.set_termios(t);
+        // Enter is a carriage return, which ICRNL makes a newline; ONLCR
+        // sends it as a carriage return and a newline.
+        assert_eq!(tty.feed(b"\r"), b"\r\n");
+        assert_eq!(tty.feed(b"\n"), b"^J");
+        assert_eq!(tty.read(10), Some(b"\n".to_vec()));
+        assert_eq!(tty.read(10), Some(b"\n".to_vec()));
     }
 }
