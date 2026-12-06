@@ -79,11 +79,6 @@ pub open spec fn pages_ok(first: u64, count: u64) -> bool {
     first as int + count as int <= VPN_LIMIT as int
 }
 
-/// Whether frame `f` is the frame of one of the first `n` of `pages`.
-pub open spec fn frame_in(pages: Seq<(u64, Mapping)>, n: int, f: u64) -> bool {
-    exists|i: int| 0 <= i < n && #[trigger] pages[i].1.frame == f
-}
-
 /// Whether `pair` is one page's frame in memory `a` and its frame in memory
 /// `c`.
 pub open spec fn paired(a: Memory, c: Memory, pair: (u64, u64)) -> bool {
@@ -1092,61 +1087,21 @@ impl Memory {
             final(frames).allocated() == self.others(*old(frames)),
     {
         let ghost fa = *frames;
-        let pages = self.tables.pages();
-        let mut j: usize = 0;
-        while j < pages.len()
-            invariant
-                frames.wf(),
-                frames.frames() == fa.frames(),
-                j <= pages@.len(),
-                forall|f: u64| #[trigger]
-                    frames.allocated().contains(f) <==> fa.allocated().contains(f) && !frame_in(
-                        pages@,
-                        j as int,
-                        f,
-                    ),
-            decreases pages@.len() - j,
-        {
-            let f = pages[j].1.frame;
-            proof {
-                assert forall|g: u64| #[trigger]
-                    frame_in(pages@, j + 1, g) <==> frame_in(pages@, j as int, g) || g == f by {
-                    if frame_in(pages@, j + 1, g) {
-                        let i = choose|i: int| 0 <= i < j + 1 && #[trigger] pages@[i].1.frame == g;
-                        if i < j {
-                            assert(frame_in(pages@, j as int, g));
-                        }
-                    }
-                    if frame_in(pages@, j as int, g) {
-                        let i = choose|i: int| 0 <= i < j && #[trigger] pages@[i].1.frame == g;
-                        assert(pages@[i].1.frame == g);
-                    }
-                    if g == f {
-                        assert(pages@[j as int].1.frame == g);
-                    }
-                }
-            }
-            let _ = frames.free(f);
-            j += 1;
-        }
+        self.tables.free_pages(frames);
         self.tables.release(frames);
         proof {
             let owner = self.page_of@;
             assert forall|f: u64| #[trigger]
                 frames.allocated().contains(f) <==> self.others(fa).contains(f) by {
-                // A listed frame is a page's, and a page's frame is listed.
-                if frame_in(pages@, pages@.len() as int, f) {
-                    let i = choose|i: int|
-                        0 <= i < pages@.len() && #[trigger] pages@[i].1.frame == f;
-                    assert(self.tables.translate(pages@[i].0) is Some);
+                // A page's frame is one the page tables map to, and back.
+                if super::paging::maps_frame(self.tables, f) {
+                    let v = choose|v: u64|
+                        v < VPN_LIMIT && #[trigger] self.tables.translate(v) is Some
+                            && self.tables.translate(v).unwrap().frame == f;
+                    assert(owner.dom().contains(f));
                 }
                 if owner.dom().contains(f) {
-                    let v = owner[f];
-                    assert(self.tables.translate(v) is Some);
-                    assert(super::paging::listed(pages@, v));
-                    let i = choose|i: int| 0 <= i < pages@.len() && #[trigger] pages@[i].0 == v;
-                    assert(pages@[i].1.frame == f);
-                    assert(frame_in(pages@, pages@.len() as int, f));
+                    assert(self.tables.translate(owner[f]) is Some);
                 }
             }
             assert(frames.allocated() =~= self.others(fa));
