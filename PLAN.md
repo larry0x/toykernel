@@ -265,7 +265,13 @@ Prove that the MMU's four-level walk over the descriptors the HAL writes to the 
 
 ### Step 6e2: `mprotect`
 
-- **Delivers:** `mprotect`, changing the access of mapped pages, and opening pages an `mmap` without access reserved.
+- **Delivers:** `mprotect`, changing the access of mapped pages, and opening pages an `mmap` without access reserved. A mapped page keeps its frame, and its contents; without access, it stays mapped, but user code may not reach it. A reserved page gets a new, zeroed frame, and is reserved no longer, unless without access. `PageTables::protect` changes a page's flags in place; `munmap`'s release of reserved ranges becomes `Memory::released`, which `mprotect` shares.
+- **Proofs:**
+  - `mprotect` returns `EINVAL` for an address not on a page or an unknown bit of `prot`, 0 for no page, and `ENOMEM` past user space or for a page neither mapped nor reserved, changing nothing.
+  - Otherwise each page of the range gets the access as `mprotected` says, every new frame is zeroed, and no other page, nor its reservation, changes; or, without frames or room for the reserved ranges, `ENOMEM`, and nothing changes: a failure unmaps the frames it mapped.
+  - `PageTables::protect` keeps a page's frame, changes its flags, and no other page's translation; frame ownership holds as before.
+- **Checks:** unit tests check `mprotect`'s errors, make a heap page read-only then inaccessible, keeping its frame, open two reserved pages with zeroed frames, and take a range half mapped and half reserved. As controls, keeping the reservation of an opened page, giving a page without access the heap's flags, or not unmapping the frames a failed `mprotect` mapped, makes Verus reject the code.
+- **Shortcuts:** no `PROT_GROWSDOWN` nor `PROT_GROWSUP`, which give `EINVAL`. A failure changes no page, where Linux may have changed the first ones.
 
 ### Step 6e3: preemption
 
@@ -314,7 +320,7 @@ Prove that the MMU's four-level walk over the descriptors the HAL writes to the 
 | 6c: `execve` | done |
 | 6d: the boundary between the HAL and the core | done |
 | 6e1: signal actions | done |
-| 6e2: `mprotect` | not started |
+| 6e2: `mprotect` | done |
 | 6e3: preemption | not started |
 | 7: interactive shell | not started |
 | 8: target utilities and differential testing | not started |
