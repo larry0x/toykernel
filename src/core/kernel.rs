@@ -1836,6 +1836,12 @@ pub open spec fn offered(
 /// most `count`, at most `MAX_RW_COUNT`; without one, `EAGAIN` if
 /// `nonblock`, as Linux's `n_tty_read` returns, and otherwise the process
 /// blocks.
+/// Whether a read of a terminal with settings `t` never waits: in
+/// non-canonical mode, with `VMIN` 0.
+pub open spec fn polls(t: tty::Termios) -> bool {
+    t.lflag & tty::ICANON == 0 && t.cc@[tty::VMIN as int] == 0
+}
+
 pub open spec fn console_read_spec(
     a: KernelState,
     b: KernelState,
@@ -1850,6 +1856,9 @@ pub open spec fn console_read_spec(
         MAX_RW_COUNT
     };
     if count == 0 {
+        actions == seq![Action::Return(0)] && b.pending() == a.pending() && b.tty() == a.tty()
+    } else if a.tty().lines().len() == 0 && polls(a.tty().settings()) {
+        // Non-canonical with VMIN 0: no wait, even without O_NONBLOCK.
         actions == seq![Action::Return(0)] && b.pending() == a.pending() && b.tty() == a.tty()
     } else if a.tty().lines().len() == 0 && nonblock {
         actions == seq![Action::Return((-EAGAIN) as i64)] && b.pending() == a.pending() && b.tty()
@@ -8288,7 +8297,10 @@ fn console_read(state: &mut KernelState, buf: u64, count: u64, nonblock: bool) -
         MAX_RW_COUNT
     };
     let mut actions = Vec::new();
-    if count == 0 {
+    let t = state.tty.get_termios();
+    // Nothing to read, or nothing waiting in non-canonical mode with VMIN 0:
+    // no wait, even without O_NONBLOCK.
+    if count == 0 || (!state.tty.has_line() && t.lflag & tty::ICANON == 0 && t.cc[tty::VMIN] == 0) {
         actions.push(Action::Return(0));
     } else if !state.tty.has_line() && nonblock {
         actions.push(Action::Return(-EAGAIN));
@@ -11718,6 +11730,41 @@ mod tests {
             [
                 Action::Switch { pid: 1, save: true },
                 Action::Return(first as i64)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_non_canonical_read_with_vmin_0_does_not_wait() {
+        let mut state = state();
+        let mut t = state.tty.get_termios();
+        t.lflag &= !tty::ICANON;
+        t.cc[tty::VMIN] = 0;
+        state.tty.set_termios(t);
+        assert_eq!(
+            syscall(&mut state, SYS_READ, [0, 0x1000, 10, 0, 0, 0]),
+            [Action::Return(0)]
+        );
+        // With VMIN 1, it waits for a byte.
+        t.cc[tty::VMIN] = 1;
+        state.tty.set_termios(t);
+        assert_eq!(
+            syscall(&mut state, SYS_READ, [0, 0x1000, 10, 0, 0, 0]),
+            [Action::Block]
+        );
+        assert_eq!(
+            step(
+                &mut state,
+                Event::Input {
+                    bytes: b"q".to_vec()
+                }
+            ),
+            [
+                Action::Console(b"q".to_vec()),
+                Action::CopyToUser {
+                    address: 0x1000,
+                    bytes: b"q".to_vec()
+                }
             ]
         );
     }
