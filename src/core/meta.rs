@@ -20,8 +20,11 @@ pub const BLKSIZE: u64 = 4096;
 
 /// `getdents64`'s file types.
 pub const DT_CHR: u8 = 2;
+
 pub const DT_DIR: u8 = 4;
+
 pub const DT_REG: u8 = 8;
+
 pub const DT_LNK: u8 = 10;
 
 /// The size of a `getdents64` record's fixed part: inode, offset, length,
@@ -85,7 +88,8 @@ pub open spec fn count_dirs(fs: Fs, entries: Seq<(int, Seq<u8>)>) -> nat
     if entries.len() == 0 {
         0
     } else {
-        count_dirs(fs, entries.drop_last()) + if fs.inode(entries.last().0).kind == Kind::Directory {
+        count_dirs(fs, entries.drop_last()) + if fs.inode(entries.last().0).kind
+            == Kind::Directory {
             1nat
         } else {
             0nat
@@ -125,7 +129,8 @@ pub const SHORT_SYMLINK_LEN: usize = 128;
 pub open spec fn blocks(fs: Fs, ino: int) -> nat {
     let n = fs.inode(ino);
     match n.kind {
-        Kind::Regular => ((n.data_len as int / BLKSIZE as int + if n.data_len as int % BLKSIZE as int != 0 {
+        Kind::Regular => ((n.data_len as int / BLKSIZE as int + if n.data_len as int
+            % BLKSIZE as int != 0 {
             1int
         } else {
             0int
@@ -157,11 +162,13 @@ pub open spec fn ino_number(ino: int) -> u64 {
 /// are more.
 pub open spec fn stat_bytes(fs: Fs, ino: int) -> Seq<u8> {
     let n = fs.inode(ino);
-    le(0, 8) + le(ino_number(ino), 8) + le(n.mode as u64, 4) + le(nlink(fs, ino) as u64, 4) + le(n.uid as u64, 4) + le(
-        n.gid as u64,
+    le(0, 8) + le(ino_number(ino), 8) + le(n.mode as u64, 4) + le(nlink(fs, ino) as u64, 4) + le(
+        n.uid as u64,
         4,
-    ) + le(encode_dev(n.rdev_major, n.rdev_minor), 8) + zeros(8) + le(size(fs, ino) as u64, 8) + le(BLKSIZE, 4)
-        + zeros(4) + le(blocks(fs, ino) as u64, 8) + zeros(56)
+    ) + le(n.gid as u64, 4) + le(encode_dev(n.rdev_major, n.rdev_minor), 8) + zeros(8) + le(
+        size(fs, ino) as u64,
+        8,
+    ) + le(BLKSIZE, 4) + zeros(4) + le(blocks(fs, ino) as u64, 8) + zeros(56)
 }
 
 /// [`nlink`] and [`size`]'s directory part, computed.
@@ -224,13 +231,29 @@ pub fn stat(fs: &Fs, ino: usize) -> (r: Vec<u8>)
         },
         Kind::Regular => {
             let len = n.data_len as u64;
-            (1, len, (len / BLKSIZE + if len % BLKSIZE != 0 { 1 } else { 0 }) * 8)
+            (
+                1,
+                len,
+                (len / BLKSIZE + if len % BLKSIZE != 0 {
+                    1
+                } else {
+                    0
+                }) * 8,
+            )
         },
-        Kind::Symlink => (1, n.target.len() as u64, if n.target.len() >= SHORT_SYMLINK_LEN { 8 } else { 0 }),
+        Kind::Symlink => (
+            1,
+            n.target.len() as u64,
+            if n.target.len() >= SHORT_SYMLINK_LEN {
+                8
+            } else {
+                0
+            },
+        ),
         Kind::CharDevice => (1, 0, 0),
     };
-    let rdev = (n.rdev_minor as u64 & 0xff) | ((n.rdev_major as u64) << 8u64) | ((n.rdev_minor as u64 & !0xffu64)
-        << 12u64);
+    let rdev = (n.rdev_minor as u64 & 0xff) | ((n.rdev_major as u64) << 8u64) | ((
+    n.rdev_minor as u64 & !0xffu64) << 12u64);
     let mut r = Vec::new();
     push_le(&mut r, 0, 8);
     push_le(&mut r, ino as u64 + 1, 8);
@@ -273,9 +296,8 @@ pub open spec fn d_type(fs: Fs, ino: int) -> u8 {
 /// The record of entry `e`, followed by the entry at position `next`.
 pub open spec fn record(fs: Fs, e: (int, Seq<u8>), next: int) -> Seq<u8> {
     let len = reclen(e.1.len());
-    le(ino_number(e.0), 8) + le(next as u64, 8) + le(len as u64, 2) + seq![d_type(fs, e.0)] + e.1 + zeros(
-        (len - DIRENT_HEADER - e.1.len()) as nat,
-    )
+    le(ino_number(e.0), 8) + le(next as u64, 8) + le(len as u64, 2) + seq![d_type(fs, e.0)] + e.1
+        + zeros((len - DIRENT_HEADER - e.1.len()) as nat)
 }
 
 /// What `getdents64` fills `room` bytes with, from position `pos` of
@@ -322,14 +344,15 @@ fn push_record(out: &mut Vec<u8>, fs: &Fs, ino: usize, name: &[u8], next: u64)
     while i < name.len()
         invariant
             i <= name@.len(),
-            out@ == start + le((ino + 1) as u64, 8) + le(next, 8) + le(len as u64, 2) + seq![kind] + name@.take(i as int),
+            out@ == start + le((ino + 1) as u64, 8) + le(next, 8) + le(len as u64, 2) + seq![kind]
+                + name@.take(i as int),
         decreases name@.len() - i,
     {
         out.push(name[i]);
         i += 1;
-        assert(out@ =~= start + le((ino + 1) as u64, 8) + le(next, 8) + le(len as u64, 2) + seq![kind] + name@.take(
-            i as int,
-        ));
+        assert(out@ =~= start + le((ino + 1) as u64, 8) + le(next, 8) + le(len as u64, 2) + seq![
+            kind,
+        ] + name@.take(i as int));
     }
     assert(name@.take(i as int) =~= name@);
     push_zeros(out, len - DIRENT_HEADER - name.len());
@@ -360,11 +383,24 @@ pub fn getdents(fs: &Fs, dir: usize, pos: u64, room: u64) -> (r: (Vec<u8>, u64))
             fs.is_dir(dir as int),
             all == entries(*fs, dir as int),
             all.len() == children@.len() + 2 < super::fs::MAX_INODES + 2,
-            forall|k: int| 0 <= k < all.len() ==> 0 <= #[trigger] all[k].0 < fs.len() && all[k].1.len() <= 255,
-            forall|k: int| 0 <= k < children@.len() ==> (#[trigger] children@[k]).0 == all[k + 2].0 && children@[k].1@ == all[k + 2].1,
+            forall|k: int|
+                0 <= k < all.len() ==> 0 <= #[trigger] all[k].0 < fs.len() && all[k].1.len() <= 255,
+            forall|k: int|
+                0 <= k < children@.len() ==> (#[trigger] children@[k]).0 == all[k + 2].0
+                    && children@[k].1@ == all[k + 2].1,
             pos <= at,
-            out@ + dents(*fs, dir as int, at as int, left as int).0 == dents(*fs, dir as int, pos as int, room as int).0,
-            dents(*fs, dir as int, at as int, left as int).1 == dents(*fs, dir as int, pos as int, room as int).1,
+            out@ + dents(*fs, dir as int, at as int, left as int).0 == dents(
+                *fs,
+                dir as int,
+                pos as int,
+                room as int,
+            ).0,
+            dents(*fs, dir as int, at as int, left as int).1 == dents(
+                *fs,
+                dir as int,
+                pos as int,
+                room as int,
+            ).1,
         decreases all.len() - at,
     {
         let k = at as usize;
@@ -380,7 +416,11 @@ pub fn getdents(fs: &Fs, dir: usize, pos: u64, room: u64) -> (r: (Vec<u8>, u64))
         } else {
             children[k - 2].0
         };
-        let name: &[u8] = if k < 2 { dots.as_slice() } else { children[k - 2].1.as_slice() };
+        let name: &[u8] = if k < 2 {
+            dots.as_slice()
+        } else {
+            children[k - 2].1.as_slice()
+        };
         proof {
             if k == 0 {
                 assert(dots@ =~= seq![DOT]);
@@ -395,7 +435,10 @@ pub fn getdents(fs: &Fs, dir: usize, pos: u64, room: u64) -> (r: (Vec<u8>, u64))
         }
         if len > left {
             proof {
-                assert(dents(*fs, dir as int, at as int, left as int) == (Seq::<u8>::empty(), at as int));
+                assert(dents(*fs, dir as int, at as int, left as int) == (
+                    Seq::<u8>::empty(),
+                    at as int,
+                ));
                 assert(out@ + Seq::<u8>::empty() =~= out@);
             }
             return (out, at);
@@ -405,7 +448,8 @@ pub fn getdents(fs: &Fs, dir: usize, pos: u64, room: u64) -> (r: (Vec<u8>, u64))
         proof {
             let r = record(*fs, all[k as int], at + 1);
             assert(r.len() == len) by {
-                assert(r.len() == 8 + 8 + 2 + 1 + all[k as int].1.len() + (len - DIRENT_HEADER - all[k as int].1.len()));
+                assert(r.len() == 8 + 8 + 2 + 1 + all[k as int].1.len() + (len - DIRENT_HEADER
+                    - all[k as int].1.len()));
             }
             assert(dents(*fs, dir as int, at as int, left as int).0 == r + dents(
                 *fs,

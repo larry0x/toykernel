@@ -23,6 +23,7 @@ pub const MAX_SHARED: u64 = 0xffff_ffff;
 
 /// Error numbers, from Linux.
 pub const ENFILE: i64 = 23;
+
 pub const EMFILE: i64 = 24;
 
 /// A descriptor: the open file it refers to, and whether `execve` closes it.
@@ -154,7 +155,8 @@ pub open spec fn opened(a: Files, b: Files, d: int, file: OpenFile, cloexec: boo
     &&& b.fd(d) matches Some(f) && f.cloexec == cloexec && a.file(f.file as int) is None
     &&& b.open(d) == Some(file)
     &&& forall|e: int| 0 <= e < MAX_FDS && e != d ==> #[trigger] b.fd(e) == a.fd(e)
-    &&& forall|i: int| 0 <= i < MAX_FDS && i != b.fd(d).unwrap().file ==> #[trigger] b.file(i) == a.file(i)
+    &&& forall|i: int|
+        0 <= i < MAX_FDS && i != b.fd(d).unwrap().file ==> #[trigger] b.file(i) == a.file(i)
 }
 
 /// Whether `b` is `a` with open descriptor `d` closed, and its open file
@@ -299,11 +301,15 @@ impl Files {
         &&& self.files@.len() == MAX_FDS
         &&& self.counts@.len() == MAX_FDS
         &&& forall|d: int|
-            0 <= d < MAX_FDS && #[trigger] self.fds@[d] is Some ==> self.fds@[d].unwrap().file < MAX_FDS
-                && self.files@[self.fds@[d].unwrap().file as int] is Some
-        &&& forall|i: int| 0 <= i < MAX_FDS ==> (#[trigger] self.files@[i] is Some <==> self.counts@[i] > 0)
+            0 <= d < MAX_FDS && #[trigger] self.fds@[d] is Some ==> self.fds@[d].unwrap().file
+                < MAX_FDS && self.files@[self.fds@[d].unwrap().file as int] is Some
         &&& forall|i: int|
-            0 <= i < MAX_FDS ==> refs(self.fds@, i) <= #[trigger] self.counts@[i] <= refs(self.fds@, i) + MAX_SHARED
+            0 <= i < MAX_FDS ==> (#[trigger] self.files@[i] is Some <==> self.counts@[i] > 0)
+        &&& forall|i: int|
+            0 <= i < MAX_FDS ==> refs(self.fds@, i) <= #[trigger] self.counts@[i] <= refs(
+                self.fds@,
+                i,
+            ) + MAX_SHARED
     }
 
     /// No descriptor open.
@@ -343,7 +349,11 @@ impl Files {
         requires
             self.wf(),
         ensures
-            r == if d < MAX_FDS { self.fd(d as int) } else { None },
+            r == if d < MAX_FDS {
+                self.fd(d as int)
+            } else {
+                None
+            },
             r matches Some(f) ==> f.file < MAX_FDS && self.file(f.file as int) is Some,
     {
         if d >= MAX_FDS as u64 {
@@ -357,10 +367,15 @@ impl Files {
         requires
             self.wf(),
         ensures
-            r == if d < MAX_FDS { self.open(d as int) } else { None },
+            r == if d < MAX_FDS {
+                self.open(d as int)
+            } else {
+                None
+            },
             r is Some == (d < MAX_FDS && self.is_open(d as int)),
-            r matches Some(f) ==> self.fd(d as int).unwrap().file < MAX_FDS && self.file(self.fd(d as int).unwrap().file as int)
-                == Some(f),
+            r matches Some(f) ==> self.fd(d as int).unwrap().file < MAX_FDS && self.file(
+                self.fd(d as int).unwrap().file as int,
+            ) == Some(f),
     {
         match self.fd_of(d) {
             Some(f) => self.files[f.file],
@@ -449,7 +464,10 @@ impl Files {
             }
         }
         if refs(t, i) == 0 {
-            assert forall|e: int| 0 <= e < MAX_FDS && e != d implies !#[trigger] self.refers(e, i) by {
+            assert forall|e: int| 0 <= e < MAX_FDS && e != d implies !#[trigger] self.refers(
+                e,
+                i,
+            ) by {
                 assert(!refers_to(t[e], i));
             }
         }
@@ -468,7 +486,8 @@ impl Files {
                 Ok(d) => opened(*old(self), *final(self), d as int, file, cloexec),
                 Err(e) => {
                     &&& e == EMFILE || e == ENFILE
-                    &&& e == EMFILE <==> forall|d: int| 0 <= d < MAX_FDS ==> #[trigger] old(self).is_open(d)
+                    &&& e == EMFILE <==> forall|d: int|
+                        0 <= d < MAX_FDS ==> #[trigger] old(self).is_open(d)
                     &&& *final(self) == *old(self)
                 },
             },
@@ -487,10 +506,10 @@ impl Files {
         self.counts.set(i, 1);
         self.fds.set(d, Some(fd));
         proof {
-            assert forall|j: int| 0 <= j < MAX_FDS implies #[trigger] refs(self.fds@, j) == refs(before.fds@, j) + one(
-                Some(fd),
+            assert forall|j: int| 0 <= j < MAX_FDS implies #[trigger] refs(self.fds@, j) == refs(
+                before.fds@,
                 j,
-            ) by {
+            ) + one(Some(fd), j) by {
                 lemma_refs_update(before.fds@, d as int, Some(fd), j);
             }
             assert(before.counts@[i as int] == 0);
@@ -509,7 +528,10 @@ impl Files {
             old(self).counts@[i as int] >= 1,
         ensures
             final(self).fds@ == old(self).fds@,
-            final(self).counts@ == old(self).counts@.update(i as int, (old(self).counts@[i as int] - 1) as u64),
+            final(self).counts@ == old(self).counts@.update(
+                i as int,
+                (old(self).counts@[i as int] - 1) as u64,
+            ),
             final(self).files@ == if old(self).counts@[i as int] == 1 {
                 old(self).files@.update(i as int, None)
             } else {
@@ -548,11 +570,15 @@ impl Files {
         self.fds.set(d, None);
         self.release(f.file);
         proof {
-            assert forall|j: int| 0 <= j < MAX_FDS implies #[trigger] refs(self.fds@, j) + one(before.fds@[d as int], j)
-                == refs(before.fds@, j) by {
+            assert forall|j: int| 0 <= j < MAX_FDS implies #[trigger] refs(self.fds@, j) + one(
+                before.fds@[d as int],
+                j,
+            ) == refs(before.fds@, j) by {
                 lemma_refs_update(before.fds@, d as int, None, j);
             }
-            assert forall|e: int| 0 <= e < MAX_FDS && #[trigger] self.fds@[e] is Some implies self.fds@[e].unwrap().file < MAX_FDS
+            assert forall|e: int|
+                0 <= e < MAX_FDS
+                    && #[trigger] self.fds@[e] is Some implies self.fds@[e].unwrap().file < MAX_FDS
                 && self.files@[self.fds@[e].unwrap().file as int] is Some by {
                 let g = self.fds@[e].unwrap().file as int;
                 assert(before.fds@[e] == self.fds@[e]);
@@ -576,10 +602,18 @@ impl Files {
             final(self).wf(),
             same_others(*old(self), *final(self)),
             match r {
-                Ok(n) => d < MAX_FDS && old(self).is_open(d as int) && duped(*old(self), *final(self), d as int, min as int, n as int, cloexec),
+                Ok(n) => d < MAX_FDS && old(self).is_open(d as int) && duped(
+                    *old(self),
+                    *final(self),
+                    d as int,
+                    min as int,
+                    n as int,
+                    cloexec,
+                ),
                 Err(e) => {
-                    &&& e == EBADF && !(d < MAX_FDS && old(self).is_open(d as int)) || e == EMFILE && d < MAX_FDS
-                        && old(self).is_open(d as int) && forall|k: int| min <= k < MAX_FDS ==> #[trigger] old(self).is_open(k)
+                    &&& e == EBADF && !(d < MAX_FDS && old(self).is_open(d as int)) || e == EMFILE
+                        && d < MAX_FDS && old(self).is_open(d as int) && forall|k: int|
+                        min <= k < MAX_FDS ==> #[trigger] old(self).is_open(k)
                     &&& *final(self) == *old(self)
                 },
             },
@@ -601,10 +635,10 @@ impl Files {
         self.counts.set(f.file, c + 1);
         self.fds.set(n, Some(fd));
         proof {
-            assert forall|j: int| 0 <= j < MAX_FDS implies #[trigger] refs(self.fds@, j) == refs(before.fds@, j) + one(
-                Some(fd),
+            assert forall|j: int| 0 <= j < MAX_FDS implies #[trigger] refs(self.fds@, j) == refs(
+                before.fds@,
                 j,
-            ) by {
+            ) + one(Some(fd), j) by {
                 lemma_refs_update(before.fds@, n as int, Some(fd), j);
             }
         }
@@ -623,8 +657,15 @@ impl Files {
             final(self).wf(),
             same_others(*old(self), *final(self)),
             match r {
-                Ok(()) => d < MAX_FDS && old(self).is_open(d as int) && duped_to(*old(self), *final(self), d as int, n as int, cloexec),
-                Err(e) => e == EBADF && !(d < MAX_FDS && old(self).is_open(d as int)) && *final(self) == *old(self),
+                Ok(()) => d < MAX_FDS && old(self).is_open(d as int) && duped_to(
+                    *old(self),
+                    *final(self),
+                    d as int,
+                    n as int,
+                    cloexec,
+                ),
+                Err(e) => e == EBADF && !(d < MAX_FDS && old(self).is_open(d as int))
+                    && *final(self) == *old(self),
             },
     {
         let f = match self.fd_of(d) {
@@ -648,14 +689,16 @@ impl Files {
             self.release(p.file);
         }
         proof {
-            assert forall|j: int| 0 <= j < MAX_FDS implies #[trigger] refs(self.fds@, j) + one(previous, j) == refs(
-                before.fds@,
+            assert forall|j: int| 0 <= j < MAX_FDS implies #[trigger] refs(self.fds@, j) + one(
+                previous,
                 j,
-            ) + one(Some(fd), j) by {
+            ) == refs(before.fds@, j) + one(Some(fd), j) by {
                 lemma_refs_update(before.fds@, n as int, Some(fd), j);
             }
             assert(before.refers(d as int, f.file as int));
-            assert forall|e: int| 0 <= e < MAX_FDS && #[trigger] self.fds@[e] is Some implies self.fds@[e].unwrap().file < MAX_FDS
+            assert forall|e: int|
+                0 <= e < MAX_FDS
+                    && #[trigger] self.fds@[e] is Some implies self.fds@[e].unwrap().file < MAX_FDS
                 && self.files@[self.fds@[e].unwrap().file as int] is Some by {
                 let g = self.fds@[e].unwrap().file as int;
                 if e != n {
@@ -665,11 +708,8 @@ impl Files {
                     }
                 }
             }
-            assert forall|i: int|
-                0 <= i < MAX_FDS implies #[trigger] self.file(i) == if i != f.file && before.refers(n as int, i) && before.only(
-                n as int,
-                i,
-            ) {
+            assert forall|i: int| 0 <= i < MAX_FDS implies #[trigger] self.file(i) == if i != f.file
+                && before.refers(n as int, i) && before.only(n as int, i) {
                 None
             } else {
                 before.file(i)
@@ -697,7 +737,10 @@ impl Files {
         let fd = Fd { file: f.file, cloexec };
         self.fds.set(d, Some(fd));
         proof {
-            assert forall|j: int| 0 <= j < MAX_FDS implies #[trigger] refs(self.fds@, j) == refs(before.fds@, j) by {
+            assert forall|j: int| 0 <= j < MAX_FDS implies #[trigger] refs(self.fds@, j) == refs(
+                before.fds@,
+                j,
+            ) by {
                 lemma_refs_update(before.fds@, d as int, Some(fd), j);
             }
         }
@@ -724,14 +767,19 @@ impl Files {
     pub fn fork(&mut self) -> (r: Fds)
         requires
             old(self).wf(),
-            forall|i: int| 0 <= i < MAX_FDS ==> old(self).others(i) + old(self).held(i) <= MAX_SHARED,
+            forall|i: int|
+                0 <= i < MAX_FDS ==> old(self).others(i) + old(self).held(i) <= MAX_SHARED,
         ensures
             final(self).wf(),
             r.wf(),
-            forall|d: int| 0 <= d < MAX_FDS ==> #[trigger] final(self).fd(d) == old(self).fd(d) && r.fd(d) == old(self).fd(d),
+            forall|d: int|
+                0 <= d < MAX_FDS ==> #[trigger] final(self).fd(d) == old(self).fd(d) && r.fd(d)
+                    == old(self).fd(d),
             forall|i: int| 0 <= i < MAX_FDS ==> #[trigger] final(self).file(i) == old(self).file(i),
             forall|i: int|
-                0 <= i < MAX_FDS ==> #[trigger] final(self).others(i) == old(self).others(i) + old(self).held(i),
+                0 <= i < MAX_FDS ==> #[trigger] final(self).others(i) == old(self).others(i) + old(
+                    self,
+                ).held(i),
             forall|i: int| 0 <= i < MAX_FDS ==> #[trigger] r.held(i) == old(self).held(i),
     {
         let ghost a = *self;
@@ -745,13 +793,19 @@ impl Files {
                 self.files@ == a.files@,
                 self.counts@.len() == MAX_FDS,
                 copy@ == a.fds@.take(k as int),
-                forall|i: int| 0 <= i < MAX_FDS ==> #[trigger] self.counts@[i] == a.counts@[i] + refs(a.fds@.take(k as int), i),
+                forall|i: int|
+                    0 <= i < MAX_FDS ==> #[trigger] self.counts@[i] == a.counts@[i] + refs(
+                        a.fds@.take(k as int),
+                        i,
+                    ),
             decreases MAX_FDS - k,
         {
             let fd = self.fds[k];
             proof {
-                assert forall|i: int| 0 <= i < MAX_FDS implies #[trigger] refs(a.fds@.take(k + 1), i) == refs(a.fds@.take(k as int), i)
-                    + one(fd, i) by {
+                assert forall|i: int| 0 <= i < MAX_FDS implies #[trigger] refs(
+                    a.fds@.take(k + 1),
+                    i,
+                ) == refs(a.fds@.take(k as int), i) + one(fd, i) by {
                     lemma_refs_take(a.fds@, k as int, i);
                 }
             }
@@ -772,10 +826,9 @@ impl Files {
         proof {
             assert(a.fds@.take(MAX_FDS as int) =~= a.fds@);
             assert(copy@ =~= a.fds@);
-            assert forall|i: int| 0 <= i < MAX_FDS implies (self.files@[i] is Some <==> #[trigger] self.counts@[i] > 0) && refs(
-                self.fds@,
-                i,
-            ) <= self.counts@[i] <= refs(self.fds@, i) + MAX_SHARED by {
+            assert forall|i: int| 0 <= i < MAX_FDS implies (self.files@[i] is Some
+                <==> #[trigger] self.counts@[i] > 0) && refs(self.fds@, i) <= self.counts@[i]
+                <= refs(self.fds@, i) + MAX_SHARED by {
                 assert(a.others(i) + a.held(i) <= MAX_SHARED);
                 assert(a.files@[i] is Some <==> a.counts@[i] > 0);
                 assert(refs(a.fds@, i) <= a.counts@[i]);
@@ -793,30 +846,39 @@ impl Files {
             old(self).wf(),
             fds.wf(),
             forall|d: int|
-                0 <= d < MAX_FDS && #[trigger] fds.fd(d) is Some ==> fds.fd(d).unwrap().file < MAX_FDS && old(self).file(
-                    fds.fd(d).unwrap().file as int,
-                ) is Some,
+                0 <= d < MAX_FDS && #[trigger] fds.fd(d) is Some ==> fds.fd(d).unwrap().file
+                    < MAX_FDS && old(self).file(fds.fd(d).unwrap().file as int) is Some,
             forall|i: int| 0 <= i < MAX_FDS ==> fds.held(i) <= #[trigger] old(self).others(i),
-            forall|i: int| 0 <= i < MAX_FDS ==> #[trigger] old(self).others(i) + old(self).held(i) - fds.held(i) <= MAX_SHARED,
+            forall|i: int|
+                0 <= i < MAX_FDS ==> #[trigger] old(self).others(i) + old(self).held(i) - fds.held(
+                    i,
+                ) <= MAX_SHARED,
         ensures
             final(self).wf(),
             r.wf(),
-            forall|d: int| 0 <= d < MAX_FDS ==> #[trigger] final(self).fd(d) == fds.fd(d) && r.fd(d) == old(self).fd(d),
+            forall|d: int|
+                0 <= d < MAX_FDS ==> #[trigger] final(self).fd(d) == fds.fd(d) && r.fd(d) == old(
+                    self,
+                ).fd(d),
             forall|i: int| 0 <= i < MAX_FDS ==> #[trigger] final(self).file(i) == old(self).file(i),
             forall|i: int|
-                0 <= i < MAX_FDS ==> #[trigger] final(self).others(i) == old(self).others(i) + old(self).held(i) - fds.held(i),
+                0 <= i < MAX_FDS ==> #[trigger] final(self).others(i) == old(self).others(i) + old(
+                    self,
+                ).held(i) - fds.held(i),
             forall|i: int| 0 <= i < MAX_FDS ==> #[trigger] r.held(i) == old(self).held(i),
     {
         let ghost a = *self;
         let mut v = fds.fds;
         core::mem::swap(&mut self.fds, &mut v);
         proof {
-            assert forall|i: int| 0 <= i < MAX_FDS implies refs(self.fds@, i) <= #[trigger] self.counts@[i] <= refs(self.fds@, i)
-                + MAX_SHARED by {
+            assert forall|i: int| 0 <= i < MAX_FDS implies refs(self.fds@, i)
+                <= #[trigger] self.counts@[i] <= refs(self.fds@, i) + MAX_SHARED by {
                 assert(fds.held(i) <= a.others(i));
                 assert(a.others(i) + a.held(i) - fds.held(i) <= MAX_SHARED);
             }
-            assert forall|d: int| 0 <= d < MAX_FDS && #[trigger] self.fds@[d] is Some implies self.fds@[d].unwrap().file < MAX_FDS
+            assert forall|d: int|
+                0 <= d < MAX_FDS
+                    && #[trigger] self.fds@[d] is Some implies self.fds@[d].unwrap().file < MAX_FDS
                 && self.files@[self.fds@[d].unwrap().file as int] is Some by {
                 assert(fds.fd(d) is Some);
             }

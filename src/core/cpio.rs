@@ -51,6 +51,7 @@ const HEADER: usize = 110;
 
 /// The most entries the kernel reads, and the longest name, in bytes.
 pub const MAX_ENTRIES: usize = 4096;
+
 pub const MAX_NAME: usize = 4096;
 
 /// What makes an entry lie inside an archive of `len` bytes.
@@ -181,7 +182,8 @@ pub fn parse(archive: &[u8]) -> (r: Result<Vec<Entry>, Error>)
     ensures
         r matches Ok(entries) ==> {
             &&& entries@.len() <= MAX_ENTRIES
-            &&& forall|i: int| 0 <= i < entries@.len() ==> entry_ok(#[trigger] entries@[i], archive@.len() as int)
+            &&& forall|i: int|
+                0 <= i < entries@.len() ==> entry_ok(#[trigger] entries@[i], archive@.len() as int)
         },
 {
     let len = archive.len();
@@ -283,8 +285,22 @@ pub fn parse(archive: &[u8]) -> (r: Result<Vec<Entry>, Error>)
         if entries.len() >= MAX_ENTRIES {
             return Err(Error::TooLarge);
         }
-        entries.push(Entry { name_at, name_len, data_at, data_len: size, mode, uid, gid, nlink, rdev_major, rdev_minor });
-        at = match align4(data_at + size) {
+        entries.push(
+            Entry {
+                name_at,
+                name_len,
+                data_at,
+                data_len: size,
+                mode,
+                uid,
+                gid,
+                nlink,
+                rdev_major,
+                rdev_minor,
+            },
+        );
+        at =
+        match align4(data_at + size) {
             Some(next) => next,
             None => return Err(Error::Truncated),
         };

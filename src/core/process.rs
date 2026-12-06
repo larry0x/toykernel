@@ -42,7 +42,9 @@ pub const STACK_BOTTOM: u64 = STACK_TOP - STACK_PAGES * PAGE;
 /// Maps the built-in test program's code page, executable by user code, and
 /// its stack page, writable by user code, into the empty `memory`. Returns
 /// their frames; afterwards nothing else is mapped.
-pub fn load_test_program(memory: &mut Memory, frames: &mut FrameAllocator) -> (r: Option<(u64, u64)>)
+pub fn load_test_program(memory: &mut Memory, frames: &mut FrameAllocator) -> (r: Option<
+    (u64, u64),
+>)
     requires
         old(memory).wf(),
         old(memory).fits(*old(frames)),
@@ -54,11 +56,15 @@ pub fn load_test_program(memory: &mut Memory, frames: &mut FrameAllocator) -> (r
         final(frames).frames() == old(frames).frames(),
         final(memory).brk_value() == old(memory).brk_value(),
         r matches Some((code, stack)) ==> {
-            &&& final(memory).translate(INIT_CODE_VPN) == Some(Mapping { frame: code, flags: USER_CODE })
-            &&& final(memory).translate(INIT_STACK_VPN) == Some(Mapping { frame: stack, flags: USER_DATA })
+            &&& final(memory).translate(INIT_CODE_VPN) == Some(
+                Mapping { frame: code, flags: USER_CODE },
+            )
+            &&& final(memory).translate(INIT_STACK_VPN) == Some(
+                Mapping { frame: stack, flags: USER_DATA },
+            )
             &&& forall|vpn: u64|
-                vpn < VPN_LIMIT && vpn != INIT_CODE_VPN && vpn != INIT_STACK_VPN ==> #[trigger] final(memory).translate(vpn)
-                    == None::<Mapping>
+                vpn < VPN_LIMIT && vpn != INIT_CODE_VPN && vpn != INIT_STACK_VPN
+                    ==> #[trigger] final(memory).translate(vpn) == None::<Mapping>
         },
 {
     let code = match memory.map_page(frames, INIT_CODE_VPN, USER_CODE) {
@@ -100,13 +106,14 @@ fn segment_flags_of(s: &Segment) -> (r: Flags)
 /// What every fill so far keeps: its copy fits its frame and the file, and
 /// its page maps its frame.
 pub open spec fn fills_ok(memory: Memory, fills: Seq<PageFill>, file_len: u64) -> bool {
-    forall|k: int| 0 <= k < fills.len() ==> {
-        let fill = #[trigger] fills[k];
-        &&& fill.at + fill.len <= PAGE
-        &&& fill.offset + fill.len <= file_len
-        &&& fill.vpn < VPN_LIMIT
-        &&& memory.translate(fill.vpn) matches Some(m) && m.frame == fill.frame
-    }
+    forall|k: int|
+        0 <= k < fills.len() ==> {
+            let fill = #[trigger] fills[k];
+            &&& fill.at + fill.len <= PAGE
+            &&& fill.offset + fill.len <= file_len
+            &&& fill.vpn < VPN_LIMIT
+            &&& memory.translate(fill.vpn) matches Some(m) && m.frame == fill.frame
+        }
 }
 
 /// Maps an executable's segments, each page to a new frame, and
@@ -114,11 +121,20 @@ pub open spec fn fills_ok(memory: Memory, fills: Seq<PageFill>, file_len: u64) -
 /// how to fill each page: no copy runs past its frame or past the file,
 /// which is `file_len` bytes long.
 #[allow(unused_variables, reason = "only the specification reads file_len")]
-pub fn load(memory: &mut Memory, frames: &mut FrameAllocator, exe: &Executable, file_len: u64) -> (r: Option<Vec<PageFill>>)
+pub fn load(
+    memory: &mut Memory,
+    frames: &mut FrameAllocator,
+    exe: &Executable,
+    file_len: u64,
+) -> (r: Option<Vec<PageFill>>)
     requires
         old(memory).wf(),
         old(memory).fits(*old(frames)),
-        forall|i: int| 0 <= i < exe.segments@.len() ==> super::elf::segment_ok(#[trigger] exe.segments@[i], file_len as int),
+        forall|i: int|
+            0 <= i < exe.segments@.len() ==> super::elf::segment_ok(
+                #[trigger] exe.segments@[i],
+                file_len as int,
+            ),
     ensures
         final(memory).wf(),
         final(memory).fits(*final(frames)),
@@ -136,7 +152,11 @@ pub fn load(memory: &mut Memory, frames: &mut FrameAllocator, exe: &Executable, 
             memory.others(*frames) == old(memory).others(*old(frames)),
             frames.frames() == old(frames).frames(),
             memory.brk_value() == old(memory).brk_value(),
-            forall|i: int| 0 <= i < exe.segments@.len() ==> super::elf::segment_ok(#[trigger] exe.segments@[i], file_len as int),
+            forall|i: int|
+                0 <= i < exe.segments@.len() ==> super::elf::segment_ok(
+                    #[trigger] exe.segments@[i],
+                    file_len as int,
+                ),
             fills_ok(*memory, fills@, file_len),
         decreases exe.segments@.len() - i,
     {
@@ -169,18 +189,33 @@ pub fn load(memory: &mut Memory, frames: &mut FrameAllocator, exe: &Executable, 
             // and the page's, to the earlier of the file bytes' end and the
             // page's.
             let page_start = vpn * PAGE;
-            let low = if segment.vaddr > page_start { segment.vaddr } else { page_start };
-            let high = if file_end < page_start + PAGE { file_end } else { page_start + PAGE };
+            let low = if segment.vaddr > page_start {
+                segment.vaddr
+            } else {
+                page_start
+            };
+            let high = if file_end < page_start + PAGE {
+                file_end
+            } else {
+                page_start + PAGE
+            };
             let fill = if high > low {
-                PageFill { vpn, frame, at: low - page_start, offset: segment.offset + (low - segment.vaddr), len: high - low }
+                PageFill {
+                    vpn,
+                    frame,
+                    at: low - page_start,
+                    offset: segment.offset + (low - segment.vaddr),
+                    len: high - low,
+                }
             } else {
                 PageFill { vpn, frame, at: 0, offset: 0, len: 0 }
             };
             proof {
                 // Earlier fills keep their pages: each was mapped, and
                 // map_page maps only an unmapped page.
-                assert forall|k: int| 0 <= k < fills@.len() implies (memory.translate(#[trigger] fills@[k].vpn)
-                    matches Some(m) && m.frame == fills@[k].frame) by {
+                assert forall|k: int| 0 <= k < fills@.len() implies (memory.translate(
+                    #[trigger] fills@[k].vpn,
+                ) matches Some(m) && m.frame == fills@[k].frame) by {
                     assert(before.translate(fills@[k].vpn) is Some);
                     assert(fills@[k].vpn != vpn);
                 }
@@ -209,8 +244,9 @@ pub fn load(memory: &mut Memory, frames: &mut FrameAllocator, exe: &Executable, 
             None => return None,
         };
         proof {
-            assert forall|k: int| 0 <= k < fills@.len() implies (memory.translate(#[trigger] fills@[k].vpn)
-                matches Some(m) && m.frame == fills@[k].frame) by {
+            assert forall|k: int| 0 <= k < fills@.len() implies (memory.translate(
+                #[trigger] fills@[k].vpn,
+            ) matches Some(m) && m.frame == fills@[k].frame) by {
                 assert(before.translate(fills@[k].vpn) is Some);
                 assert(fills@[k].vpn != vpn);
             }

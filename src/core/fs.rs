@@ -16,14 +16,19 @@ verus! {
 
 /// Error numbers path resolution returns, from Linux.
 pub const ENOENT: i64 = 2;
+
 pub const EACCES: i64 = 13;
+
 pub const ENOTDIR: i64 = 20;
+
 pub const ENAMETOOLONG: i64 = 36;
+
 pub const ELOOP: i64 = 40;
 
 /// The longest path, counting its terminating zero byte, and the longest
 /// name, as Linux allows them.
 pub const PATH_MAX: usize = 4096;
+
 pub const NAME_MAX: usize = 255;
 
 /// The most symlinks one resolution follows, as Linux allows.
@@ -37,6 +42,7 @@ pub const ROOT: usize = 0;
 
 /// The bytes `/` and `.`.
 pub const SLASH: u8 = 0x2f;
+
 pub const DOT: u8 = 0x2e;
 
 /// What an inode is.
@@ -298,7 +304,9 @@ proof fn lemma_components_path(names: Seq<Seq<u8>>)
         assert(last.len() > 0 && last[0] != SLASH);
         assert(component_len(last) == last.len());
         assert(components(Seq::<u8>::empty()) == Seq::<Seq<u8>>::empty());
-        assert(components(last) == seq![last.take(last.len() as int)] + components(last.skip(last.len() as int)));
+        assert(components(last) == seq![last.take(last.len() as int)] + components(
+            last.skip(last.len() as int),
+        ));
         assert(components(last) =~= seq![last]);
         assert(init + seq![last] =~= names);
     }
@@ -327,9 +335,8 @@ proof fn lemma_components_concat(a: Seq<u8>, b: Seq<u8>)
         assert(ab.take(n) =~= a.take(n));
         assert(ab.skip(n) =~= a.skip(n) + b);
         lemma_components_concat(a.skip(n), b);
-        assert(seq![a.take(n)] + (components(a.skip(n)) + components(b)) =~= (seq![a.take(n)] + components(
-            a.skip(n),
-        )) + components(b));
+        assert(seq![a.take(n)] + (components(a.skip(n)) + components(b)) =~= (seq![a.take(n)]
+            + components(a.skip(n))) + components(b));
     }
 }
 
@@ -352,15 +359,15 @@ impl Fs {
     /// Whether directory `dir` has an entry named `name` for inode `ino`.
     pub closed spec fn has_entry(&self, dir: int, name: Seq<u8>, ino: int) -> bool {
         exists|d: int|
-            0 <= d < self.dirents@.len() && self.dirents@[d].dir == dir && #[trigger] self.dirents@[d].name@ == name
-                && self.dirents@[d].ino == ino
+            0 <= d < self.dirents@.len() && self.dirents@[d].dir == dir
+                && #[trigger] self.dirents@[d].name@ == name && self.dirents@[d].ino == ino
     }
 
     /// Whether every regular file's data lies in an initramfs of `len` bytes.
     pub closed spec fn files_in(&self, len: int) -> bool {
         forall|i: int|
-            0 <= i < self.inodes@.len() && (#[trigger] self.inodes@[i]).kind == Kind::Regular ==> self.inodes@[i].data_at
-                + self.inodes@[i].data_len <= len
+            0 <= i < self.inodes@.len() && (#[trigger] self.inodes@[i]).kind == Kind::Regular
+                ==> self.inodes@[i].data_at + self.inodes@[i].data_len <= len
     }
 
     spec fn inode_ok(&self, i: int) -> bool {
@@ -382,7 +389,8 @@ impl Fs {
         &&& self.inodes@[e.dir as int].kind == Kind::Directory
         &&& 0 < e.ino < self.inodes@.len()
         &&& name_ok(e.name@)
-        &&& self.inodes@[e.ino as int].kind == Kind::Directory ==> self.inodes@[e.ino as int].parent == e.dir
+        &&& self.inodes@[e.ino as int].kind == Kind::Directory ==> self.inodes@[e.ino as int].parent
+            == e.dir
     }
 
     /// Whether a directory entry names inode `i`.
@@ -402,11 +410,15 @@ impl Fs {
         &&& self.dirents@.len() < MAX_INODES
         &&& self.inodes@[ROOT as int].kind == Kind::Directory
         &&& forall|i: int| 0 <= i < self.inodes@.len() ==> #[trigger] self.inode_ok(i)
-        &&& forall|d: int| 0 <= d < self.dirents@.len() ==> #[trigger] self.dirent_ok(d)
+        &&& forall|d: int|
+            0 <= d < self.dirents@.len() ==> #[trigger] self.dirent_ok(
+                d,
+            )
         // Names are unique within a directory.
         &&& forall|d1: int, d2: int|
-            0 <= d1 < self.dirents@.len() && 0 <= d2 < self.dirents@.len() && d1 != d2 && self.dirents@[d1].dir
-                == self.dirents@[d2].dir ==> #[trigger] self.dirents@[d1].name@ != #[trigger] self.dirents@[d2].name@
+            0 <= d1 < self.dirents@.len() && 0 <= d2 < self.dirents@.len() && d1 != d2
+                && self.dirents@[d1].dir == self.dirents@[d2].dir
+                ==> #[trigger] self.dirents@[d1].name@ != #[trigger] self.dirents@[d2].name@
     }
 
     /// Whether looking up `s.1` in directory `s.0` may give `s.2` to
@@ -465,10 +477,18 @@ impl Fs {
     /// other where the one before leads, and `end` is where the last leads;
     /// each step is permitted and looks up the first component pending; and
     /// none is pending after the last.
-    pub open spec fn walk(&self, start: int, creds: Creds, path: Seq<Seq<u8>>, t: Seq<Step>, end: int) -> bool {
+    pub open spec fn walk(
+        &self,
+        start: int,
+        creds: Creds,
+        path: Seq<Seq<u8>>,
+        t: Seq<Step>,
+        end: int,
+    ) -> bool {
         &&& forall|k: int| 0 <= k < t.len() ==> self.step_ok(#[trigger] t[k], creds)
         &&& forall|k: int|
-            0 <= k < t.len() ==> #[trigger] self.pending(path, t, k).len() > 0 && t[k].1 == self.pending(path, t, k)[0]
+            0 <= k < t.len() ==> #[trigger] self.pending(path, t, k).len() > 0 && t[k].1
+                == self.pending(path, t, k)[0]
         &&& self.pending(path, t, t.len() as int).len() == 0
         &&& t.len() == 0 ==> end == start
         &&& t.len() > 0 ==> t[0].0 == start && end == self.after(t.last())
@@ -478,7 +498,14 @@ impl Fs {
     /// Whether `path`, looked up from directory `cwd` if it is relative,
     /// may name inode `ino` for `creds`: some walk resolves the path's
     /// components to `ino`, which is not a symlink if `follow_last`.
-    pub open spec fn resolved(&self, cwd: int, path: Seq<u8>, follow_last: bool, creds: Creds, ino: int) -> bool {
+    pub open spec fn resolved(
+        &self,
+        cwd: int,
+        path: Seq<u8>,
+        follow_last: bool,
+        creds: Creds,
+        ino: int,
+    ) -> bool {
         &&& 0 <= ino < self.len()
         &&& follow_last ==> self.inode(ino).kind != Kind::Symlink
         &&& exists|t: Seq<Step>| self.walk(start_of(cwd, path), creds, components(path), t, ino)
@@ -542,9 +569,8 @@ impl Fs {
         ensures
             self.children(dir).len() < MAX_INODES,
             forall|k: int|
-                0 <= k < self.children(dir).len() ==> 0 < #[trigger] self.children(dir)[k].0 < self.len() && self.children(
-                    dir,
-                )[k].1.len() <= NAME_MAX,
+                0 <= k < self.children(dir).len() ==> 0 < #[trigger] self.children(dir)[k].0
+                    < self.len() && self.children(dir)[k].1.len() <= NAME_MAX,
     {
         self.lemma_children_upto(self.dirents@.len() as int, dir);
     }
@@ -556,8 +582,10 @@ impl Fs {
         ensures
             self.children_upto(n, dir).len() <= n,
             forall|k: int|
-                0 <= k < self.children_upto(n, dir).len() ==> 0 < #[trigger] self.children_upto(n, dir)[k].0 < self.len()
-                    && self.children_upto(n, dir)[k].1.len() <= NAME_MAX,
+                0 <= k < self.children_upto(n, dir).len() ==> 0 < #[trigger] self.children_upto(
+                    n,
+                    dir,
+                )[k].0 < self.len() && self.children_upto(n, dir)[k].1.len() <= NAME_MAX,
         decreases n,
     {
         if n > 0 {
@@ -573,9 +601,8 @@ impl Fs {
         ensures
             r@.len() == self.children(dir as int).len(),
             forall|k: int|
-                0 <= k < r@.len() ==> (#[trigger] r@[k]).0 == self.children(dir as int)[k].0 && r@[k].1@ == self.children(
-                    dir as int,
-                )[k].1,
+                0 <= k < r@.len() ==> (#[trigger] r@[k]).0 == self.children(dir as int)[k].0
+                    && r@[k].1@ == self.children(dir as int)[k].1,
     {
         let mut r: Vec<(usize, Vec<u8>)> = Vec::new();
         let mut d: usize = 0;
@@ -585,8 +612,10 @@ impl Fs {
                 d <= self.dirents@.len(),
                 r@.len() == self.children_upto(d as int, dir as int).len(),
                 forall|k: int|
-                    0 <= k < r@.len() ==> (#[trigger] r@[k]).0 == self.children_upto(d as int, dir as int)[k].0 && r@[k].1@
-                        == self.children_upto(d as int, dir as int)[k].1,
+                    0 <= k < r@.len() ==> (#[trigger] r@[k]).0 == self.children_upto(
+                        d as int,
+                        dir as int,
+                    )[k].0 && r@[k].1@ == self.children_upto(d as int, dir as int)[k].1,
             decreases self.dirents@.len() - d,
         {
             let e = &self.dirents[d];
@@ -631,13 +660,24 @@ impl Fs {
             from == to
         } else {
             exists|mid: int|
-                self.is_dir(mid) && #[trigger] self.has_entry(mid, names.last(), to) && self.leads(from, names.drop_last(), mid)
+                self.is_dir(mid) && #[trigger] self.has_entry(mid, names.last(), to) && self.leads(
+                    from,
+                    names.drop_last(),
+                    mid,
+                )
         }
     }
 
     /// A name that leads from `from` to `mid`, followed by names that lead
     /// from `mid` to `to`, lead from `from` to `to`.
-    proof fn lemma_leads_prepend(&self, from: int, name: Seq<u8>, mid: int, names: Seq<Seq<u8>>, to: int)
+    proof fn lemma_leads_prepend(
+        &self,
+        from: int,
+        name: Seq<u8>,
+        mid: int,
+        names: Seq<Seq<u8>>,
+        to: int,
+    )
         requires
             self.is_dir(from),
             self.has_entry(from, name, mid),
@@ -653,7 +693,11 @@ impl Fs {
             assert(self.leads(from, all.drop_last(), from));
         } else {
             let m = choose|m: int|
-                self.is_dir(m) && #[trigger] self.has_entry(m, names.last(), to) && self.leads(mid, names.drop_last(), m);
+                self.is_dir(m) && #[trigger] self.has_entry(m, names.last(), to) && self.leads(
+                    mid,
+                    names.drop_last(),
+                    m,
+                );
             self.lemma_leads_prepend(from, name, mid, names.drop_last(), m);
             assert(all.drop_last() =~= seq![name] + names.drop_last());
             assert(all.last() == names.last());
@@ -718,8 +762,8 @@ impl Fs {
                 self.leads(cur as int, names, dir as int),
                 rev@.len() == names.len(),
                 forall|k: int|
-                    0 <= k < rev@.len() ==> #[trigger] rev@[k] < self.dirents@.len() && self.dirents@[rev@[k] as int].name@
-                        == names[names.len() - 1 - k],
+                    0 <= k < rev@.len() ==> #[trigger] rev@[k] < self.dirents@.len()
+                        && self.dirents@[rev@[k] as int].name@ == names[names.len() - 1 - k],
                 forall|j: int| 0 <= j < names.len() ==> name_ok(#[trigger] names[j]),
             decreases self.inode(cur as int).depth,
         {
@@ -743,8 +787,8 @@ impl Fs {
                 self.wf(),
                 k <= rev@.len() == names.len(),
                 forall|i: int|
-                    0 <= i < rev@.len() ==> #[trigger] rev@[i] < self.dirents@.len() && self.dirents@[rev@[i] as int].name@
-                        == names[names.len() - 1 - i],
+                    0 <= i < rev@.len() ==> #[trigger] rev@[i] < self.dirents@.len()
+                        && self.dirents@[rev@[i] as int].name@ == names[names.len() - 1 - i],
                 out@ == path_bytes(names.take(names.len() - k)),
             decreases k,
         {
@@ -845,7 +889,11 @@ impl Fs {
             at + len <= buf@.len(),
         ensures
             match r {
-                Some(ino) => 0 < ino < self.len() && self.has_entry(dir as int, sub(buf@, at, len), ino as int),
+                Some(ino) => 0 < ino < self.len() && self.has_entry(
+                    dir as int,
+                    sub(buf@, at, len),
+                    ino as int,
+                ),
                 None => forall|ino: int| !self.has_entry(dir as int, sub(buf@, at, len), ino),
             },
     {
@@ -856,7 +904,8 @@ impl Fs {
                 at + len <= buf@.len(),
                 d <= self.dirents@.len(),
                 forall|k: int|
-                    0 <= k < d ==> !(self.dirents@[k].dir == dir && #[trigger] self.dirents@[k].name@ == sub(buf@, at, len)),
+                    0 <= k < d ==> !(self.dirents@[k].dir == dir
+                        && #[trigger] self.dirents@[k].name@ == sub(buf@, at, len)),
             decreases self.dirents@.len() - d,
         {
             let e = &self.dirents[d];
@@ -873,7 +922,10 @@ impl Fs {
 
     /// Looks up the `len` bytes of `buf` at `at` in directory `from`, for
     /// `creds`.
-    fn step(&self, from: usize, buf: &[u8], at: usize, len: usize, creds: Creds) -> (r: Result<usize, i64>)
+    fn step(&self, from: usize, buf: &[u8], at: usize, len: usize, creds: Creds) -> (r: Result<
+        usize,
+        i64,
+    >)
         requires
             self.wf(),
             from < self.len(),
@@ -884,13 +936,17 @@ impl Fs {
                 let may = super::perm::permitted(n.mode, n.uid, n.gid, creds, MAY_EXEC);
                 let name = sub(buf@, at, len);
                 match r {
-                    Ok(to) => to < self.len() && self.step_ok((from as int, name, to as int, false), creds),
+                    Ok(to) => to < self.len() && self.step_ok(
+                        (from as int, name, to as int, false),
+                        creds,
+                    ),
                     Err(e) => {
                         ||| e == ENOTDIR && !self.is_dir(from as int)
                         ||| e == EACCES && self.is_dir(from as int) && !may
                         ||| e == ENAMETOOLONG && self.is_dir(from as int) && may && len > NAME_MAX
-                        ||| e == ENOENT && self.is_dir(from as int) && may && name != seq![DOT] && name != seq![DOT, DOT]
-                            && forall|ino: int| !self.has_entry(from as int, name, ino)
+                        ||| e == ENOENT && self.is_dir(from as int) && may && name != seq![DOT]
+                            && name != seq![DOT, DOT] && forall|ino: int|
+                            !self.has_entry(from as int, name, ino)
                     },
                 }
             }),
@@ -940,14 +996,18 @@ impl Fs {
     /// The inode `path` names, looked up from directory `cwd` if it is
     /// relative, for `creds`; following a symlink it ends in if
     /// `follow_last`, or if a `/` follows it.
-    pub fn resolve(&self, cwd: usize, path: &[u8], follow_last: bool, creds: Creds) -> (r: Result<usize, i64>)
+    pub fn resolve(&self, cwd: usize, path: &[u8], follow_last: bool, creds: Creds) -> (r: Result<
+        usize,
+        i64,
+    >)
         requires
             self.wf(),
             self.is_dir(cwd as int),
         ensures
             path@.len() >= PATH_MAX ==> r == Err::<usize, i64>(ENAMETOOLONG),
             r matches Ok(ino) ==> self.resolved(cwd as int, path@, follow_last, creds, ino as int),
-            r matches Err(e) ==> e == ENOENT || e == EACCES || e == ENOTDIR || e == ENAMETOOLONG || e == ELOOP,
+            r matches Err(e) ==> e == ENOENT || e == EACCES || e == ENOTDIR || e == ENAMETOOLONG
+                || e == ELOOP,
     {
         if path.len() >= PATH_MAX {
             return Err(ENAMETOOLONG);
@@ -957,7 +1017,11 @@ impl Fs {
         }
         let ghost start = start_of(cwd as int, path@);
         let ghost names = components(path@);
-        let mut cur: usize = if path[0] == SLASH { ROOT } else { cwd };
+        let mut cur: usize = if path[0] == SLASH {
+            ROOT
+        } else {
+            cwd
+        };
         let mut buf = append(Vec::new(), path, 0, path.len());
         let mut pos: usize = 0;
         let mut left: usize = MAX_SYMLINKS;
@@ -975,11 +1039,8 @@ impl Fs {
                 // still in the buffer.
                 forall|k: int| 0 <= k < t.len() ==> self.step_ok(#[trigger] t[k], creds),
                 forall|k: int|
-                    0 <= k < t.len() ==> #[trigger] self.pending(names, t, k).len() > 0 && t[k].1 == self.pending(
-                        names,
-                        t,
-                        k,
-                    )[0],
+                    0 <= k < t.len() ==> #[trigger] self.pending(names, t, k).len() > 0 && t[k].1
+                        == self.pending(names, t, k)[0],
                 self.pending(names, t, t.len() as int) == components(buf@.skip(pos as int)),
                 t.len() == 0 ==> cur == start,
                 t.len() > 0 ==> t[0].0 == start && cur == self.after(t.last()),
@@ -1021,22 +1082,26 @@ impl Fs {
                 t = t.push(s);
                 self.lemma_pending_push(names, before, s, before.len() as int);
                 assert(self.step_ok(s, creds));
-                assert forall|k: int| 0 <= k < t.len() implies self.step_ok(#[trigger] t[k], creds) by {
+                assert forall|k: int| 0 <= k < t.len() implies self.step_ok(
+                    #[trigger] t[k],
+                    creds,
+                ) by {
                     if k < before.len() {
                         assert(t[k] == before[k]);
                     }
                 }
-                assert forall|k: int|
-                    0 <= k < t.len() implies #[trigger] self.pending(names, t, k).len() > 0 && t[k].1 == self.pending(
+                assert forall|k: int| 0 <= k < t.len() implies #[trigger] self.pending(
                     names,
                     t,
                     k,
-                )[0] by {
+                ).len() > 0 && t[k].1 == self.pending(names, t, k)[0] by {
                     if k < before.len() {
                         self.lemma_pending_push(names, before, s, k);
                     }
                 }
-                assert forall|k: int| 0 < k < t.len() implies (#[trigger] t[k]).0 == self.after(t[k - 1]) by {
+                assert forall|k: int| 0 < k < t.len() implies (#[trigger] t[k]).0 == self.after(
+                    t[k - 1],
+                ) by {
                     if k < before.len() {
                         assert(t[k] == before[k] && t[k - 1] == before[k - 1]);
                     }
@@ -1094,7 +1159,8 @@ impl Fs {
                 &&& n.kind == Kind::Regular
                 &&& super::perm::permitted(n.mode, n.uid, n.gid, creds, MAY_EXEC)
             },
-            r matches Err(e) ==> e == ENOENT || e == EACCES || e == ENOTDIR || e == ENAMETOOLONG || e == ELOOP,
+            r matches Err(e) ==> e == ENOENT || e == EACCES || e == ENOTDIR || e == ENAMETOOLONG
+                || e == ELOOP,
     {
         let ino = self.resolve(cwd, path, true, creds)?;
         let n = &self.inodes[ino];
@@ -1149,7 +1215,9 @@ impl Fs {
             old(self).inodes@.len() < MAX_INODES,
             old(self).dirents@.len() + 1 < MAX_INODES,
             inode.mode & S_IFMT == kind_bits(inode.kind),
-            inode.kind == Kind::Directory ==> inode.parent == dir && inode.depth == old(self).inodes@[dir as int].depth + 1,
+            inode.kind == Kind::Directory ==> inode.parent == dir && inode.depth == old(
+                self,
+            ).inodes@[dir as int].depth + 1,
             inode.kind == Kind::Symlink ==> 1 <= inode.target@.len() < PATH_MAX,
             old(self).named_all(),
         ensures
@@ -1163,12 +1231,16 @@ impl Fs {
         self.dirents.push(Dirent { dir, name, ino });
         proof {
             assert(old(self).inode_ok(dir as int));
-            assert forall|i: int| 0 <= i < self.inodes@.len() implies #[trigger] self.inode_ok(i) by {
+            assert forall|i: int| 0 <= i < self.inodes@.len() implies #[trigger] self.inode_ok(
+                i,
+            ) by {
                 if i < ino {
                     assert(old(self).inode_ok(i));
                 }
             }
-            assert forall|d: int| 0 <= d < self.dirents@.len() implies #[trigger] self.dirent_ok(d) by {
+            assert forall|d: int| 0 <= d < self.dirents@.len() implies #[trigger] self.dirent_ok(
+                d,
+            ) by {
                 if d < dirents.len() {
                     assert(old(self).dirent_ok(d));
                 }
@@ -1183,13 +1255,22 @@ impl Fs {
                 }
             }
             assert forall|d1: int, d2: int|
-                0 <= d1 < self.dirents@.len() && 0 <= d2 < self.dirents@.len() && d1 != d2 && self.dirents@[d1].dir
+                0 <= d1 < self.dirents@.len() && 0 <= d2 < self.dirents@.len() && d1 != d2
+                    && self.dirents@[d1].dir
                     == self.dirents@[d2].dir implies #[trigger] self.dirents@[d1].name@
-                    != #[trigger] self.dirents@[d2].name@ by {
+                != #[trigger] self.dirents@[d2].name@ by {
                 if d1 == dirents.len() {
-                    assert(!old(self).has_entry(dir as int, self.dirents@[d1].name@, dirents[d2].ino as int));
+                    assert(!old(self).has_entry(
+                        dir as int,
+                        self.dirents@[d1].name@,
+                        dirents[d2].ino as int,
+                    ));
                 } else if d2 == dirents.len() {
-                    assert(!old(self).has_entry(dir as int, self.dirents@[d2].name@, dirents[d1].ino as int));
+                    assert(!old(self).has_entry(
+                        dir as int,
+                        self.dirents@[d2].name@,
+                        dirents[d1].ino as int,
+                    ));
                 } else {
                     assert(dirents[d1].name@ != dirents[d2].name@);
                 }
@@ -1231,6 +1312,7 @@ impl Fs {
             return Ok(());
         }
         // The name: the bytes after the last `/`.
+
         let mut base = end;
         while base > at && archive[base - 1] != SLASH
             invariant
@@ -1299,8 +1381,9 @@ impl Fs {
         self.insert(dir, name, inode);
         proof {
             assert forall|i: int|
-                0 <= i < self.inodes@.len() && (#[trigger] self.inodes@[i]).kind == Kind::Regular implies self.inodes@[i].data_at
-                + self.inodes@[i].data_len <= archive@.len() by {
+                0 <= i < self.inodes@.len() && (#[trigger] self.inodes@[i]).kind
+                    == Kind::Regular implies self.inodes@[i].data_at + self.inodes@[i].data_len
+                <= archive@.len() by {
                 if i < before.len() {
                     assert(before[i] == self.inodes@[i]);
                 }
@@ -1325,7 +1408,11 @@ impl Fs {
                 fs.wf(),
                 fs.named_all(),
                 fs.files_in(archive@.len() as int),
-                forall|i: int| 0 <= i < entries@.len() ==> cpio::entry_ok(#[trigger] entries@[i], archive@.len() as int),
+                forall|i: int|
+                    0 <= i < entries@.len() ==> cpio::entry_ok(
+                        #[trigger] entries@[i],
+                        archive@.len() as int,
+                    ),
             decreases entries@.len() - k,
         {
             match fs.add(archive, entries[k]) {
