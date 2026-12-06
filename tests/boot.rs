@@ -163,9 +163,11 @@ fn qemu(cmdline: &str) -> Command {
 #[test]
 #[ignore = "needs the kernel image; run `just kernel-boot-test`"]
 fn runs_init_in_user_mode() {
-    // init.s checks each outcome of `write`, and exits with status 0 only if
-    // every one was as expected; its output comes from its two writes that
-    // succeed, the second cut short by a fault.
+    // init.s checks each outcome of `write`, and that a forked child's
+    // registers, TPIDR_EL0 and the floating-point ones included, leave the
+    // parent's; it exits with status 0 only if every one was as expected.
+    // Its output comes from its two writes that succeed, the second cut
+    // short by a fault.
     let output = boot("");
     assert_eq!(
         output,
