@@ -79,6 +79,26 @@ pub open spec fn pages_ok(first: u64, count: u64) -> bool {
     first as int + count as int <= VPN_LIMIT as int
 }
 
+/// Whether `pair` is one page's frame in memory `a` and its frame in memory
+/// `c`.
+pub open spec fn paired(a: Memory, c: Memory, pair: (u64, u64)) -> bool {
+    exists|v: u64|
+        v < VPN_LIMIT && #[trigger] a.translate(v) is Some && c.translate(v) is Some && a.translate(
+            v,
+        ).unwrap().frame == pair.0 && c.translate(v).unwrap().frame == pair.1
+}
+
+/// Whether `copies` pairs pages' frames in memory `a` with their frames in
+/// memory `c`: each pair is one page's two frames, and each page `c` maps has
+/// its pair.
+pub open spec fn pairs(a: Memory, c: Memory, copies: Seq<(u64, u64)>) -> bool {
+    &&& forall|k: int| 0 <= k < copies.len() ==> #[trigger] paired(a, c, copies[k])
+    &&& forall|v: u64|
+        v < VPN_LIMIT && #[trigger] c.translate(v) is Some ==> copies.contains(
+            (a.translate(v).unwrap().frame, c.translate(v).unwrap().frame),
+        )
+}
+
 impl Memory {
     pub closed spec fn wf(&self) -> bool {
         &&& self.tables.wf()
@@ -144,6 +164,27 @@ impl Memory {
             self.fits(frames),
     {
         assert(self.others(frames) =~= kernel);
+    }
+
+    /// When the allocated frames only grow, a memory that fitted the
+    /// allocator still does.
+    pub proof fn lemma_grow(&self, a: FrameAllocator, b: FrameAllocator)
+        requires
+            self.fits(a),
+            b.wf(),
+            b.frames() == a.frames(),
+            forall|f: u64| #[trigger] a.allocated().contains(f) ==> b.allocated().contains(f),
+        ensures
+            self.fits(b),
+    {
+        assert forall|f: u64| #[trigger]
+            b.allocated().contains(f) <==> self.others(b).contains(f) || self.tables.holds_frame(f)
+                || self.page_of@.dom().contains(f) by {
+            if self.owns(f) {
+                assert(a.allocated().contains(f));
+            }
+        }
+        self.lemma_owned(b, self.others(b));
     }
 
     /// Memories sharing one allocator: when an operation turns memory
@@ -251,6 +292,7 @@ impl Memory {
             old(frames).wf(),
             forall|f: u64| old(frames).frames().contains(f) ==> f < FRAME_LIMIT,
         ensures
+            final(frames).wf(),
             final(frames).frames() == old(frames).frames(),
             r is None ==> final(frames).allocated() == old(frames).allocated(),
             r matches Some(m) ==> {
@@ -1032,6 +1074,290 @@ impl Memory {
         }
         None
     }
+
+    /// Frees every frame this memory owns: its pages' and its tables'.
+    /// Afterwards the frames allocated are exactly the others'.
+    pub fn release(self, frames: &mut FrameAllocator)
+        requires
+            self.wf(),
+            self.fits(*old(frames)),
+        ensures
+            final(frames).wf(),
+            final(frames).frames() == old(frames).frames(),
+            final(frames).allocated() == self.others(*old(frames)),
+    {
+        let ghost fa = *frames;
+        self.tables.free_pages(frames);
+        self.tables.release(frames);
+        proof {
+            let owner = self.page_of@;
+            assert forall|f: u64| #[trigger]
+                frames.allocated().contains(f) <==> self.others(fa).contains(f) by {
+                // A page's frame is one the page tables map to, and back.
+                if super::paging::maps_frame(self.tables, f) {
+                    let v = choose|v: u64|
+                        v < VPN_LIMIT && #[trigger] self.tables.translate(v) is Some
+                            && self.tables.translate(v).unwrap().frame == f;
+                    assert(owner.dom().contains(f));
+                }
+                if owner.dom().contains(f) {
+                    assert(self.tables.translate(owner[f]) is Some);
+                }
+            }
+            assert(frames.allocated() =~= self.others(fa));
+        }
+    }
+
+    /// A copy of this memory, for a child it forks: each page it maps, mapped
+    /// with the same flags to a new frame, and the same heap and
+    /// reservations. Returns the copy, and each page's frame paired with the
+    /// copy's, for the HAL to copy. Every frame allocated before is the
+    /// copy's others'. Without frames enough, `None`, with the frames
+    /// allocated as they were.
+    pub fn copy(&self, frames: &mut FrameAllocator) -> (r: Option<(Memory, Vec<(u64, u64)>)>)
+        requires
+            self.wf(),
+            self.fits(*old(frames)),
+        ensures
+            final(frames).frames() == old(frames).frames(),
+            self.fits(*final(frames)),
+            r is None ==> final(frames).allocated() == old(frames).allocated(),
+            r matches Some((c, copies)) ==> {
+                &&& c.wf()
+                &&& c.fits(*final(frames))
+                &&& c.others(*final(frames)) == old(frames).allocated()
+                &&& c.layout() == self.layout()
+                &&& forall|v: u64|
+                    v < VPN_LIMIT ==> (#[trigger] c.translate(v) is Some <==> self.translate(
+                        v,
+                    ) is Some)
+                &&& forall|v: u64|
+                    v < VPN_LIMIT && #[trigger] c.translate(v) is Some ==> c.translate(
+                        v,
+                    ).unwrap().flags == self.translate(v).unwrap().flags
+                &&& pairs(*self, c, copies@)
+            },
+    {
+        let mut reserved: Vec<(u64, u64)> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.reserved.len()
+            invariant
+                i <= self.reserved@.len(),
+                reserved@ == self.reserved@.take(i as int),
+            decreases self.reserved@.len() - i,
+        {
+            reserved.push(self.reserved[i]);
+            i += 1;
+            proof {
+                assert(reserved@ =~= self.reserved@.take(i as int));
+            }
+        }
+        proof {
+            assert(self.reserved@.take(self.reserved@.len() as int) =~= self.reserved@);
+        }
+        let ghost fa = *frames;
+        let pages = self.tables.pages();
+        let mut c = match Memory::new(frames, self.brk_start) {
+            Some(c) => c,
+            None => {
+                proof {
+                    self.lemma_grow(fa, *frames);
+                }
+                return None;
+            },
+        };
+        let ghost fresh = c;
+        c.brk_start = self.brk_start;
+        c.brk = self.brk;
+        c.reserved = reserved;
+        proof {
+            assert forall|v: u64| #[trigger] c.translate(v) is None by {
+                assert(fresh.translate(v) is None);
+            }
+            assert(c.others(*frames) =~= fresh.others(*frames));
+        }
+        let mut copies: Vec<(u64, u64)> = Vec::new();
+        let mut j: usize = 0;
+        while j < pages.len()
+            invariant
+                self.wf(),
+                self.fits(fa),
+                fa == *old(frames),
+                c.wf(),
+                c.fits(*frames),
+                c.others(*frames) == fa.allocated(),
+                frames.frames() == fa.frames(),
+                c.layout() == self.layout(),
+                j <= pages@.len(),
+                forall|i: int|
+                    0 <= i < pages@.len() ==> #[trigger] pages@[i].0 < VPN_LIMIT && self.translate(
+                        pages@[i].0,
+                    ) == Some(pages@[i].1),
+                forall|v: u64|
+                    v < VPN_LIMIT && #[trigger] self.translate(v) is Some ==> super::paging::listed(
+                        pages@,
+                        v,
+                    ),
+                forall|v: u64|
+                    v < VPN_LIMIT && #[trigger] c.translate(v) is Some ==> self.translate(v) is Some
+                        && c.translate(v).unwrap().flags == self.translate(v).unwrap().flags,
+                forall|i: int| 0 <= i < j ==> c.translate(#[trigger] pages@[i].0) is Some,
+                pairs(*self, c, copies@),
+            decreases pages@.len() - j,
+        {
+            let (vpn, m) = pages[j];
+            let ghost before = c;
+            let ghost before_copies = copies@;
+            if c.tables.lookup(vpn).is_none() {
+                match c.map_page(frames, vpn, m.flags) {
+                    Some(f) => {
+                        copies.push((m.frame, f));
+                        proof {
+                            assert forall|k: int| 0 <= k < copies@.len() implies #[trigger] paired(
+                                *self,
+                                c,
+                                copies@[k],
+                            ) by {
+                                if k < before_copies.len() {
+                                    let v = choose|v: u64|
+                                        v < VPN_LIMIT && #[trigger] self.translate(v) is Some
+                                            && before.translate(v) is Some && self.translate(
+                                            v,
+                                        ).unwrap().frame == before_copies[k].0 && before.translate(
+                                            v,
+                                        ).unwrap().frame == before_copies[k].1;
+                                    assert(paired(*self, before, before_copies[k]));
+                                    assert(v != vpn);
+                                    assert(c.translate(v) == before.translate(v));
+                                } else {
+                                    assert(self.translate(vpn) is Some);
+                                    assert(c.translate(vpn) is Some);
+                                }
+                            }
+                            assert forall|v: u64|
+                                v < VPN_LIMIT && #[trigger] c.translate(
+                                    v,
+                                ) is Some implies copies@.contains(
+                                (self.translate(v).unwrap().frame, c.translate(v).unwrap().frame),
+                            ) by {
+                                if v == vpn {
+                                    assert(copies@[copies@.len() - 1] == (m.frame, f));
+                                } else {
+                                    let pair = (
+                                        self.translate(v).unwrap().frame,
+                                        c.translate(v).unwrap().frame,
+                                    );
+                                    assert(before.translate(v) is Some);
+                                    assert(before_copies.contains(pair));
+                                    let k = choose|k: int|
+                                        0 <= k < before_copies.len() && before_copies[k] == pair;
+                                    assert(copies@[k] == pair);
+                                }
+                            }
+                        }
+                    },
+                    None => {
+                        c.release(frames);
+                        proof {
+                            self.lemma_grow(fa, *frames);
+                        }
+                        return None;
+                    },
+                }
+            }
+            j += 1;
+        }
+        proof {
+            assert forall|v: u64|
+                v < VPN_LIMIT && #[trigger] self.translate(v) is Some implies c.translate(
+                v,
+            ) is Some by {
+                let i = choose|i: int| 0 <= i < pages@.len() && #[trigger] pages@[i].0 == v;
+            }
+            assert forall|f: u64| #[trigger]
+                fa.allocated().contains(f) implies frames.allocated().contains(f) by {
+                assert(c.others(*frames).contains(f));
+            }
+            self.lemma_grow(fa, *frames);
+        }
+        Some((c, copies))
+    }
 }
 
 } // verus!
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::process::{USER_CODE, USER_DATA};
+
+    /// How many frames `frames` can still allocate; it is left as it was.
+    fn free_count(frames: &mut FrameAllocator) -> usize {
+        let mut taken = Vec::new();
+        while let Some(f) = frames.alloc() {
+            taken.push(f);
+        }
+        let n = taken.len();
+        for f in taken {
+            frames.free(f).unwrap();
+        }
+        n
+    }
+
+    #[test]
+    fn a_copy_maps_the_same_pages_to_new_frames() {
+        let mut frames = FrameAllocator::new(100, 40);
+        let mut memory = Memory::new(&mut frames, 0x40_1000).unwrap();
+        let code = memory.map_page(&mut frames, 0x400, USER_CODE).unwrap();
+        memory.map_page(&mut frames, 0x7_ffff, USER_DATA).unwrap();
+        // Two pages of heap: 0x401 and 0x402.
+        assert_eq!(memory.brk(&mut frames, 0x40_3000).0, 0x40_3000);
+        let before = free_count(&mut frames);
+        let (copy, pairs) = memory.copy(&mut frames).unwrap();
+        for vpn in [0x400, 0x401, 0x402, 0x7_ffff] {
+            let a = memory.tables().lookup(vpn).unwrap();
+            let c = copy.tables().lookup(vpn).unwrap();
+            assert_eq!(a.flags, c.flags, "page {vpn:#x}");
+            assert_ne!(a.frame, c.frame, "page {vpn:#x}");
+            assert!(pairs.contains(&(a.frame, c.frame)), "page {vpn:#x}");
+        }
+        assert_eq!(pairs.len(), 4);
+        assert_eq!(copy.tables().lookup(0x403), None);
+        // The copy took a frame for each page and each of its tables.
+        assert_eq!(
+            before - free_count(&mut frames),
+            4 + copy.tables().table_count()
+        );
+        // Releasing the copy gives them back, and the original keeps its
+        // pages.
+        copy.release(&mut frames);
+        assert_eq!(free_count(&mut frames), before);
+        assert_eq!(memory.tables().lookup(0x400).map(|m| m.frame), Some(code));
+    }
+
+    #[test]
+    fn a_copy_without_frames_enough_takes_none() {
+        // The original takes 4 tables and 3 pages, which leaves 5 frames:
+        // the copy needs 7.
+        let mut frames = FrameAllocator::new(100, 12);
+        let mut memory = Memory::new(&mut frames, 0x40_1000).unwrap();
+        for vpn in [0x400, 0x401, 0x402] {
+            memory.map_page(&mut frames, vpn, USER_DATA).unwrap();
+        }
+        assert_eq!(free_count(&mut frames), 5);
+        assert!(memory.copy(&mut frames).is_none());
+        assert_eq!(free_count(&mut frames), 5);
+    }
+
+    #[test]
+    fn releasing_frees_every_page_and_table() {
+        let mut frames = FrameAllocator::new(100, 40);
+        let before = free_count(&mut frames);
+        let mut memory = Memory::new(&mut frames, 0x40_1000).unwrap();
+        for vpn in [0x400, 0x7_ffff, 0xf_ffff_ffff] {
+            memory.map_page(&mut frames, vpn, USER_DATA).unwrap();
+        }
+        memory.release(&mut frames);
+        assert_eq!(free_count(&mut frames), before);
+    }
+}

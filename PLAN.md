@@ -204,7 +204,16 @@ Prove that the MMU's four-level walk over the descriptors the HAL writes to the 
   - `fork` returns the running process's descriptors, unchanged, and adds the copy's references to the other processes'. `switch` makes the given descriptors the running process's, and returns the old ones; the other processes' references gain the old ones' and lose the new ones'.
 - **Checks:** unit tests fork, seek and close in the child, and find the parent's file open at the child's offset; and close the parent's descriptor while the child holds the file, which stays open until the child's last reference goes. As controls, `close` freeing an open file that other descriptors refer to, or `fork` not counting the copy's references, makes Verus reject the code.
 
-### Step 6b3: processes in the core
+### Step 6b3a: copying and freeing an address space
+
+- **Delivers:** `PageTables::pages`, a walk that lists every page the tables map; `Memory::copy`, which copies an address space for `fork`: each page mapped to a new frame, with the same flags, and the same heap and reservations, with the pairs of frames whose contents the HAL is to copy; and `Memory::release`, which frees every frame an address space owns, for exit, with `PageTables::free_pages`, which frees each page's frame as its walk finds it, so that cleaning up allocates no list.
+- **Proofs:**
+  - The walk lists only pages the tables map, each with its mapping, and every page they map.
+  - The copy maps exactly the pages the original maps, each with the same flags. Each pair it returns is one page's frame in the original and its frame in the copy, and every page of the copy has its pair. Every frame allocated before is among the copy's others, so the copy's frames are new, and owned by no other memory; the original still fits the allocator (`Memory::lemma_grow`). Without frames enough, the frames allocated are as they were.
+  - `free_pages` frees exactly the frames of the pages the tables map. Releasing a memory leaves allocated exactly the others' frames: every page's and every table's frame is freed, and no other.
+- **Checks:** unit tests copy a memory with code, heap, and stack, and check each page's flags, frames, and pair; run out of frames halfway through a copy, which gives back what it took; and release a memory, which frees every frame it took. As controls, the copy making a page writable, either walk skipping a table's last entry, or `release` keeping the pages' frames, makes Verus reject the code.
+
+### Step 6b3b: processes in the core
 
 - **Delivers:** a process table; `clone` in its `fork` and `vfork` forms, copying the address space; exit to a zombie, `wait4`, and reaping; reparenting orphans to `init`; `getpid` and `getppid` per process.
 - **Proofs:** every process except `init` has a living parent; reparenting on exit keeps this true; after `wait4` reaps a child, the child is gone. `wait4` encodes the exit status as Linux does. Every frame has exactly one owner, across processes.
@@ -260,7 +269,8 @@ Prove that the MMU's four-level walk over the descriptors the HAL writes to the 
 | 6a: time and identity | done |
 | 6b1: a shared frame allocator | done |
 | 6b2: shared open files | done |
-| 6b3: processes in the core | not started |
+| 6b3a: copying and freeing an address space | done |
+| 6b3b: processes in the core | not started |
 | 6b4: context switching | not started |
 | 6c: `execve` | not started |
 | 6d: preemption and the rest | not started |

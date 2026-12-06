@@ -626,6 +626,27 @@ proof fn lemma_clear_reach(a: PageTables, b: PageTables, t: int, k: int, vpn: u6
     }
 }
 
+/// Whether the tables map some page to frame `f`.
+pub open spec fn maps_frame(tables: PageTables, f: u64) -> bool {
+    exists|v: u64|
+        v < VPN_LIMIT && #[trigger] tables.translate(v) is Some && tables.translate(
+            v,
+        ).unwrap().frame == f
+}
+
+/// Whether the tables map one of the pages `done` to frame `f`.
+pub open spec fn freed_by(tables: PageTables, done: Set<u64>, f: u64) -> bool {
+    exists|v: u64|
+        done.contains(v) && #[trigger] tables.translate(v) is Some && tables.translate(
+            v,
+        ).unwrap().frame == f
+}
+
+/// Whether virtual page `v` is among `pages`.
+pub open spec fn listed(pages: Seq<(u64, Mapping)>, v: u64) -> bool {
+    exists|j: int| 0 <= j < pages.len() && #[trigger] pages[j].0 == v
+}
+
 impl PageTables {
     /// The number of tables.
     pub closed spec fn len(&self) -> int {
@@ -1000,6 +1021,284 @@ impl PageTables {
             Entry::Page(m) => Some(m),
             _ => None,
         }
+    }
+
+    /// Frees the frame of every page the tables map, and no other frame.
+    pub fn free_pages(&self, frames: &mut FrameAllocator)
+        requires
+            self.wf(),
+            old(frames).wf(),
+        ensures
+            final(frames).wf(),
+            final(frames).frames() == old(frames).frames(),
+            forall|f: u64| #[trigger]
+                final(frames).allocated().contains(f) <==> old(frames).allocated().contains(f)
+                    && !maps_frame(*self, f),
+    {
+        let ghost fa = *frames;
+        // The pages whose frames are freed so far.
+        let ghost mut done: Set<u64> = Set::empty();
+        let mut t: usize = 0;
+        while t < self.frames.len()
+            invariant
+                self.wf(),
+                t <= self.len(),
+                frames.wf(),
+                frames.frames() == fa.frames(),
+                fa == *old(frames),
+                forall|v: u64| #[trigger]
+                    done.contains(v) ==> v < VPN_LIMIT && self.translate(v) is Some,
+                forall|v: u64|
+                    v < VPN_LIMIT && #[trigger] self.translate(v) is Some && self.reach(
+                        v,
+                        3,
+                    ).unwrap() < t ==> done.contains(v),
+                forall|f: u64| #[trigger]
+                    frames.allocated().contains(f) <==> fa.allocated().contains(f) && !freed_by(
+                        *self,
+                        done,
+                        f,
+                    ),
+            decreases self.len() - t,
+        {
+            if self.levels[t] == 3 && self.prefixes[t] < 0x800_0000 {
+                let mut k: usize = 0;
+                while k < ENTRIES
+                    invariant
+                        self.wf(),
+                        t < self.len(),
+                        self.levels@[t as int] == 3,
+                        self.prefixes@[t as int] < 0x800_0000,
+                        k <= ENTRIES,
+                        frames.wf(),
+                        frames.frames() == fa.frames(),
+                        fa == *old(frames),
+                        forall|v: u64| #[trigger]
+                            done.contains(v) ==> v < VPN_LIMIT && self.translate(v) is Some,
+                        forall|v: u64|
+                            v < VPN_LIMIT && #[trigger] self.translate(v) is Some && (self.reach(
+                                v,
+                                3,
+                            ).unwrap() < t || self.reach(v, 3).unwrap() == t && index(v, 3) < k)
+                                ==> done.contains(v),
+                        forall|f: u64| #[trigger]
+                            frames.allocated().contains(f) <==> fa.allocated().contains(f)
+                                && !freed_by(*self, done, f),
+                    decreases ENTRIES - k,
+                {
+                    proof {
+                        lemma_slot(t as int, k as int, self.len());
+                    }
+                    let _ = self.entries.len();
+                    let prefix = self.prefixes[t];
+                    let vpn = (prefix << 9u64) | k as u64;
+                    proof {
+                        assert(vpn < VPN_LIMIT) by (bit_vector)
+                            requires
+                                prefix < 0x800_0000,
+                                k < 512,
+                                vpn == (prefix << 9u64) | k as u64,
+                        ;
+                    }
+                    if let Entry::Page(_) = self.entries[t * ENTRIES + k] {
+                        if let Some(m) = self.lookup(vpn) {
+                            let ghost before = done;
+                            let ghost held = frames.allocated();
+                            let _ = frames.free(m.frame);
+                            proof {
+                                done = done.insert(vpn);
+                                assert forall|f: u64| #[trigger]
+                                    frames.allocated().contains(f) <==> fa.allocated().contains(f)
+                                        && !freed_by(*self, done, f) by {
+                                    if freed_by(*self, done, f) && !freed_by(*self, before, f) {
+                                        let v = choose|v: u64|
+                                            done.contains(v) && #[trigger] self.translate(v) is Some
+                                                && self.translate(v).unwrap().frame == f;
+                                        assert(v == vpn);
+                                    }
+                                    if freed_by(*self, before, f) {
+                                        let v = choose|v: u64|
+                                            before.contains(v) && #[trigger] self.translate(
+                                                v,
+                                            ) is Some && self.translate(v).unwrap().frame == f;
+                                        assert(done.contains(v));
+                                    }
+                                    if f == m.frame {
+                                        assert(self.translate(vpn) == Some(m));
+                                        assert(done.contains(vpn));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    proof {
+                        // The page this entry translates is `vpn`.
+                        assert forall|v: u64|
+                            v < VPN_LIMIT && #[trigger] self.translate(v) is Some && self.reach(
+                                v,
+                                3,
+                            ).unwrap() == t && index(v, 3) == k implies done.contains(v) by {
+                            self.lemma_reach(v, 3);
+                            assert(v == (prefix << 9u64) | (v & 511u64)) by (bit_vector)
+                                requires
+                                    prefix == v >> 9u64,
+                            ;
+                            assert(self.entry(t as int, k as int) is Page);
+                        }
+                    }
+                    k += 1;
+                }
+            }
+            proof {
+                // A walk only reaches a level-3 table whose prefix fits.
+                assert forall|v: u64|
+                    v < VPN_LIMIT && #[trigger] self.translate(v) is Some && self.reach(
+                        v,
+                        3,
+                    ).unwrap() == t implies done.contains(v) by {
+                    self.lemma_reach(v, 3);
+                    lemma_index_bound(v, 3);
+                    assert(v >> 9u64 < 0x800_0000) by (bit_vector)
+                        requires
+                            v < 0x10_0000_0000u64,
+                    ;
+                }
+            }
+            t += 1;
+        }
+        proof {
+            assert forall|f: u64| freed_by(*self, done, f) == #[trigger] maps_frame(*self, f) by {
+                if maps_frame(*self, f) {
+                    let v = choose|v: u64|
+                        v < VPN_LIMIT && #[trigger] self.translate(v) is Some && self.translate(
+                            v,
+                        ).unwrap().frame == f;
+                    self.lemma_reach(v, 3);
+                    assert(done.contains(v));
+                }
+            }
+        }
+    }
+
+    /// Every page the tables map, with its mapping; a page may be listed
+    /// more than once.
+    pub fn pages(&self) -> (r: Vec<(u64, Mapping)>)
+        requires
+            self.wf(),
+        ensures
+            forall|j: int|
+                0 <= j < r@.len() ==> #[trigger] r@[j].0 < VPN_LIMIT && self.translate(r@[j].0)
+                    == Some(r@[j].1),
+            forall|v: u64| v < VPN_LIMIT && #[trigger] self.translate(v) is Some ==> listed(r@, v),
+    {
+        let mut r: Vec<(u64, Mapping)> = Vec::new();
+        let mut t: usize = 0;
+        while t < self.frames.len()
+            invariant
+                self.wf(),
+                t <= self.len(),
+                forall|j: int|
+                    0 <= j < r@.len() ==> #[trigger] r@[j].0 < VPN_LIMIT && self.translate(r@[j].0)
+                        == Some(r@[j].1),
+                forall|v: u64|
+                    v < VPN_LIMIT && #[trigger] self.translate(v) is Some && self.reach(
+                        v,
+                        3,
+                    ).unwrap() < t ==> listed(r@, v),
+            decreases self.len() - t,
+        {
+            if self.levels[t] == 3 && self.prefixes[t] < 0x800_0000 {
+                let mut k: usize = 0;
+                while k < ENTRIES
+                    invariant
+                        self.wf(),
+                        t < self.len(),
+                        self.levels@[t as int] == 3,
+                        self.prefixes@[t as int] < 0x800_0000,
+                        k <= ENTRIES,
+                        forall|j: int|
+                            0 <= j < r@.len() ==> #[trigger] r@[j].0 < VPN_LIMIT && self.translate(
+                                r@[j].0,
+                            ) == Some(r@[j].1),
+                        forall|v: u64|
+                            v < VPN_LIMIT && #[trigger] self.translate(v) is Some && (self.reach(
+                                v,
+                                3,
+                            ).unwrap() < t || self.reach(v, 3).unwrap() == t && index(v, 3) < k)
+                                ==> listed(r@, v),
+                    decreases ENTRIES - k,
+                {
+                    proof {
+                        lemma_slot(t as int, k as int, self.len());
+                    }
+                    let _ = self.entries.len();
+                    let ghost before = r@;
+                    let prefix = self.prefixes[t];
+                    let vpn = (prefix << 9u64) | k as u64;
+                    proof {
+                        assert(vpn < VPN_LIMIT) by (bit_vector)
+                            requires
+                                prefix < 0x800_0000,
+                                k < 512,
+                                vpn == (prefix << 9u64) | k as u64,
+                        ;
+                    }
+                    if let Entry::Page(_) = self.entries[t * ENTRIES + k] {
+                        if let Some(m) = self.lookup(vpn) {
+                            r.push((vpn, m));
+                        }
+                    }
+                    proof {
+                        assert forall|v: u64| #[trigger] listed(before, v) implies listed(
+                            r@,
+                            v,
+                        ) by {
+                            let j = choose|j: int|
+                                0 <= j < before.len() && #[trigger] before[j].0 == v;
+                            assert(r@[j] == before[j]);
+                        }
+                        // The page this entry translates is `vpn`.
+                        assert forall|v: u64|
+                            v < VPN_LIMIT && #[trigger] self.translate(v) is Some && self.reach(
+                                v,
+                                3,
+                            ).unwrap() == t && index(v, 3) == k implies listed(r@, v) by {
+                            self.lemma_reach(v, 3);
+                            assert(v == (prefix << 9u64) | (v & 511u64)) by (bit_vector)
+                                requires
+                                    prefix == v >> 9u64,
+                            ;
+                            assert(self.entry(t as int, k as int) is Page);
+                            assert(r@[r@.len() - 1].0 == v);
+                        }
+                    }
+                    k += 1;
+                }
+            }
+            proof {
+                // A walk only reaches a level-3 table whose prefix fits.
+                assert forall|v: u64|
+                    v < VPN_LIMIT && #[trigger] self.translate(v) is Some && self.reach(
+                        v,
+                        3,
+                    ).unwrap() == t implies listed(r@, v) by {
+                    self.lemma_reach(v, 3);
+                    lemma_index_bound(v, 3);
+                    assert(v >> 9u64 < 0x800_0000) by (bit_vector)
+                        requires
+                            v < 0x10_0000_0000u64,
+                    ;
+                }
+            }
+            t += 1;
+        }
+        proof {
+            assert forall|v: u64|
+                v < VPN_LIMIT && #[trigger] self.translate(v) is Some implies listed(r@, v) by {
+                self.lemma_reach(v, 3);
+            }
+        }
+        r
     }
 
     /// The hardware descriptor for entry `k` of table `t`: what the HAL
@@ -1689,5 +1988,28 @@ mod tests {
             Some(mapping(layout.uart, KERNEL_DEVICE))
         );
         assert_eq!(tables.lookup(layout.ram_end), None);
+    }
+
+    #[test]
+    fn lists_every_mapped_page() {
+        let mut frames = FrameAllocator::new(100, 40);
+        let mut tables = PageTables::new(frames.alloc().unwrap());
+        let pages = [0x400, 0x401, 0x7_ffff, 0xf_ffff_ffff];
+        for (i, vpn) in pages.into_iter().enumerate() {
+            let m = Mapping {
+                frame: 1000 + i as u64,
+                flags: USER_DATA,
+            };
+            tables.map(&mut frames, vpn, m).unwrap();
+        }
+        tables.unmap(0x401).unwrap();
+        let mut listed = tables.pages();
+        listed.sort_by_key(|&(vpn, _)| vpn);
+        listed.dedup();
+        let expected: Vec<_> = [0x400, 0x7_ffff, 0xf_ffff_ffff]
+            .into_iter()
+            .map(|vpn| (vpn, tables.lookup(vpn).unwrap()))
+            .collect();
+        assert_eq!(listed, expected);
     }
 }
