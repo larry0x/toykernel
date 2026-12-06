@@ -8264,6 +8264,10 @@ fn start_writev(state: &mut KernelState, bytes: &[u8], count: u64) -> (actions: 
     }
     let first = segments[0];
     proof {
+        // Each part of writev_ok, from the loop's invariants.
+        assert(0 < segments@.len() <= UIO_MAXIOV);
+        assert(segments_ok(segments@));
+        assert(total(segments@, 0, segments@.len() as int) <= MAX_RW_COUNT);
         assert(writev_ok(segments@, 0, 0));
     }
     state.segments = segments;
