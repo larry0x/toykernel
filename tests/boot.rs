@@ -445,3 +445,22 @@ fn sleep_takes_its_time() {
         "init took {slept:?}"
     );
 }
+
+#[test]
+#[ignore = "needs the kernel image; run `just kernel-boot-test`"]
+fn the_shell_forks_and_waits() {
+    // A subshell is a forked child: it changes its copy of the positional
+    // parameter, and exits with 3, which the parent's `wait4` reports. A
+    // second child shows the first was collected. No `=` in the script:
+    // the command line would make the word an environment variable.
+    let output = boot(
+        r#"init=/bin/sh -c "set -- 1; (set -- 2; echo child $1; exit 3); echo parent $1 status $?; (exit 4); echo again $?""#,
+    );
+    let child = output.find("child 2\n").expect(&output);
+    let parent = output.find("parent 1 status 3\n").expect(&output);
+    let again = output.find("again 4\n").expect(&output);
+    let exit = output
+        .find("toykernel: init exited with status 0")
+        .expect(&output);
+    assert!(child < parent && parent < again && again < exit, "{output}");
+}

@@ -6,6 +6,8 @@ mod psci;
 pub mod timer;
 mod trap;
 
+pub use trap::TrapFrame;
+
 pub use psci::system_off;
 
 core::arch::global_asm!(include_str!("aarch64/boot.s"));
@@ -21,6 +23,9 @@ unsafe extern "C" {
     fn copy_to_user(dst: u64, src: *const u8, len: usize) -> usize;
     fn flush_tlb();
     fn enter_user(entry: u64, sp: u64, ttbr0: u64) -> !;
+    fn switch_tables(ttbr0: u64);
+    fn save_fp(to: *mut FpRegisters);
+    fn load_fp(from: *const FpRegisters);
     static init_program_start: u8;
     static init_program_end: u8;
 }
@@ -48,6 +53,69 @@ pub fn write_user(dst: u64, src: &[u8]) -> usize {
 pub fn sync_translations() {
     // SAFETY: flushing the TLB changes no memory.
     unsafe { flush_tlb() }
+}
+
+/// The floating-point and SIMD registers of a process: q0 to q31, then FPCR
+/// and FPSR, as `save_fp` in vectors.s lays them out.
+#[repr(C, align(16))]
+#[derive(Clone)]
+pub struct FpRegisters {
+    q: [u128; 32],
+    fpcr: u64,
+    fpsr: u64,
+}
+
+/// What a process keeps of its registers while another runs: those its trap
+/// saved, its thread pointer, TPIDR_EL0, and its floating-point registers.
+#[derive(Clone)]
+pub struct Context {
+    pub frame: TrapFrame,
+    tpidr: u64,
+    fp: FpRegisters,
+}
+
+/// The registers of user code that trapped, with `frame` as its trap saved
+/// them.
+pub fn save_context(frame: &TrapFrame) -> Context {
+    let tpidr;
+    // SAFETY: reading TPIDR_EL0 has no side effects.
+    unsafe { core::arch::asm!("mrs {}, tpidr_el0", out(reg) tpidr, options(nomem, nostack)) };
+    let mut fp = FpRegisters {
+        q: [0; 32],
+        fpcr: 0,
+        fpsr: 0,
+    };
+    // SAFETY: `fp` has the layout save_fp writes.
+    unsafe { save_fp(&mut fp) };
+    Context {
+        frame: frame.clone(),
+        tpidr,
+        fp,
+    }
+}
+
+/// Makes `context` the registers user code returns to: into `frame`, which
+/// the trap restores, and into TPIDR_EL0 and the floating-point registers.
+pub fn load_context(frame: &mut TrapFrame, context: &Context) {
+    *frame = context.frame.clone();
+    // SAFETY: TPIDR_EL0 is user code's; the kernel does not use it.
+    unsafe {
+        core::arch::asm!("msr tpidr_el0, {}", in(reg) context.tpidr, options(nomem, nostack))
+    };
+    // SAFETY: `context.fp` has the layout load_fp reads, and the kernel
+    // never uses the registers it loads.
+    unsafe { load_fp(&context.fp) };
+}
+
+/// Makes the user page tables whose level-0 table is at physical address
+/// `ttbr0` the ones user code runs under.
+///
+/// # Safety
+///
+/// The tables must be written to their frames.
+pub unsafe fn use_tables(ttbr0: u64) {
+    // SAFETY: as the caller promises; the kernel's own mappings are TTBR1's.
+    unsafe { switch_tables(ttbr0) }
 }
 
 /// Starts running user code at `entry`, with the stack pointer at `sp`,

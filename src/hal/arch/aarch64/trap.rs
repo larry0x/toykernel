@@ -5,6 +5,7 @@ use core::{arch::asm, fmt::Write};
 
 /// The user registers, as `user_sync` in vectors.s saves them.
 #[repr(C)]
+#[derive(Clone)]
 pub struct TrapFrame {
     pub x: [u64; 31],
     pub sp: u64,
@@ -51,12 +52,7 @@ fn fault_kind(esr: u64) -> (&'static str, u64) {
 extern "C" fn handle_user_trap(frame: &mut TrapFrame) {
     let esr = esr();
     match esr >> 26 {
-        EC_SVC64 => {
-            let args = [
-                frame.x[0], frame.x[1], frame.x[2], frame.x[3], frame.x[4], frame.x[5],
-            ];
-            frame.x[0] = hal::syscall(frame.x[8], args);
-        },
+        EC_SVC64 => hal::syscall(frame),
         EC_INSTRUCTION_ABORT_LOWER | EC_DATA_ABORT_LOWER => {
             let (kind, level) = fault_kind(esr);
             let address = far();
