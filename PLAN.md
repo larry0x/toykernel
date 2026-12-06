@@ -228,8 +228,10 @@ Prove that the MMU's four-level walk over the descriptors the HAL writes to the 
 
 ### Step 6b4: context switching
 
-- **Delivers:** saving and restoring each process's registers, `TPIDR_EL0`, and floating-point registers; carrying out `Fork`, which copies frames and gives the child the parent's registers, and `Switch`, which changes registers and page tables, for the process the core chose in step 6b3b.
-- **Boot test:** a test program that forks and waits; with `init=/bin/sh -c "echo parent; /bin/echo child; exit 3"` once `execve` exists in step 6c.
+- **Delivers:** the HAL's half of processes. `Fork` copies each frame's contents into the child's frame, and keeps the child's registers: the parent's, from its trap, with x0 0 and, if `clone` gave one, the new stack pointer; with TPIDR_EL0 and the floating-point registers. `Switch` keeps the registers of the process that stops running, unless it exited, restores those of the one that runs, writes its page tables, and switches TTBR0 to them. The registers of the processes that are not running live in the HAL, by process ID; the kernel, built without floating-point code, leaves the floating-point registers to user code. Faults and traps from user code report "user code" rather than init, which the boot tests now count as failures, both.
+- **Boot test:** with `init=/bin/sh -c "set -- 1; (set -- 2; echo child $1; exit 3); echo parent $1 status $?; (exit 4); echo again $?"`, BusyBox's shell forks for each subshell: the output holds `child 2`, then `parent 1 status 3`, then `again 4`, then `toykernel: init exited with status 0`. The child changing its copy of `$1` leaves the parent's, and the second child shows the first was collected.
+- **Checks:** the unit tests, and the boot tests of steps 0 to 6b3b, still pass. As controls, a `Switch` that keeps the old page tables, or a `Fork` that does not copy the frames' contents, makes the boot test fail.
+- **Shortcut:** `Fork` invalidates the whole instruction cache after each frame it copies; clean only the frames of executable pages when forking grows slow.
 
 ### Step 6c: `execve`
 
@@ -283,7 +285,7 @@ Prove that the MMU's four-level walk over the descriptors the HAL writes to the 
 | 6b2: shared open files | done |
 | 6b3a: copying and freeing an address space | done |
 | 6b3b: processes in the core | done |
-| 6b4: context switching | not started |
+| 6b4: context switching | done |
 | 6c: `execve` | not started |
 | 6d: the boundary between the HAL and the core | not started |
 | 6e: preemption and the rest | not started |
