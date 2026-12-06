@@ -21,7 +21,9 @@ use super::{
     meta::{self, STAT_SIZE},
     paging::{Flags, PageTables, VPN_LIMIT},
     perm::Creds,
-    procs::{self, INIT, MAX_PROCS, Proc, WaitFor, Zombie},
+    procs::{
+        self, INIT, MAX_PROCS, Proc, SIG_DFL, SIG_IGN, SigAction, SigActions, WaitFor, Zombie,
+    },
     tty::{self, TERMIOS_SIZE, Tty, WINSIZE_SIZE},
 };
 use alloc::vec::Vec;
@@ -111,6 +113,8 @@ pub const SYS_GETPID: u64 = 172;
 pub const SYS_GETPPID: u64 = 173;
 
 pub const SYS_GETTID: u64 = 178;
+
+pub const SYS_RT_SIGACTION: u64 = 134;
 
 pub const SYS_RT_SIGPROCMASK: u64 = 135;
 
@@ -392,6 +396,9 @@ pub enum Pending {
     /// An `execve` that asked for `asked` bytes from `at` of that entry's
     /// string.
     ExecString { env: bool, index: u64, at: u64, asked: u64 },
+    /// An `rt_sigaction` that asked for signal `sig`'s new action, after
+    /// which it writes the old one to `oact`, unless null.
+    SigactionNew { sig: u64, oact: u64 },
     /// An `execve` that asked for its file's ELF header, and then for its
     /// program headers.
     ExecHeader,
@@ -453,6 +460,8 @@ pub struct KernelState {
     kernel: Ghost<ISet<u64>>,
     /// An `execve` in progress.
     exec: ExecCopy,
+    /// The running process's signal actions.
+    sigactions: SigActions,
 }
 
 /// What an `execve` in progress has: its file and the path it was given,
@@ -848,6 +857,46 @@ pub open spec fn new_mask(old: u64, how: u64, set: u64) -> Option<u64> {
     }
 }
 
+/// The bytes of action `a`, computed.
+fn sigaction_bytes_of(a: SigAction) -> (r: Vec<u8>)
+    ensures
+        r@ == sigaction_bytes(a),
+{
+    let mut r = le_bytes_of(a.handler);
+    let mut flags = le_bytes_of(a.flags);
+    let mut restorer = le_bytes_of(a.restorer);
+    let mut mask = le_bytes_of(a.mask);
+    r.append(&mut flags);
+    r.append(&mut restorer);
+    r.append(&mut mask);
+    r
+}
+
+/// The actions `actions` leave after `execve`.
+fn exec_actions(actions: &SigActions) -> (r: SigActions)
+    ensures
+        forall|i: int| 0 <= i < 64 ==> #[trigger] r@[i] == exec_action(actions@[i]),
+{
+    let mut r = [SIG_DFL;64];
+    let mut i = 0;
+    while i < 64
+        invariant
+            i <= 64,
+            r@.len() == 64,
+            forall|j: int| 0 <= j < i ==> #[trigger] r@[j] == exec_action(actions@[j]),
+        decreases 64 - i,
+    {
+        let handler = if actions[i].handler == SIG_IGN {
+            SIG_IGN
+        } else {
+            0
+        };
+        r[i] = SigAction { handler, flags: 0, restorer: 0, mask: 0 };
+        i += 1;
+    }
+    r
+}
+
 fn le_bytes_of(v: u64) -> (r: Vec<u8>)
     ensures
         r@ == le_bytes(v),
@@ -1012,6 +1061,11 @@ impl KernelState {
         self.next_pid
     }
 
+    /// The running process's signal actions.
+    pub closed spec fn sigactions(&self) -> Seq<SigAction> {
+        self.sigactions@
+    }
+
     /// The file of the `execve` in progress.
     pub closed spec fn exec_file(&self) -> int {
         self.exec.ino as int
@@ -1080,6 +1134,7 @@ impl KernelState {
             zombies: Vec::new(),
             next_pid: INIT + 1,
             kernel: Ghost(memory.others(frames)),
+            sigactions: [SIG_DFL;64],
             exec: ExecCopy {
                 ino: 0,
                 path: Vec::new(),
@@ -1168,6 +1223,7 @@ pub open spec fn clone_spec(
         &&& child.pid == c && child.ppid == a.pid() && child.wait is None
         &&& (child.uid, child.euid, child.gid, child.egid) == a.ids()
         &&& child.blocked == a.blocked() && child.cwd == a.cwd()
+        &&& child.sigactions@ == a.sigactions() && b.sigactions() == a.sigactions()
         &&& forall|v: u64|
             v < VPN_LIMIT ==> (#[trigger] child.memory.translate(v) is Some
                 <==> a.memory().translate(v) is Some)
@@ -1237,6 +1293,7 @@ pub open spec fn same_running(a: KernelState, b: KernelState) -> bool {
     &&& b.ppid() == a.ppid()
     &&& b.procs() == a.procs()
     &&& b.next_pid() == a.next_pid()
+    &&& b.sigactions() == a.sigactions()
 }
 
 /// Whether `b` runs process `p`: its IDs, memory, descriptors, and
@@ -1248,6 +1305,7 @@ pub open spec fn runs(b: KernelState, p: Proc) -> bool {
     &&& b.blocked() == p.blocked
     &&& b.memory() == p.memory
     &&& b.cwd() == p.cwd
+    &&& b.sigactions() == p.sigactions@
     &&& forall|d: int| 0 <= d < MAX_FDS ==> #[trigger] b.files().fd(d) == p.fds.fd(d)
 }
 
@@ -1365,6 +1423,47 @@ pub open spec fn block_spec(
 /// blocks.
 pub open spec fn switches(number: u64) -> bool {
     number == SYS_EXIT || number == SYS_EXIT_GROUP || number == SYS_WAIT4
+}
+
+/// The size of the `struct sigaction` `rt_sigaction` reads and writes.
+pub const SIGACTION_SIZE: u64 = 32;
+
+/// The bytes of action `a`, as aarch64's `struct sigaction` lays them out:
+/// the handler, the flags, the restorer, then the mask.
+pub open spec fn sigaction_bytes(a: SigAction) -> Seq<u8> {
+    le_bytes(a.handler) + le_bytes(a.flags) + le_bytes(a.restorer) + le_bytes(a.mask)
+}
+
+/// The action the 32 bytes `b` give, its mask without `SIGKILL` and
+/// `SIGSTOP`, which no handler may block.
+pub open spec fn sigaction_of(b: Seq<u8>) -> SigAction {
+    SigAction {
+        handler: le_value(b.subrange(0, 8)),
+        flags: le_value(b.subrange(8, 16)),
+        restorer: le_value(b.subrange(16, 24)),
+        mask: le_value(b.subrange(24, 32)) & !UNBLOCKABLE,
+    }
+}
+
+/// Whether `sig` names a signal whose action may change: 1 to 64, but
+/// `SIGKILL` and `SIGSTOP`.
+pub open spec fn settable(sig: u64) -> bool {
+    1 <= sig <= 64 && sig != 9 && sig != 19
+}
+
+/// Action `a` after `execve`: an ignored signal stays ignored, any other
+/// gets the default; the flags, the restorer, and the mask are cleared.
+pub open spec fn exec_action(a: SigAction) -> SigAction {
+    SigAction {
+        handler: if a.handler == SIG_IGN {
+            SIG_IGN
+        } else {
+            0
+        },
+        flags: 0,
+        restorer: 0,
+        mask: 0,
+    }
 }
 
 /// Whether descriptor `fd` is open for writing.
@@ -2224,6 +2323,31 @@ pub open spec fn syscall_spec(
         } else {
             actions == seq![Action::Return((-EPERM) as i64)] && unchanged
         }
+    } else if number == SYS_RT_SIGACTION {
+        // The order of Linux's checks: the set's size, the new action's copy,
+        // then the signal; the old action last.
+        let (sig, act, oact, size) = (args[0] & 0xffff_ffff, args[1], args[2], args[3]);
+        if size != 8 {
+            actions == seq![Action::Return((-EINVAL) as i64)] && unchanged
+        } else if act != 0 {
+            if !user_range(act, SIGACTION_SIZE) {
+                actions == seq![Action::Return((-EFAULT) as i64)] && unchanged
+            } else {
+                &&& actions == seq![
+                    Action::CopyFromUser { address: act, len: SIGACTION_SIZE, to: Sink::Kernel },
+                ]
+                &&& b.pending() == Pending::SigactionNew { sig, oact }
+            }
+        } else if !(1 <= sig <= 64) {
+            actions == seq![Action::Return((-EINVAL) as i64)] && unchanged
+        } else if oact != 0 {
+            &&& actions.len() == 1
+            &&& actions[0] matches Action::CopyToUser { address, bytes } && address == oact
+                && bytes@ == sigaction_bytes(a.sigactions()[sig - 1])
+            &&& b.pending() == Pending::Fill { size: SIGACTION_SIZE }
+        } else {
+            actions == seq![Action::Return(0)] && unchanged
+        }
     } else if number == SYS_RT_SIGPROCMASK {
         let (how, set, oset, size) = (args[0], args[1], args[2], args[3]);
         if size != 8 {
@@ -2743,6 +2867,23 @@ pub open spec fn copied_in_spec(
         } else {
             writev_started(a, b, bytes, count as int, actions)
         },
+        Pending::SigactionNew { sig, oact } => if bytes.len() < SIGACTION_SIZE {
+            actions == seq![Action::Return((-EFAULT) as i64)] && b.pending() == Pending::Nothing
+                && b.sigactions() == a.sigactions()
+        } else if !settable(sig) {
+            actions == seq![Action::Return((-EINVAL) as i64)] && b.pending() == Pending::Nothing
+                && b.sigactions() == a.sigactions()
+        } else {
+            &&& b.sigactions() == a.sigactions().update(sig - 1, sigaction_of(bytes))
+            &&& if oact != 0 {
+                &&& actions.len() == 1
+                &&& actions[0] matches Action::CopyToUser { address, bytes } && address == oact
+                    && bytes@ == sigaction_bytes(a.sigactions()[sig - 1])
+                &&& b.pending() == Pending::Fill { size: SIGACTION_SIZE }
+            } else {
+                actions == seq![Action::Return(0)] && b.pending() == Pending::Nothing
+            }
+        },
         Pending::SigmaskNew { how, oset } => if bytes.len() < 8 {
             actions == seq![Action::Return((-EFAULT) as i64)] && b.pending() == Pending::Nothing
                 && b.blocked() == a.blocked()
@@ -3222,6 +3363,28 @@ fn syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> (actions: Ve
             actions.push(Action::Return(0));
         } else {
             actions.push(Action::Return(-EPERM));
+        }
+    } else if number == SYS_RT_SIGACTION {
+        let (sig, act, oact) = (args[0] & 0xffff_ffff, args[1], args[2]);
+        if args[3] != 8 {
+            actions.push(Action::Return(-EINVAL));
+        } else if act != 0 {
+            if act > USER_LIMIT - SIGACTION_SIZE {
+                actions.push(Action::Return(-EFAULT));
+            } else {
+                state.pending = Pending::SigactionNew { sig, oact };
+                actions.push(
+                    Action::CopyFromUser { address: act, len: SIGACTION_SIZE, to: Sink::Kernel },
+                );
+            }
+        } else if sig < 1 || sig > 64 {
+            actions.push(Action::Return(-EINVAL));
+        } else if oact != 0 {
+            state.pending = Pending::Fill { size: SIGACTION_SIZE };
+            let bytes = sigaction_bytes_of(state.sigactions[(sig - 1) as usize]);
+            actions.push(Action::CopyToUser { address: oact, bytes });
+        } else {
+            actions.push(Action::Return(0));
         }
     } else if number == SYS_RT_SIGPROCMASK {
         let how = args[0];
@@ -5362,6 +5525,7 @@ fn fork(state: &mut KernelState, args: [u64; 6]) -> (actions: Vec<Action>)
                 memory,
                 fds,
                 cwd: state.cwd,
+                sigactions: state.sigactions,
             };
             let ghost kid = child;
             state.procs.push(child);
@@ -5509,7 +5673,7 @@ fn block(state: &mut KernelState, w: WaitFor) -> (actions: Vec<Action>)
         );
     }
     let ghost p = a.procs@[k as int];
-    let Proc { pid, ppid, wait, uid, euid, gid, egid, blocked, memory, fds, cwd } =
+    let Proc { pid, ppid, wait, uid, euid, gid, egid, blocked, memory, fds, cwd, sigactions } =
         state.procs.remove(k);
     let mut m = memory;
     core::mem::swap(&mut state.memory, &mut m);
@@ -5526,6 +5690,7 @@ fn block(state: &mut KernelState, w: WaitFor) -> (actions: Vec<Action>)
         memory: m,
         fds: out_fds,
         cwd: state.cwd,
+        sigactions: state.sigactions,
     };
     let ghost o = out;
     state.procs.push(out);
@@ -5537,6 +5702,7 @@ fn block(state: &mut KernelState, w: WaitFor) -> (actions: Vec<Action>)
     state.egid = egid;
     state.blocked = blocked;
     state.cwd = cwd;
+    state.sigactions = sigactions;
     state.pending = Pending::Nothing;
     state.segments = Vec::new();
     proof {
@@ -5682,7 +5848,7 @@ fn exit_process(state: &mut KernelState, code: u8) -> (actions: Vec<Action>)
     procs::adopt(&mut state.procs, state.pid);
     state.zombies = zs;
     let ghost rp = state.procs@;
-    let Proc { pid, ppid, wait, uid, euid, gid, egid, blocked, memory, fds, cwd } =
+    let Proc { pid, ppid, wait, uid, euid, gid, egid, blocked, memory, fds, cwd, sigactions } =
         state.procs.remove(k);
     let mut m = memory;
     core::mem::swap(&mut state.memory, &mut m);
@@ -5697,6 +5863,7 @@ fn exit_process(state: &mut KernelState, code: u8) -> (actions: Vec<Action>)
     state.egid = egid;
     state.blocked = blocked;
     state.cwd = cwd;
+    state.sigactions = sigactions;
     state.pending = Pending::Nothing;
     state.segments = Vec::new();
     proof {
@@ -5949,6 +6116,8 @@ pub open spec fn exec_started(a: KernelState, b: KernelState, actions: Seq<Actio
     &&& forall|d: int|
         0 <= d < MAX_FDS ==> #[trigger] b.files().fd(d) == file::exec_fd(a.files(), d)
     &&& b.ids() == a.ids() && b.blocked() == a.blocked() && b.cwd() == a.cwd()
+    &&& forall|i: int|
+        0 <= i < 64 ==> #[trigger] b.sigactions()[i] == exec_action(a.sigactions()[i])
     &&& b.pid() == a.pid() && b.ppid() == a.ppid() && b.procs() == a.procs()
     &&& b.zombies() == a.zombies() && b.next_pid() == a.next_pid()
 }
@@ -6644,6 +6813,7 @@ fn exec_load(
     }
     let ghost files = state.files;
     file::close_cloexec(&state.fs, &mut state.files);
+    state.sigactions = exec_actions(&state.sigactions);
     proof {
         lemma_table_files(
             state.pid,
@@ -8491,6 +8661,37 @@ fn copied_in(state: &mut KernelState, bytes: &[u8]) -> (actions: Vec<Action>)
             return actions;
         }
         return start_writev(state, bytes, count);
+    }
+    if let Pending::SigactionNew { sig, oact } = state.pending {
+        state.pending = Pending::Nothing;
+        if (bytes.len() as u64) < SIGACTION_SIZE {
+            actions.push(Action::Return(-EFAULT));
+            return actions;
+        }
+        if sig < 1 || sig > 64 || sig == 9 || sig == 19 {
+            actions.push(Action::Return(-EINVAL));
+            return actions;
+        }
+        let ghost before = state.sigactions@;
+        let previous = state.sigactions[(sig - 1) as usize];
+        let new = SigAction {
+            handler: read_u64(bytes, 0),
+            flags: read_u64(bytes, 8),
+            restorer: read_u64(bytes, 16),
+            mask: read_u64(bytes, 24) & !UNBLOCKABLE,
+        };
+        state.sigactions[(sig - 1) as usize] = new;
+        proof {
+            assert(new == sigaction_of(bytes@));
+            assert(state.sigactions@ =~= before.update(sig - 1, sigaction_of(bytes@)));
+        }
+        if oact != 0 {
+            state.pending = Pending::Fill { size: SIGACTION_SIZE };
+            actions.push(Action::CopyToUser { address: oact, bytes: sigaction_bytes_of(previous) });
+        } else {
+            actions.push(Action::Return(0));
+        }
+        return actions;
     }
     if let Pending::SigmaskNew { how, oset } = state.pending {
         state.pending = Pending::Nothing;
@@ -10723,6 +10924,108 @@ mod tests {
                     sp: 0x8000_0000
                 }
             ]
+        );
+    }
+
+    /// The bytes of an action: handler, flags, restorer, mask.
+    fn action_bytes(handler: u64, flags: u64, restorer: u64, mask: u64) -> Vec<u8> {
+        [handler, flags, restorer, mask]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect()
+    }
+
+    #[test]
+    fn rt_sigaction_records_actions_as_linux_does() {
+        let mut state = state();
+        assert_eq!(
+            syscall(&mut state, SYS_RT_SIGACTION, [2, 0x1000, 0, 4, 0, 0]),
+            [Action::Return(-EINVAL)]
+        );
+        assert_eq!(
+            syscall(&mut state, SYS_RT_SIGACTION, [2, USER_LIMIT, 0, 8, 0, 0]),
+            [Action::Return(-EFAULT)]
+        );
+        // SIGINT gets a handler; its mask loses SIGKILL and SIGSTOP.
+        assert_eq!(
+            syscall(&mut state, SYS_RT_SIGACTION, [2, 0x1000, 0x2000, 8, 0, 0]),
+            [Action::CopyFromUser {
+                address: 0x1000,
+                len: 32,
+                to: Sink::Kernel
+            }]
+        );
+        let new = action_bytes(0x40_1234, 0x0400_0000, 0x40_5678, u64::MAX);
+        assert_eq!(
+            copied_in(&mut state, &new),
+            [Action::CopyToUser {
+                address: 0x2000,
+                bytes: action_bytes(0, 0, 0, 0)
+            }]
+        );
+        assert_eq!(
+            step(&mut state, Event::Copied { len: 32 }),
+            [Action::Return(0)]
+        );
+        assert_eq!(
+            syscall(&mut state, SYS_RT_SIGACTION, [2, 0, 0x2000, 8, 0, 0]),
+            [Action::CopyToUser {
+                address: 0x2000,
+                bytes: action_bytes(0x40_1234, 0x0400_0000, 0x40_5678, !UNBLOCKABLE)
+            }]
+        );
+        step(&mut state, Event::Copied { len: 32 });
+        // SIGKILL's action cannot change, but can be read; there is no
+        // signal 65; a short copy is a fault.
+        syscall(&mut state, SYS_RT_SIGACTION, [9, 0x1000, 0, 8, 0, 0]);
+        assert_eq!(copied_in(&mut state, &new), [Action::Return(-EINVAL)]);
+        assert_eq!(
+            syscall(&mut state, SYS_RT_SIGACTION, [9, 0, 0, 8, 0, 0]),
+            [Action::Return(0)]
+        );
+        assert_eq!(
+            syscall(&mut state, SYS_RT_SIGACTION, [65, 0, 0, 8, 0, 0]),
+            [Action::Return(-EINVAL)]
+        );
+        syscall(&mut state, SYS_RT_SIGACTION, [2, 0x1000, 0, 8, 0, 0]);
+        assert_eq!(copied_in(&mut state, &new[..31]), [Action::Return(-EFAULT)]);
+        assert_eq!(state.sigactions[1].handler, 0x40_1234);
+    }
+
+    /// Sets the action of signal `sig` to `handler`.
+    fn set_handler(state: &mut KernelState, sig: u64, handler: u64) {
+        syscall(state, SYS_RT_SIGACTION, [sig, 0x1000, 0, 8, 0, 0]);
+        let bytes = action_bytes(handler, 0x0400_0000, 0x40_5678, 0xff);
+        assert_eq!(copied_in(state, &bytes), [Action::Return(0)]);
+    }
+
+    #[test]
+    fn fork_copies_the_actions_and_execve_resets_them() {
+        let (mut state, archive) = exec_state();
+        set_handler(&mut state, 2, 0x40_1234);
+        set_handler(&mut state, 13, SIG_IGN);
+        fork(&mut state);
+        assert_eq!(state.procs[0].sigactions, state.sigactions);
+        // execve: the handled signal gets the default; the ignored one stays
+        // ignored; flags, restorer, and mask are cleared.
+        let program = elf();
+        let at = archive
+            .windows(program.len())
+            .position(|w| w == program.as_slice())
+            .unwrap();
+        execve(&mut state, b"/bin/prog", 0, 0);
+        copied_in(&mut state, &program[..64]);
+        let actions = copied_in(&mut state, &program[64..120]);
+        assert!(matches!(actions.last(), Some(Action::Exec { .. })), "{at}");
+        assert_eq!(state.sigactions[1], SIG_DFL);
+        assert_eq!(
+            state.sigactions[12],
+            SigAction {
+                handler: SIG_IGN,
+                flags: 0,
+                restorer: 0,
+                mask: 0
+            }
         );
     }
 }

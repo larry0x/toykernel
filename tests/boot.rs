@@ -480,4 +480,7 @@ fn the_shell_runs_a_program_in_a_child() {
         .find("toykernel: init exited with status 3")
         .expect(&output);
     assert!(parent < child && child < exit, "{output}");
+    // The shell, and the program it runs, call only syscalls the kernel
+    // implements.
+    assert!(!output.contains("unimplemented syscall"), "{output}");
 }
