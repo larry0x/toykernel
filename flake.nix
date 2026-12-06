@@ -75,6 +75,22 @@
         };
       };
 
+      # The formatter for code inside verus! blocks, which rustfmt leaves
+      # alone, from https://github.com/verus-lang/verusfmt/releases.
+      verusfmtRelease = {
+        version = "0.7.4";
+        tarballs = {
+          aarch64-darwin = {
+            platform = "aarch64-apple-darwin";
+            hash = "sha256-7HYmBSrsqZ1IsW5dRcD7mSALRe2eYd3Un6ON3F3bTdI=";
+          };
+          x86_64-linux = {
+            platform = "x86_64-unknown-linux-gnu";
+            hash = "sha256-u8XLAsAe/q+eZsk0Q654KxHF2P2Ixn1VjCMhYiKXH08=";
+          };
+        };
+      };
+
       # The one Rust toolchain: the release Verus was built with, plus the
       # bare-metal target the kernel is built for. The target is the softfloat
       # one, so kernel code never touches the floating-point registers, which
@@ -131,6 +147,28 @@
           '';
         };
 
+      # verusfmt from its release tarball, a single binary.
+      verusfmt =
+        pkgs:
+        let
+          tarball = verusfmtRelease.tarballs.${pkgs.stdenv.hostPlatform.system};
+        in
+        pkgs.stdenv.mkDerivation {
+          pname = "verusfmt";
+          inherit (verusfmtRelease) version;
+          src = pkgs.fetchurl {
+            url = "https://github.com/verus-lang/verusfmt/releases/download/v${verusfmtRelease.version}/verusfmt-${tarball.platform}.tar.xz";
+            inherit (tarball) hash;
+          };
+          nativeBuildInputs = pkgs.lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.autoPatchelfHook;
+          buildInputs = pkgs.lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.stdenv.cc.cc.lib;
+          dontConfigure = true;
+          dontBuild = true;
+          installPhase = ''
+            install -D -m 755 verusfmt $out/bin/verusfmt
+          '';
+        };
+
       # BusyBox for aarch64, statically linked against musl: the user space
       # the kernel embeds. The binary cache serves it for every system, so no
       # aarch64 Linux builder is needed.
@@ -153,14 +191,17 @@
       });
 
       # Two dev shells. The shared CI jobs (format, lint, test) run in the
-      # default one, which holds only what they need. The kernel recipes and
+      # default one, which holds only what they need, verusfmt included. The kernel recipes and
       # the kernel CI job run in `kernel`, which adds Verus, QEMU, and
       # BusyBox's path; its TOYKERNEL_SHELL variable tells the recipes they
       # already run in it.
       devShells = forEachSystem (
         pkgs:
         let
-          packages = tools.lib.packages pkgs ++ [ (rustToolchain pkgs) ];
+          packages = tools.lib.packages pkgs ++ [
+            (rustToolchain pkgs)
+            (verusfmt pkgs)
+          ];
         in
         {
           default = pkgs.mkShell { inherit packages; };

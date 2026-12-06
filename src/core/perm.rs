@@ -7,14 +7,20 @@ verus! {
 
 /// The file type bits of a mode, and the types.
 pub const S_IFMT: u32 = 0o170000;
+
 pub const S_IFDIR: u32 = 0o040000;
+
 pub const S_IFREG: u32 = 0o100000;
+
 pub const S_IFLNK: u32 = 0o120000;
+
 pub const S_IFCHR: u32 = 0o020000;
 
 /// What an access asks for, as Linux numbers it.
 pub const MAY_EXEC: u32 = 1;
+
 pub const MAY_WRITE: u32 = 2;
+
 pub const MAY_READ: u32 = 4;
 
 /// The IDs a permission check uses: the effective user and group IDs.
@@ -72,7 +78,14 @@ pub fn permission(mode: u32, owner: u32, group: u32, creds: Creds, mask: u32) ->
 /// Clearing permission bits never grants access: a mode `fewer`, of the same
 /// type as `mode` and with no bit `mode` lacks, permits nothing `mode` does
 /// not.
-pub proof fn lemma_fewer_bits_permit_less(mode: u32, fewer: u32, owner: u32, group: u32, creds: Creds, mask: u32)
+pub proof fn lemma_fewer_bits_permit_less(
+    mode: u32,
+    fewer: u32,
+    owner: u32,
+    group: u32,
+    creds: Creds,
+    mask: u32,
+)
     requires
         fewer & S_IFMT == mode & S_IFMT,
         fewer & !mode == 0,
@@ -87,14 +100,18 @@ pub proof fn lemma_fewer_bits_permit_less(mode: u32, fewer: u32, owner: u32, gro
     } else {
         0
     };
-    assert(class_bits(fewer, owner, group, creds) == (fewer >> shift) & 7 && class_bits(mode, owner, group, creds) == (
-    mode >> shift) & 7) by {
+    assert(class_bits(fewer, owner, group, creds) == (fewer >> shift) & 7 && class_bits(
+        mode,
+        owner,
+        group,
+        creds,
+    ) == (mode >> shift) & 7) by {
         if shift == 0 {
             assert(fewer >> 0u32 == fewer && mode >> 0u32 == mode) by (bit_vector);
         }
     }
-    assert(((mask & !((fewer >> shift) & 7) & 7) == 0 ==> (mask & !((mode >> shift) & 7) & 7) == 0) && (fewer & 0o111 != 0
-        ==> mode & 0o111 != 0)) by (bit_vector)
+    assert(((mask & !((fewer >> shift) & 7) & 7) == 0 ==> (mask & !((mode >> shift) & 7) & 7) == 0)
+        && (fewer & 0o111 != 0 ==> mode & 0o111 != 0)) by (bit_vector)
         requires
             fewer & !mode == 0,
     ;

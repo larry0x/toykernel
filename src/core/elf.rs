@@ -54,14 +54,22 @@ pub enum Error {
 }
 
 pub const PAGE: u64 = 4096;
+
 const PT_LOAD: u32 = 1;
+
 const PT_INTERP: u32 = 3;
+
 const PF_X: u32 = 1;
+
 const PF_W: u32 = 2;
+
 const ET_EXEC: u16 = 2;
+
 const EM_AARCH64: u16 = 183;
+
 /// The size of a program header in a 64-bit ELF file.
 const PHENT: u64 = 56;
+
 /// The most program headers the kernel reads.
 const MAX_PHNUM: u64 = 64;
 
@@ -114,10 +122,11 @@ fn read_le(file: &[u8], pos: u64, n: u64) -> (r: Option<u64>)
 pub fn parse(file: &[u8]) -> (r: Result<Executable, Error>)
     ensures
         r matches Ok(exe) ==> {
-            &&& forall|i: int| 0 <= i < exe.segments@.len() ==> segment_ok(
-                #[trigger] exe.segments@[i],
-                file@.len() as int,
-            )
+            &&& forall|i: int|
+                0 <= i < exe.segments@.len() ==> segment_ok(
+                    #[trigger] exe.segments@[i],
+                    file@.len() as int,
+                )
             &&& forall|i: int, j: int|
                 0 <= i < j < exe.segments@.len() ==> end_page(#[trigger] exe.segments@[i])
                     <= page_of(#[trigger] exe.segments@[j].vaddr)
@@ -131,7 +140,9 @@ pub fn parse(file: &[u8]) -> (r: Result<Executable, Error>)
     if read_le(file, 4, 1) != Some(2) || read_le(file, 5, 1) != Some(1) {
         return Err(Error::Unsupported);
     }
-    if read_le(file, 16, 2) != Some(ET_EXEC as u64) || read_le(file, 18, 2) != Some(EM_AARCH64 as u64) {
+    if read_le(file, 16, 2) != Some(ET_EXEC as u64) || read_le(file, 18, 2) != Some(
+        EM_AARCH64 as u64,
+    ) {
         return Err(Error::Unsupported);
     }
     let entry = match read_le(file, 24, 8) {
@@ -155,10 +166,10 @@ pub fn parse(file: &[u8]) -> (r: Result<Executable, Error>)
     }
     // phnum * PHENT is at most 3,584, so this does not overflow unless phoff
     // is near the top.
+
     if phoff > u64::MAX - MAX_PHNUM * PHENT {
         return Err(Error::Truncated);
     }
-
     let mut segments: Vec<Segment> = Vec::new();
     let mut phdr: Option<u64> = None;
     // The first page the next segment may use.
@@ -168,8 +179,13 @@ pub fn parse(file: &[u8]) -> (r: Result<Executable, Error>)
         invariant
             phnum <= MAX_PHNUM,
             phoff <= u64::MAX - MAX_PHNUM * PHENT,
-            forall|k: int| 0 <= k < segments@.len() ==> segment_ok(#[trigger] segments@[k], file@.len() as int),
-            forall|k: int| 0 <= k < segments@.len() ==> end_page(#[trigger] segments@[k]) <= next_page,
+            forall|k: int|
+                0 <= k < segments@.len() ==> segment_ok(
+                    #[trigger] segments@[k],
+                    file@.len() as int,
+                ),
+            forall|k: int|
+                0 <= k < segments@.len() ==> end_page(#[trigger] segments@[k]) <= next_page,
             forall|k: int, l: int|
                 0 <= k < l < segments@.len() ==> end_page(#[trigger] segments@[k]) <= page_of(
                     #[trigger] segments@[l].vaddr,

@@ -19,31 +19,49 @@ verus! {
 
 /// Error numbers, from Linux.
 pub const ENXIO: i64 = 6;
+
 pub const EEXIST: i64 = 17;
+
 pub const EISDIR: i64 = 21;
+
 pub const ESPIPE: i64 = 29;
+
 pub const EROFS: i64 = 30;
 
 /// `openat`'s flags, as aarch64 numbers them.
 pub const O_ACCMODE: u64 = 3;
+
 pub const O_RDONLY: u64 = 0;
+
 pub const O_WRONLY: u64 = 1;
+
 pub const O_RDWR: u64 = 2;
+
 pub const O_CREAT: u64 = 0o100;
+
 pub const O_EXCL: u64 = 0o200;
+
 pub const O_NOCTTY: u64 = 0o400;
+
 pub const O_TRUNC: u64 = 0o1000;
+
 pub const O_APPEND: u64 = 0o2000;
+
 pub const O_NONBLOCK: u64 = 0o4000;
+
 pub const O_DIRECTORY: u64 = 0o40000;
+
 pub const O_NOFOLLOW: u64 = 0o100000;
+
 pub const O_LARGEFILE: u64 = 0o400000;
+
 pub const O_CLOEXEC: u64 = 0o2000000;
 
 /// The flags `openat` does not keep in the open file: `O_CREAT`, `O_EXCL`,
 /// `O_NOCTTY`, `O_TRUNC`, and `O_CLOEXEC`. A literal, so that bit-vector
 /// proofs see its value.
 pub const OPEN_ONLY: u64 = 0o2001700;
+
 /// The flags `F_SETFL` changes: `O_APPEND` and `O_NONBLOCK`.
 pub const SETFL_MASK: u64 = 0o6000;
 
@@ -53,20 +71,29 @@ pub const AT_FDCWD: u64 = 0xffff_ff9c;
 
 /// `fcntl`'s commands, and its descriptor flag.
 pub const F_DUPFD: u64 = 0;
+
 pub const F_GETFD: u64 = 1;
+
 pub const F_SETFD: u64 = 2;
+
 pub const F_GETFL: u64 = 3;
+
 pub const F_SETFL: u64 = 4;
+
 pub const F_DUPFD_CLOEXEC: u64 = 1030;
+
 pub const FD_CLOEXEC: u64 = 1;
 
 /// `lseek`'s bases.
 pub const SEEK_SET: u64 = 0;
+
 pub const SEEK_CUR: u64 = 1;
+
 pub const SEEK_END: u64 = 2;
 
 /// The console's device numbers: `/dev/console` is character device 5, 1.
 pub const CONSOLE_MAJOR: u32 = 5;
+
 pub const CONSOLE_MINOR: u32 = 1;
 
 /// Whether inode `ino` is the console.
@@ -120,8 +147,10 @@ pub proof fn lemma_files_ok_set(fs: Fs, a: Files, b: Files, slot: int)
     requires
         files_ok(fs, a),
         forall|i: int| 0 <= i < MAX_FDS && i != slot ==> #[trigger] b.file(i) == a.file(i),
-        b.file(slot) matches Some(f) ==> f.ino < fs.len() && (writable(f.flags) ==> console(fs, f.ino as int))
-            && f.flags <= 0xffff_ffff,
+        b.file(slot) matches Some(f) ==> f.ino < fs.len() && (writable(f.flags) ==> console(
+            fs,
+            f.ino as int,
+        )) && f.flags <= 0xffff_ffff,
     ensures
         files_ok(fs, b),
 {
@@ -264,7 +293,11 @@ pub open spec fn fcntl_spec(a: Files, b: Files, fd: u64, cmd: u64, arg: u64, r: 
             r >= 0 && files::duped(a, b, fd as int, arg as int, r as int, cmd == F_DUPFD_CLOEXEC)
         }
     } else if cmd == F_GETFD {
-        r == (if a.fd(fd as int).unwrap().cloexec { FD_CLOEXEC as i64 } else { 0 }) && b == a
+        r == (if a.fd(fd as int).unwrap().cloexec {
+            FD_CLOEXEC as i64
+        } else {
+            0
+        }) && b == a
     } else if cmd == F_SETFD {
         r == 0 && files::cloexec_set(a, b, fd as int, arg & FD_CLOEXEC != 0)
     } else if cmd == F_GETFL {
@@ -325,7 +358,8 @@ pub fn fcntl(fs: &Fs, files: &mut Files, fd: u64, cmd: u64, arg: u64) -> (r: i64
             let x = f.flags;
             // Only O_APPEND and O_NONBLOCK change: the access mode stays.
             assert(((x & !0o6000u64) | (arg & 0o6000u64)) & 3 == x & 3) by (bit_vector);
-            assert(x <= 0xffff_ffff ==> (x & !0o6000u64) | (arg & 0o6000u64) <= 0xffff_ffff) by (bit_vector);
+            assert(x <= 0xffff_ffff ==> (x & !0o6000u64) | (arg & 0o6000u64) <= 0xffff_ffff)
+                by (bit_vector);
         }
         files.set_file(fd as usize, OpenFile { flags, ..f });
         proof {
@@ -341,7 +375,15 @@ pub fn fcntl(fs: &Fs, files: &mut Files, fd: u64, cmd: u64, arg: u64) -> (r: i64
 /// `lseek(fd, offset, whence)`. The console cannot seek; a directory has
 /// no end to seek from.
 /// shortcut: no SEEK_DATA or SEEK_HOLE; add them for a program that asks.
-pub open spec fn lseek_spec(fs: Fs, a: Files, b: Files, fd: u64, offset: i64, whence: u64, r: i64) -> bool {
+pub open spec fn lseek_spec(
+    fs: Fs,
+    a: Files,
+    b: Files,
+    fd: u64,
+    offset: i64,
+    whence: u64,
+    r: i64,
+) -> bool {
     if !is_open(a, fd) {
         r == -EBADF && b == a
     } else {
@@ -363,7 +405,12 @@ pub open spec fn lseek_spec(fs: Fs, a: Files, b: Files, fd: u64, offset: i64, wh
         } else if base + offset < 0 || base + offset > i64::MAX {
             r == -EINVAL && b == a
         } else {
-            r == base + offset && files::file_set(a, b, fd as int, OpenFile { offset: (base + offset) as u64, ..f })
+            r == base + offset && files::file_set(
+                a,
+                b,
+                fd as int,
+                OpenFile { offset: (base + offset) as u64, ..f },
+            )
         }
     }
 }
@@ -419,9 +466,11 @@ pub fn lseek(fs: &Fs, files: &mut Files, fd: u64, offset: i64, whence: u64) -> (
 /// Whether inode `n` is the console.
 fn is_console(n: &super::fs::Inode) -> (r: bool)
     ensures
-        r == (n.kind == Kind::CharDevice && n.rdev_major == CONSOLE_MAJOR && n.rdev_minor == CONSOLE_MINOR),
+        r == (n.kind == Kind::CharDevice && n.rdev_major == CONSOLE_MAJOR && n.rdev_minor
+            == CONSOLE_MINOR),
 {
-    matches!(n.kind, Kind::CharDevice) && n.rdev_major == CONSOLE_MAJOR && n.rdev_minor == CONSOLE_MINOR
+    matches!(n.kind, Kind::CharDevice) && n.rdev_major == CONSOLE_MAJOR && n.rdev_minor
+        == CONSOLE_MINOR
 }
 
 /// How a `read` starts: it returns at once, or copies `len` bytes of the
@@ -439,7 +488,14 @@ pub enum ReadStart {
 /// `read(fd, buf, count)`: a regular file's bytes from the open file's
 /// offset, at most `count`, at most `MAX_RW_COUNT`, and none past its end;
 /// for the console, what the terminal gives.
-pub open spec fn read_spec(fs: Fs, files: Files, fd: u64, buf: u64, count: u64, r: ReadStart) -> bool {
+pub open spec fn read_spec(
+    fs: Fs,
+    files: Files,
+    fd: u64,
+    buf: u64,
+    count: u64,
+    r: ReadStart,
+) -> bool {
     if !is_open(files, fd) || !readable(open_file(files, fd).flags) {
         r == ReadStart::Return((-EBADF) as i64)
     } else if !super::kernel::user_range(buf, count) {
@@ -447,9 +503,21 @@ pub open spec fn read_spec(fs: Fs, files: Files, fd: u64, buf: u64, count: u64, 
     } else {
         let f = open_file(files, fd);
         let n = fs.inode(f.ino as int);
-        let left: int = if f.offset < n.data_len { n.data_len - f.offset } else { 0 };
-        let len: int = if count <= MAX_RW_COUNT { count as int } else { MAX_RW_COUNT as int };
-        let len: int = if len <= left { len } else { left };
+        let left: int = if f.offset < n.data_len {
+            n.data_len - f.offset
+        } else {
+            0
+        };
+        let len: int = if count <= MAX_RW_COUNT {
+            count as int
+        } else {
+            MAX_RW_COUNT as int
+        };
+        let len: int = if len <= left {
+            len
+        } else {
+            left
+        };
         if n.kind == Kind::Directory {
             r == ReadStart::Return((-EISDIR) as i64)
         } else if console(fs, f.ino as int) {
@@ -457,13 +525,19 @@ pub open spec fn read_spec(fs: Fs, files: Files, fd: u64, buf: u64, count: u64, 
         } else if n.kind != Kind::Regular || len == 0 {
             r == ReadStart::Return(0)
         } else {
-            r == ReadStart::Copy { fd: fd as usize, offset: f.offset, at: (n.data_at + f.offset) as usize, len: len as u64 }
+            r == ReadStart::Copy {
+                fd: fd as usize,
+                offset: f.offset,
+                at: (n.data_at + f.offset) as usize,
+                len: len as u64,
+            }
         }
     }
 }
 
 #[allow(unused_variables, reason = "the specifications use it, and the normal build erases those")]
-pub fn read(fs: &Fs, files: &Files, fd: u64, buf: u64, count: u64, initramfs_len: usize) -> (r: ReadStart)
+pub fn read(fs: &Fs, files: &Files, fd: u64, buf: u64, count: u64, initramfs_len: usize) -> (r:
+    ReadStart)
     requires
         files.wf(),
         fs.wf(),
@@ -471,8 +545,8 @@ pub fn read(fs: &Fs, files: &Files, fd: u64, buf: u64, count: u64, initramfs_len
         files_ok(*fs, *files),
     ensures
         read_spec(*fs, *files, fd, buf, count, r),
-        r matches ReadStart::Copy { offset, at, len, .. } ==> at + len <= initramfs_len && offset + len <= usize::MAX
-            && len <= MAX_RW_COUNT,
+        r matches ReadStart::Copy { offset, at, len, .. } ==> at + len <= initramfs_len && offset
+            + len <= usize::MAX && len <= MAX_RW_COUNT,
 {
     let f = match files.get(fd) {
         Some(f) => f,
@@ -490,8 +564,16 @@ pub fn read(fs: &Fs, files: &Files, fd: u64, buf: u64, count: u64, initramfs_len
     }
     let n = fs.get(f.ino);
     let left = (n.data_len as u64).saturating_sub(f.offset);
-    let len = if count <= MAX_RW_COUNT { count } else { MAX_RW_COUNT };
-    let len = if len <= left { len } else { left };
+    let len = if count <= MAX_RW_COUNT {
+        count
+    } else {
+        MAX_RW_COUNT
+    };
+    let len = if len <= left {
+        len
+    } else {
+        left
+    };
     match n.kind {
         Kind::Directory => ReadStart::Return(-EISDIR),
         Kind::Regular => if len == 0 {
@@ -500,7 +582,12 @@ pub fn read(fs: &Fs, files: &Files, fd: u64, buf: u64, count: u64, initramfs_len
             proof {
                 fs.lemma_file_in(initramfs_len as int, f.ino as int);
             }
-            ReadStart::Copy { fd: fd as usize, offset: f.offset, at: n.data_at + f.offset as usize, len }
+            ReadStart::Copy {
+                fd: fd as usize,
+                offset: f.offset,
+                at: n.data_at + f.offset as usize,
+                len,
+            }
         },
         _ => if is_console(n) {
             ReadStart::Console { nonblock: f.flags & O_NONBLOCK != 0 }
@@ -514,8 +601,20 @@ pub fn read(fs: &Fs, files: &Files, fd: u64, buf: u64, count: u64, initramfs_len
 /// the copy of `len`: the bytes copied, with the offset set past them, as
 /// Linux sets it from where the read started; or `EFAULT`, changing nothing,
 /// if none were.
-pub open spec fn read_done_spec(a: Files, b: Files, fd: usize, offset: u64, asked: u64, len: u64, r: i64) -> bool {
-    let copied = if len <= asked { len } else { asked };
+pub open spec fn read_done_spec(
+    a: Files,
+    b: Files,
+    fd: usize,
+    offset: u64,
+    asked: u64,
+    len: u64,
+    r: i64,
+) -> bool {
+    let copied = if len <= asked {
+        len
+    } else {
+        asked
+    };
     let f = a.open(fd as int).unwrap();
     if copied == 0 {
         r == -EFAULT && b == a
@@ -523,12 +622,18 @@ pub open spec fn read_done_spec(a: Files, b: Files, fd: usize, offset: u64, aske
         // Closed while the copy was pending, which the HAL never lets happen.
         r == -EBADF && b == a
     } else {
-        r == copied && files::file_set(a, b, fd as int, OpenFile { offset: (offset + copied) as u64, ..f })
+        r == copied && files::file_set(
+            a,
+            b,
+            fd as int,
+            OpenFile { offset: (offset + copied) as u64, ..f },
+        )
     }
 }
 
 #[allow(unused_variables, reason = "the specifications use it, and the normal build erases those")]
-pub fn read_done(fs: &Fs, files: &mut Files, fd: usize, offset: u64, asked: u64, len: u64) -> (r: i64)
+pub fn read_done(fs: &Fs, files: &mut Files, fd: usize, offset: u64, asked: u64, len: u64) -> (r:
+    i64)
     requires
         old(files).wf(),
         files_ok(*fs, *old(files)),
@@ -540,7 +645,11 @@ pub fn read_done(fs: &Fs, files: &mut Files, fd: usize, offset: u64, asked: u64,
         files_ok(*fs, *final(files)),
         read_done_spec(*old(files), *final(files), fd, offset, asked, len, r),
 {
-    let copied = if len <= asked { len } else { asked };
+    let copied = if len <= asked {
+        len
+    } else {
+        asked
+    };
     if copied == 0 {
         return -EFAULT;
     }
@@ -569,8 +678,16 @@ pub open spec fn wants_write(flags: u64) -> bool {
 
 /// The permission `openat` with `flags` needs.
 pub open spec fn may_mask(flags: u64) -> u32 {
-    let read = if flags & O_ACCMODE != O_WRONLY { MAY_READ } else { 0 };
-    let write = if wants_write(flags) { MAY_WRITE } else { 0 };
+    let read = if flags & O_ACCMODE != O_WRONLY {
+        MAY_READ
+    } else {
+        0
+    };
+    let write = if wants_write(flags) {
+        MAY_WRITE
+    } else {
+        0
+    };
     read | write
 }
 
@@ -629,7 +746,13 @@ pub open spec fn opened_at(
 ) -> bool {
     &&& fs.resolved(start, path, follows(flags), creds, ino)
     &&& open_check(fs, ino, flags, creds) is None
-    &&& files::opened(a, b, d, OpenFile { ino: ino as usize, offset: 0, flags: kept(flags) }, flags & O_CLOEXEC != 0)
+    &&& files::opened(
+        a,
+        b,
+        d,
+        OpenFile { ino: ino as usize, offset: 0, flags: kept(flags) },
+        flags & O_CLOEXEC != 0,
+    )
 }
 
 pub open spec fn open_spec(
@@ -652,7 +775,11 @@ pub open spec fn open_spec(
     } else if at_dir && !fs.is_dir(open_file(a, dirfd).ino as int) {
         r == -ENOTDIR && b == a
     } else {
-        let start = if at_dir { open_file(a, dirfd).ino as int } else { cwd };
+        let start = if at_dir {
+            open_file(a, dirfd).ino as int
+        } else {
+            cwd
+        };
         open_from_spec(fs, a, b, start, path, flags, creds, r)
     }
 }
@@ -666,8 +793,17 @@ fn check(fs: &Fs, ino: usize, flags: u64, creds: Creds) -> (r: Option<i64>)
         r == open_check(*fs, ino as int, flags, creds),
 {
     let n = fs.get(ino);
-    let write = (flags & O_ACCMODE) == O_WRONLY || (flags & O_ACCMODE) == O_RDWR || flags & O_TRUNC != 0;
-    let mask = (if flags & O_ACCMODE != O_WRONLY { MAY_READ } else { 0 }) | (if write { MAY_WRITE } else { 0 });
+    let write = (flags & O_ACCMODE) == O_WRONLY || (flags & O_ACCMODE) == O_RDWR || flags & O_TRUNC
+        != 0;
+    let mask = (if flags & O_ACCMODE != O_WRONLY {
+        MAY_READ
+    } else {
+        0
+    }) | (if write {
+        MAY_WRITE
+    } else {
+        0
+    });
     let is_dir = matches!(n.kind, Kind::Directory);
     if flags & O_CREAT != 0 && flags & O_EXCL != 0 {
         Some(EEXIST)
@@ -713,7 +849,8 @@ pub open spec fn open_from_spec(
     }
 }
 
-fn open_from(fs: &Fs, files: &mut Files, start: usize, path: &[u8], flags: u64, creds: Creds) -> (r: i64)
+fn open_from(fs: &Fs, files: &mut Files, start: usize, path: &[u8], flags: u64, creds: Creds) -> (r:
+    i64)
     requires
         old(files).wf(),
         fs.wf(),
@@ -757,7 +894,17 @@ fn open_from(fs: &Fs, files: &mut Files, start: usize, path: &[u8], flags: u64, 
             proof {
                 lemma_files_ok_set(*fs, before, *files, files.fd(d as int).unwrap().file as int);
                 assert(follow == follows(flags));
-                assert(opened_at(*fs, before, *files, start as int, path@, flags, creds, (d as i64) as int, ino as int));
+                assert(opened_at(
+                    *fs,
+                    before,
+                    *files,
+                    start as int,
+                    path@,
+                    flags,
+                    creds,
+                    (d as i64) as int,
+                    ino as int,
+                ));
             }
             d as i64
         },
@@ -765,7 +912,15 @@ fn open_from(fs: &Fs, files: &mut Files, start: usize, path: &[u8], flags: u64, 
     }
 }
 
-pub fn open(fs: &Fs, files: &mut Files, cwd: usize, dirfd: u64, path: &[u8], flags: u64, creds: Creds) -> (r: i64)
+pub fn open(
+    fs: &Fs,
+    files: &mut Files,
+    cwd: usize,
+    dirfd: u64,
+    path: &[u8],
+    flags: u64,
+    creds: Creds,
+) -> (r: i64)
     requires
         old(files).wf(),
         fs.wf(),
@@ -801,7 +956,9 @@ pub fn open(fs: &Fs, files: &mut Files, cwd: usize, dirfd: u64, path: &[u8], fla
 /// `*at` syscalls' flags: no final symlink followed, no automount, and an
 /// empty path naming `dirfd` itself.
 pub const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
+
 pub const AT_NO_AUTOMOUNT: u64 = 0x800;
+
 pub const AT_EMPTY_PATH: u64 = 0x1000;
 
 /// The inode an `*at` syscall's `path` names from `dirfd`: for a relative
@@ -824,11 +981,21 @@ pub open spec fn lookup_spec(
     if at_dir && !is_open(files, dirfd) {
         r == Err::<usize, i64>(EBADF)
     } else if path.len() == 0 {
-        r == Ok::<usize, i64>(if at_dir { open_file(files, dirfd).ino } else { cwd as usize })
+        r == Ok::<usize, i64>(
+            if at_dir {
+                open_file(files, dirfd).ino
+            } else {
+                cwd as usize
+            },
+        )
     } else if at_dir && !fs.is_dir(open_file(files, dirfd).ino as int) {
         r == Err::<usize, i64>(ENOTDIR)
     } else {
-        let start = if at_dir { open_file(files, dirfd).ino as int } else { cwd };
+        let start = if at_dir {
+            open_file(files, dirfd).ino as int
+        } else {
+            cwd
+        };
         match r {
             Ok(ino) => fs.resolved(start, path, follow, creds, ino as int),
             Err(e) => e == ENOENT || e == EACCES || e == ENOTDIR || e == ENAMETOOLONG || e == ELOOP,
@@ -836,10 +1003,15 @@ pub open spec fn lookup_spec(
     }
 }
 
-pub fn lookup(fs: &Fs, files: &Files, cwd: usize, dirfd: u64, path: &[u8], follow: bool, creds: Creds) -> (r: Result<
-    usize,
-    i64,
->)
+pub fn lookup(
+    fs: &Fs,
+    files: &Files,
+    cwd: usize,
+    dirfd: u64,
+    path: &[u8],
+    follow: bool,
+    creds: Creds,
+) -> (r: Result<usize, i64>)
     requires
         fs.wf(),
         files.wf(),

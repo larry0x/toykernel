@@ -16,6 +16,9 @@ kernel_image := "target/" + kernel_target + "/release/toykernel"
 # apart, so this checks the variable only the `kernel` shell sets.
 enter_kernel := '[ -n "${TOYKERNEL_SHELL:-}" ] || exec nix develop .#kernel --command bash -euo pipefail "$0" "$@"'
 
+# The sources verusfmt formats: every Rust file.
+rust := "$(" + ls-files + " '*.rs' | " + on-disk + ")"
+
 # Every check CI runs: the shared ones, then the kernel's.
 #
 # Run every check: formatting, linters, tests, proofs, and boot tests
@@ -74,3 +77,26 @@ kernel-boot-test: kernel-build
 verify:
   {{ enter_kernel }}
   cargo verus verify
+
+# rustfmt leaves the inside of verus! blocks alone, and verusfmt, with
+# --verus-only, formats only their inside, so the two run one after the
+# other. Without the flag, verusfmt reformats the outside too, unlike
+# rustfmt: it deletes the blank lines around a verus! block.
+#
+# Format the Rust sources, verus! blocks included
+[group('rust')]
+[script]
+fmt-rust:
+  [ -f Cargo.toml ] || exit 0
+  {{ enter }}
+  cargo fmt --all
+  verusfmt --verus-only {{ rust }}
+
+# Report Rust formatting drift, verus! blocks included, changing nothing
+[group('rust')]
+[script]
+fmt-check-rust:
+  [ -f Cargo.toml ] || exit 0
+  {{ enter }}
+  cargo fmt --all --check
+  verusfmt --verus-only --check {{ rust }}

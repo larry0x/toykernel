@@ -14,21 +14,37 @@ verus! {
 
 /// Auxiliary vector types, from Linux.
 pub const AT_NULL: u64 = 0;
+
 pub const AT_PHDR: u64 = 3;
+
 pub const AT_PHENT: u64 = 4;
+
 pub const AT_PHNUM: u64 = 5;
+
 pub const AT_PAGESZ: u64 = 6;
+
 pub const AT_BASE: u64 = 7;
+
 pub const AT_FLAGS: u64 = 8;
+
 pub const AT_ENTRY: u64 = 9;
+
 pub const AT_UID: u64 = 11;
+
 pub const AT_EUID: u64 = 12;
+
 pub const AT_GID: u64 = 13;
+
 pub const AT_EGID: u64 = 14;
+
 pub const AT_HWCAP: u64 = 16;
+
 pub const AT_CLKTCK: u64 = 17;
+
 pub const AT_SECURE: u64 = 23;
+
 pub const AT_RANDOM: u64 = 25;
+
 pub const AT_EXECFN: u64 = 31;
 
 /// The top of a new process's stack, laid out.
@@ -87,7 +103,10 @@ proof fn lemma_string_kept(bytes: Seq<u8>, more: Seq<u8>, start: int, s: Seq<u8>
     ensures
         string_at(bytes + more, start, s),
 {
-    assert((bytes + more).subrange(start, start + s.len()) =~= bytes.subrange(start, start + s.len()));
+    assert((bytes + more).subrange(start, start + s.len()) =~= bytes.subrange(
+        start,
+        start + s.len(),
+    ));
 }
 
 /// Each argument and each environment string sits, zero-terminated, in
@@ -101,13 +120,16 @@ pub open spec fn strings_placed(
 ) -> bool {
     &&& arg_starts.len() == args.len()
     &&& env_starts.len() == env.len()
-    &&& forall|j: int| 0 <= j < args.len() ==> string_at(bytes, #[trigger] arg_starts[j] as int, args[j]@)
-    &&& forall|j: int| 0 <= j < env.len() ==> string_at(bytes, #[trigger] env_starts[j] as int, env[j]@)
+    &&& forall|j: int|
+        0 <= j < args.len() ==> string_at(bytes, #[trigger] arg_starts[j] as int, args[j]@)
+    &&& forall|j: int|
+        0 <= j < env.len() ==> string_at(bytes, #[trigger] env_starts[j] as int, env[j]@)
 }
 
 /// The most bytes and words a stack image may hold: far more than the 32
 /// arguments and 32 variables of 4 KiB each that the kernel allows.
 pub const MAX_BYTES: usize = 0x10_0000;
+
 pub const MAX_STRINGS: usize = 256;
 
 /// Lays out the initial stack, below `top` and no lower than `bottom`, for
@@ -151,8 +173,8 @@ pub fn initial_stack(
                 )
             &&& image.words@[2 + argc + envc] == 0
             &&& forall|i: int|
-                0 <= i < aux@.len() ==> image.words@[3 + argc + envc + 2 * i] == #[trigger] aux@[i].0
-                    && image.words@[4 + argc + envc + 2 * i] == aux@[i].1
+                0 <= i < aux@.len() ==> image.words@[3 + argc + envc + 2 * i]
+                    == #[trigger] aux@[i].0 && image.words@[4 + argc + envc + 2 * i] == aux@[i].1
             &&& image.words@[image.words@.len() - 2] == AT_NULL
         },
 {
@@ -161,6 +183,7 @@ pub fn initial_stack(
     }
     // The bytes: the random ones first, then each string, recording where
     // each starts.
+
     let mut bytes: Vec<u8> = Vec::new();
     let mut k: usize = 0;
     while k < 16
@@ -179,7 +202,8 @@ pub fn initial_stack(
             i <= args@.len(),
             arg_starts@.len() == i,
             bytes@.len() <= MAX_BYTES,
-            forall|j: int| 0 <= j < i ==> string_at(bytes@, #[trigger] arg_starts@[j] as int, args@[j]@),
+            forall|j: int|
+                0 <= j < i ==> string_at(bytes@, #[trigger] arg_starts@[j] as int, args@[j]@),
         decreases args@.len() - i,
     {
         if args[i].len() >= MAX_BYTES - bytes.len() {
@@ -188,9 +212,20 @@ pub fn initial_stack(
         let ghost before = bytes@;
         let start = push_string(&mut bytes, args[i].as_slice());
         proof {
-            assert forall|j: int| 0 <= j < i implies string_at(bytes@, #[trigger] arg_starts@[j] as int, args@[j]@) by {
-                lemma_string_kept(before, args@[i as int]@ + seq![0u8], arg_starts@[j] as int, args@[j]@);
-                assert(before + args@[i as int]@ + seq![0u8] =~= before + (args@[i as int]@ + seq![0u8]));
+            assert forall|j: int| 0 <= j < i implies string_at(
+                bytes@,
+                #[trigger] arg_starts@[j] as int,
+                args@[j]@,
+            ) by {
+                lemma_string_kept(
+                    before,
+                    args@[i as int]@ + seq![0u8],
+                    arg_starts@[j] as int,
+                    args@[j]@,
+                );
+                assert(before + args@[i as int]@ + seq![0u8] =~= before + (args@[i as int]@ + seq![
+                    0u8,
+                ]));
             }
         }
         arg_starts.push(start);
@@ -204,8 +239,14 @@ pub fn initial_stack(
             env_starts@.len() == i,
             arg_starts@.len() == args@.len(),
             bytes@.len() <= MAX_BYTES,
-            forall|j: int| 0 <= j < args@.len() ==> string_at(bytes@, #[trigger] arg_starts@[j] as int, args@[j]@),
-            forall|j: int| 0 <= j < i ==> string_at(bytes@, #[trigger] env_starts@[j] as int, env@[j]@),
+            forall|j: int|
+                0 <= j < args@.len() ==> string_at(
+                    bytes@,
+                    #[trigger] arg_starts@[j] as int,
+                    args@[j]@,
+                ),
+            forall|j: int|
+                0 <= j < i ==> string_at(bytes@, #[trigger] env_starts@[j] as int, env@[j]@),
         decreases env@.len() - i,
     {
         if env[i].len() >= MAX_BYTES - bytes.len() {
@@ -216,10 +257,18 @@ pub fn initial_stack(
         proof {
             let more = env@[i as int]@ + seq![0u8];
             assert(before + env@[i as int]@ + seq![0u8] =~= before + more);
-            assert forall|j: int| 0 <= j < args@.len() implies string_at(bytes@, #[trigger] arg_starts@[j] as int, args@[j]@) by {
+            assert forall|j: int| 0 <= j < args@.len() implies string_at(
+                bytes@,
+                #[trigger] arg_starts@[j] as int,
+                args@[j]@,
+            ) by {
                 lemma_string_kept(before, more, arg_starts@[j] as int, args@[j]@);
             }
-            assert forall|j: int| 0 <= j < i implies string_at(bytes@, #[trigger] env_starts@[j] as int, env@[j]@) by {
+            assert forall|j: int| 0 <= j < i implies string_at(
+                bytes@,
+                #[trigger] env_starts@[j] as int,
+                env@[j]@,
+            ) by {
                 lemma_string_kept(before, more, env_starts@[j] as int, env@[j]@);
             }
         }
@@ -281,9 +330,12 @@ pub fn initial_stack(
             env_starts@.len() == env@.len(),
             words@.len() == 2 + args@.len() + i,
             words@[0] == args@.len(),
-            forall|j: int| 0 <= j < args@.len() ==> #[trigger] words@[1 + j] == bytes_at + arg_starts@[j],
+            forall|j: int|
+                0 <= j < args@.len() ==> #[trigger] words@[1 + j] == bytes_at + arg_starts@[j],
             words@[1 + args@.len() as int] == 0,
-            forall|j: int| 0 <= j < i ==> #[trigger] words@[2 + args@.len() as int + j] == bytes_at + env_starts@[j],
+            forall|j: int|
+                0 <= j < i ==> #[trigger] words@[2 + args@.len() as int + j] == bytes_at
+                    + env_starts@[j],
             forall|j: int| 0 <= j < env@.len() ==> env_starts@[j] < bytes@.len(),
             bytes_at + bytes@.len() <= top,
         decreases env@.len() - i,
@@ -299,13 +351,17 @@ pub fn initial_stack(
             strings_placed(bytes@, arg_starts@, args@, env_starts@, env@),
             words@.len() == 3 + args@.len() + env@.len() + 2 * i,
             words@[0] == args@.len(),
-            forall|j: int| 0 <= j < args@.len() ==> #[trigger] words@[1 + j] == bytes_at + arg_starts@[j],
+            forall|j: int|
+                0 <= j < args@.len() ==> #[trigger] words@[1 + j] == bytes_at + arg_starts@[j],
             words@[1 + args@.len() as int] == 0,
-            forall|j: int| 0 <= j < env@.len() ==> #[trigger] words@[2 + args@.len() as int + j] == bytes_at + env_starts@[j],
+            forall|j: int|
+                0 <= j < env@.len() ==> #[trigger] words@[2 + args@.len() as int + j] == bytes_at
+                    + env_starts@[j],
             words@[2 + args@.len() as int + env@.len() as int] == 0,
             forall|j: int|
-                0 <= j < i ==> words@[3 + args@.len() as int + env@.len() as int + 2 * j] == #[trigger] aux@[j].0
-                    && words@[4 + args@.len() as int + env@.len() as int + 2 * j] == aux@[j].1,
+                0 <= j < i ==> words@[3 + args@.len() as int + env@.len() as int + 2 * j]
+                    == #[trigger] aux@[j].0 && words@[4 + args@.len() as int + env@.len() as int + 2
+                    * j] == aux@[j].1,
         decreases aux@.len() - i,
     {
         let ghost before = words@;
@@ -314,9 +370,8 @@ pub fn initial_stack(
         proof {
             let a = args@.len() as int;
             let e = env@.len() as int;
-            assert forall|j: int|
-                0 <= j < i + 1 implies words@[3 + a + e + 2 * j] == #[trigger] aux@[j].0 && words@[4 + a
-                + e + 2 * j] == aux@[j].1 by {
+            assert forall|j: int| 0 <= j < i + 1 implies words@[3 + a + e + 2 * j]
+                == #[trigger] aux@[j].0 && words@[4 + a + e + 2 * j] == aux@[j].1 by {
                 if j < i {
                     assert(words@[3 + a + e + 2 * j] == before[3 + a + e + 2 * j]);
                     assert(words@[4 + a + e + 2 * j] == before[4 + a + e + 2 * j]);
@@ -338,14 +393,22 @@ pub fn initial_stack(
         let e = env@.len() as int;
         let base = bytes_at as int;
         assert forall|k: int| 0 <= k < w.len() implies #[trigger] words@[k] == w[k] by {}
-        assert forall|j: int| 0 <= j < a implies string_at(bytes@, #[trigger] words@[1 + j] - base, args@[j]@) by {
+        assert forall|j: int| 0 <= j < a implies string_at(
+            bytes@,
+            #[trigger] words@[1 + j] - base,
+            args@[j]@,
+        ) by {
             assert(words@[1 + j] == w[1 + j]);
         }
-        assert forall|j: int| 0 <= j < e implies string_at(bytes@, #[trigger] words@[2 + a + j] - base, env@[j]@) by {
+        assert forall|j: int| 0 <= j < e implies string_at(
+            bytes@,
+            #[trigger] words@[2 + a + j] - base,
+            env@[j]@,
+        ) by {
             assert(words@[2 + a + j] == w[2 + a + j]);
         }
-        assert forall|j: int| 0 <= j < aux@.len() implies words@[3 + a + e + 2 * j] == #[trigger] aux@[j].0
-            && words@[4 + a + e + 2 * j] == aux@[j].1 by {
+        assert forall|j: int| 0 <= j < aux@.len() implies words@[3 + a + e + 2 * j]
+            == #[trigger] aux@[j].0 && words@[4 + a + e + 2 * j] == aux@[j].1 by {
             assert(w[3 + a + e + 2 * j] == aux@[j].0 && w[4 + a + e + 2 * j] == aux@[j].1);
             assert(3 + a + e + 2 * j < w.len() && 4 + a + e + 2 * j < w.len());
             assert(words@[3 + a + e + 2 * j] == w[3 + a + e + 2 * j]);

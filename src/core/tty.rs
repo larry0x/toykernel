@@ -23,53 +23,85 @@ pub const MAX_LINES: usize = 4096;
 
 /// Bytes the line discipline treats specially.
 pub const TAB: u8 = 0x09;
+
 pub const NL: u8 = 0x0a;
+
 pub const CR: u8 = 0x0d;
+
 pub const BS: u8 = 0x08;
+
 pub const SPACE: u8 = 0x20;
+
 pub const CARET: u8 = 0x5e;
+
 pub const DEL: u8 = 0x7f;
 
 /// `c_iflag` bits.
 pub const INLCR: u32 = 0o100;
+
 pub const IGNCR: u32 = 0o200;
+
 pub const ICRNL: u32 = 0o400;
+
 pub const IXON: u32 = 0o2000;
+
 pub const IUTF8: u32 = 0o40000;
 
 /// `c_oflag` bits.
 pub const OPOST: u32 = 0o1;
+
 pub const OLCUC: u32 = 0o2;
+
 pub const ONLCR: u32 = 0o4;
+
 pub const OCRNL: u32 = 0o10;
+
 pub const ONOCR: u32 = 0o20;
+
 pub const ONLRET: u32 = 0o40;
 
 /// `c_cflag` bits.
 pub const B115200: u32 = 0o10002;
+
 pub const CS8: u32 = 0o60;
+
 pub const CREAD: u32 = 0o200;
+
 pub const HUPCL: u32 = 0o2000;
+
 pub const CLOCAL: u32 = 0o4000;
 
 /// `c_lflag` bits.
 pub const ISIG: u32 = 0o1;
+
 pub const ICANON: u32 = 0o2;
+
 pub const ECHO: u32 = 0o10;
+
 pub const ECHOE: u32 = 0o20;
+
 pub const ECHOK: u32 = 0o40;
+
 pub const ECHONL: u32 = 0o100;
+
 pub const ECHOCTL: u32 = 0o1000;
+
 pub const ECHOKE: u32 = 0o4000;
+
 pub const IEXTEN: u32 = 0o100000;
 
 /// The control characters, and the positions of those the line discipline
 /// uses.
 pub const NCCS: usize = 19;
+
 pub const VERASE: usize = 2;
+
 pub const VKILL: usize = 3;
+
 pub const VEOF: usize = 4;
+
 pub const VEOL: usize = 11;
+
 pub const VEOL2: usize = 16;
 
 /// A terminal's settings, as aarch64 Linux's `struct termios` holds them.
@@ -99,7 +131,27 @@ impl Termios {
             cflag: B115200 | CS8 | CREAD | HUPCL | CLOCAL,
             lflag: ISIG | ICANON | ECHO | ECHOE | ECHOK | ECHOCTL | ECHOKE | IEXTEN,
             line: 0,
-            cc: [3, 0x1c, DEL, 0x15, 4, 0, 1, 0, 0x11, 0x13, 0x1a, 0, 0x12, 0x0f, 0x17, 0x16, 0, 0, 0],
+            cc: [
+                3,
+                0x1c,
+                DEL,
+                0x15,
+                4,
+                0,
+                1,
+                0,
+                0x11,
+                0x13,
+                0x1a,
+                0,
+                0x12,
+                0x0f,
+                0x17,
+                0x16,
+                0,
+                0,
+                0,
+            ],
         }
     }
 }
@@ -221,7 +273,11 @@ pub open spec fn has_tab(s: Seq<u8>) -> bool
 pub open spec fn rubout(t: Termios, canon: u32, line: Seq<u8>) -> Seq<u8> {
     let c = line.last();
     let before = line.drop_last();
-    let cols = cols_since_tab(t, before) + if has_tab(before) { 0 } else { canon as nat };
+    let cols = cols_since_tab(t, before) + if has_tab(before) {
+        0
+    } else {
+        canon as nat
+    };
     if c == TAB {
         Seq::new((8 - cols % 8) as nat, |i: int| BS)
     } else if width(t, c) == 2 {
@@ -255,7 +311,11 @@ proof fn lemma_rubout_down(t: Termios, canon: u32, line: Seq<u8>, k: int)
     requires
         1 <= k <= line.len(),
     ensures
-        rubout_down(t, canon, line, k - 1) == rubout_down(t, canon, line, k) + rubout(t, canon, line.take(k)),
+        rubout_down(t, canon, line, k - 1) == rubout_down(t, canon, line, k) + rubout(
+            t,
+            canon,
+            line.take(k),
+        ),
     decreases line.len() - k,
 {
     if line.len() == k {
@@ -265,7 +325,11 @@ proof fn lemma_rubout_down(t: Termios, canon: u32, line: Seq<u8>, k: int)
     } else {
         lemma_rubout_down(t, canon, line.drop_last(), k);
         assert(line.drop_last().take(k) =~= line.take(k));
-        assert(rubout_down(t, canon, line, k - 1) =~= rubout_down(t, canon, line, k) + rubout(t, canon, line.take(k)));
+        assert(rubout_down(t, canon, line, k - 1) =~= rubout_down(t, canon, line, k) + rubout(
+            t,
+            canon,
+            line.take(k),
+        ));
     }
 }
 
@@ -299,7 +363,11 @@ pub open spec fn out_char(t: Termios, col: u32, canon: u32, c: u8) -> (Seq<u8>, 
     if o & OPOST == 0 {
         (seq![c], col, canon)
     } else if c == NL {
-        let col1 = if o & ONLRET != 0 { 0 } else { col };
+        let col1 = if o & ONLRET != 0 {
+            0
+        } else {
+            col
+        };
         if o & ONLCR != 0 {
             (seq![CR, NL], 0, 0)
         } else {
@@ -320,13 +388,33 @@ pub open spec fn out_char(t: Termios, col: u32, canon: u32, c: u8) -> (Seq<u8>, 
     } else if c == TAB {
         (seq![TAB], add_col(col, (8 - col % 8) as nat), canon)
     } else if c == BS {
-        (seq![BS], if col > 0 { (col - 1) as u32 } else { 0 }, canon)
+        (
+            seq![BS],
+            if col > 0 {
+                (col - 1) as u32
+            } else {
+                0
+            },
+            canon,
+        )
     } else if cntrl(c) {
         (seq![c], col, canon)
     } else {
-        let sent = if o & OLCUC != 0 && 0x61 <= c && c <= 0x7a { (c - 0x20) as u8 } else { c };
+        let sent = if o & OLCUC != 0 && 0x61 <= c && c <= 0x7a {
+            (c - 0x20) as u8
+        } else {
+            c
+        };
         let continuation = t.iflag & IUTF8 != 0 && c & 0xc0 == 0x80;
-        (seq![sent], if continuation { col } else { add_col(col, 1) }, canon)
+        (
+            seq![sent],
+            if continuation {
+                col
+            } else {
+                add_col(col, 1)
+            },
+            canon,
+        )
     }
 }
 
@@ -443,19 +531,42 @@ pub open spec fn cook(t: Termios, canon: u32, line: Seq<u8>, lines: Seq<Seq<u8>>
         } else {
             (Seq::empty(), lines.push(line), Seq::empty(), false)
         }
-    } else if c == NL || is_cc(t, VEOL as int, c) || (is_cc(t, VEOL2 as int, c) && t.lflag & IEXTEN != 0) {
+    } else if c == NL || is_cc(t, VEOL as int, c) || (is_cc(t, VEOL2 as int, c) && t.lflag & IEXTEN
+        != 0) {
         if full {
             (line, lines, Seq::empty(), false)
         } else if c == NL {
-            (Seq::empty(), lines.push(line.push(c)), if echo || t.lflag & ECHONL != 0 { seq![NL] } else { Seq::empty() }, false)
+            (
+                Seq::empty(),
+                lines.push(line.push(c)),
+                if echo || t.lflag & ECHONL != 0 {
+                    seq![NL]
+                } else {
+                    Seq::empty()
+                },
+                false,
+            )
         } else {
-            let e = if echo { echo_char(t, c) } else { Seq::empty() };
+            let e = if echo {
+                echo_char(t, c)
+            } else {
+                Seq::empty()
+            };
             (Seq::empty(), lines.push(line.push(c)), e, echo && line.len() == 0)
         }
     } else if used + 2 > N_TTY_BUF_SIZE {
         (line, lines, Seq::empty(), false)
     } else {
-        (line.push(c), lines, if echo { echo_char(t, c) } else { Seq::empty() }, echo && line.len() == 0)
+        (
+            line.push(c),
+            lines,
+            if echo {
+                echo_char(t, c)
+            } else {
+                Seq::empty()
+            },
+            echo && line.len() == 0,
+        )
     }
 }
 
@@ -483,13 +594,19 @@ pub open spec fn edited(t: Termios, bytes: Seq<u8>) -> Seq<u8>
 /// Whether byte `c` only edits the line: it is no carriage return or
 /// newline, and none of the kill, end-of-file, and end-of-line characters.
 pub open spec fn edits(t: Termios, c: u8) -> bool {
-    c != CR && c != NL && !is_cc(t, VKILL as int, c) && !is_cc(t, VEOF as int, c) && !is_cc(t, VEOL as int, c)
-        && !is_cc(t, VEOL2 as int, c)
+    c != CR && c != NL && !is_cc(t, VKILL as int, c) && !is_cc(t, VEOF as int, c) && !is_cc(
+        t,
+        VEOL as int,
+        c,
+    ) && !is_cc(t, VEOL2 as int, c)
 }
 
 /// The line being edited and the completed lines after `bytes` are typed,
 /// one after another, from `line` and `lines`.
-pub open spec fn typed(t: Termios, line: Seq<u8>, lines: Seq<Seq<u8>>, bytes: Seq<u8>) -> (Seq<u8>, Seq<Seq<u8>>)
+pub open spec fn typed(t: Termios, line: Seq<u8>, lines: Seq<Seq<u8>>, bytes: Seq<u8>) -> (
+    Seq<u8>,
+    Seq<Seq<u8>>,
+)
     decreases bytes.len(),
 {
     if bytes.len() == 0 {
@@ -542,7 +659,10 @@ pub proof fn lemma_newline_delivers(t: Termios, lines: Seq<Seq<u8>>, bytes: Seq<
         t.iflag & IUTF8 == 0,
         !is_cc(t, VERASE as int, NL) && !is_cc(t, VKILL as int, NL) && !is_cc(t, VEOF as int, NL),
     ensures
-        typed(t, Seq::empty(), lines, bytes.push(NL)) == (Seq::<u8>::empty(), lines.push(edited(t, bytes).push(NL))),
+        typed(t, Seq::empty(), lines, bytes.push(NL)) == (
+            Seq::<u8>::empty(),
+            lines.push(edited(t, bytes).push(NL)),
+        ),
 {
     lemma_typed_is_edited(t, lines, bytes);
     assert(bytes.push(NL).drop_last() =~= bytes);
@@ -550,19 +670,24 @@ pub proof fn lemma_newline_delivers(t: Termios, lines: Seq<Seq<u8>>, bytes: Seq<
 
 /// The size of aarch64's `struct termios`, and of `struct winsize`.
 pub const TERMIOS_SIZE: usize = 36;
+
 pub const WINSIZE_SIZE: usize = 8;
 
 /// The bytes of settings `t`, as aarch64 Linux's `struct termios` lays them
 /// out: the four flag words, the line discipline, and the 19 control
 /// characters.
 pub open spec fn termios_bytes(t: Termios) -> Seq<u8> {
-    super::meta::le(t.iflag as u64, 4) + super::meta::le(t.oflag as u64, 4) + super::meta::le(t.cflag as u64, 4) + super::meta::le(t.lflag as u64, 4) + seq![t.line] + t.cc@
+    super::meta::le(t.iflag as u64, 4) + super::meta::le(t.oflag as u64, 4) + super::meta::le(
+        t.cflag as u64,
+        4,
+    ) + super::meta::le(t.lflag as u64, 4) + seq![t.line] + t.cc@
 }
 
 /// The bytes of window size `w`, as `struct winsize` lays them out: rows,
 /// columns, width, and height.
 pub open spec fn winsize_bytes(w: (u16, u16, u16, u16)) -> Seq<u8> {
-    super::meta::le(w.0 as u64, 2) + super::meta::le(w.1 as u64, 2) + super::meta::le(w.2 as u64, 2) + super::meta::le(w.3 as u64, 2)
+    super::meta::le(w.0 as u64, 2) + super::meta::le(w.1 as u64, 2) + super::meta::le(w.2 as u64, 2)
+        + super::meta::le(w.3 as u64, 2)
 }
 
 /// [`termios_bytes`], computed.
@@ -615,8 +740,8 @@ fn u32_at(b: &[u8], at: usize) -> (r: u32)
     let (x0, x1, x2, x3) = (b[at] as u64, b[at + 1] as u64, b[at + 2] as u64, b[at + 3] as u64);
     let v: u64 = x0 | (x1 << 8u64) | (x2 << 16u64) | (x3 << 24u64);
     proof {
-        assert(v < 0x1_0000_0000 && v >> 0u64 & 0xff == x0 && v >> 8u64 & 0xff == x1 && v >> 16u64 & 0xff == x2 && v
-            >> 24u64 & 0xff == x3) by (bit_vector)
+        assert(v < 0x1_0000_0000 && v >> 0u64 & 0xff == x0 && v >> 8u64 & 0xff == x1 && v >> 16u64
+            & 0xff == x2 && v >> 24u64 & 0xff == x3) by (bit_vector)
             requires
                 x0 < 256 && x1 < 256 && x2 < 256 && x3 < 256,
                 v == x0 | (x1 << 8u64) | (x2 << 16u64) | (x3 << 24u64),
@@ -653,7 +778,7 @@ pub fn termios_from_bytes(b: &[u8]) -> (r: Termios)
     ensures
         termios_bytes(r) == b@.take(TERMIOS_SIZE as int),
 {
-    let mut cc = [0u8; NCCS];
+    let mut cc = [0u8;NCCS];
     let mut i: usize = 0;
     while i < NCCS
         invariant
@@ -704,7 +829,11 @@ pub type Typing = (u32, u32, Seq<u8>, Seq<Seq<u8>>);
 pub open spec fn type_byte(t: Termios, s: Typing, c: u8) -> (Typing, Seq<u8>) {
     let (col, canon, line, lines) = s;
     let (line2, lines2, e, start) = cook(t, canon, line, lines, c);
-    let canon1 = if start { col } else { canon };
+    let canon1 = if start {
+        col
+    } else {
+        canon
+    };
     let (sent, col2, canon2) = out(t, col, canon1, e);
     ((col2, canon2, line2, lines2), sent)
 }
@@ -883,8 +1012,18 @@ impl Tty {
             final(self).wf(),
             ({
                 let t = old(self).settings();
-                let (line, lines, e, start) = cook(t, old(self).canon(), old(self).line(), old(self).lines(), c);
-                let canon = if start { old(self).column() } else { old(self).canon() };
+                let (line, lines, e, start) = cook(
+                    t,
+                    old(self).canon(),
+                    old(self).line(),
+                    old(self).lines(),
+                    c,
+                );
+                let canon = if start {
+                    old(self).column()
+                } else {
+                    old(self).canon()
+                };
                 let (sent, col, canon2) = out(t, old(self).column(), canon, e);
                 &&& final(self).line() == line
                 &&& final(self).lines() == lines
@@ -896,7 +1035,13 @@ impl Tty {
             final(self).window() == old(self).window(),
             final(self).taken() == old(self).taken(),
     {
-        let ghost (line2, lines2, e, start) = cook(self.termios, self.canon_column, self.line(), self.lines(), c);
+        let ghost (line2, lines2, e, start) = cook(
+            self.termios,
+            self.canon_column,
+            self.line(),
+            self.lines(),
+            c,
+        );
         let t = self.termios;
         let typed = c;
         let c = if c == CR && t.iflag & ICRNL != 0 {
@@ -935,7 +1080,9 @@ impl Tty {
                         k -= 1;
                     }
                     proof {
-                        assert(rubout_down(t, self.canon_column, self.line@, len as int) =~= Seq::<u8>::empty());
+                        assert(rubout_down(t, self.canon_column, self.line@, len as int) =~= Seq::<
+                            u8,
+                        >::empty());
                     }
                 } else if echo {
                     push_echo(&mut out, t, c);
@@ -980,8 +1127,8 @@ impl Tty {
             if !full {
                 self.complete();
             }
-        } else if c == NL || (t.cc[VEOL] != 0 && t.cc[VEOL] == c) || (t.cc[VEOL2] != 0 && t.cc[VEOL2] == c && t.lflag
-            & IEXTEN != 0) {
+        } else if c == NL || (t.cc[VEOL] != 0 && t.cc[VEOL] == c) || (t.cc[VEOL2] != 0
+            && t.cc[VEOL2] == c && t.lflag & IEXTEN != 0) {
             if !full {
                 if c == NL {
                     if echo || t.lflag & ECHONL != 0 {
@@ -1023,7 +1170,11 @@ impl Tty {
             old(self).wf(),
         ensures
             final(self).wf(),
-            (final(self).typing(), echo@) == type_bytes(old(self).settings(), old(self).typing(), bytes@),
+            (final(self).typing(), echo@) == type_bytes(
+                old(self).settings(),
+                old(self).typing(),
+                bytes@,
+            ),
             final(self).settings() == old(self).settings(),
             final(self).window() == old(self).window(),
             final(self).taken() == old(self).taken(),
@@ -1034,7 +1185,11 @@ impl Tty {
             invariant
                 self.wf(),
                 i <= bytes@.len(),
-                (self.typing(), echo@) == type_bytes(old(self).settings(), old(self).typing(), bytes@.take(i as int)),
+                (self.typing(), echo@) == type_bytes(
+                    old(self).settings(),
+                    old(self).typing(),
+                    bytes@.take(i as int),
+                ),
                 self.settings() == old(self).settings(),
                 self.window() == old(self).window(),
                 self.taken() == old(self).taken(),
@@ -1065,7 +1220,11 @@ impl Tty {
                 Some(bytes) => {
                     let first = self.lines()[0];
                     &&& self.lines().len() > 0
-                    &&& bytes@ == if count >= first.len() { first } else { first.take(count as int) }
+                    &&& bytes@ == if count >= first.len() {
+                        first
+                    } else {
+                        first.take(count as int)
+                    }
                 },
             },
     {
@@ -1073,7 +1232,11 @@ impl Tty {
             return None;
         }
         let first = &self.lines[0];
-        let n = if count >= first.len() { first.len() } else { count };
+        let n = if count >= first.len() {
+            first.len()
+        } else {
+            count
+        };
         let mut out = Vec::new();
         let mut i: usize = 0;
         while i < n
@@ -1114,7 +1277,12 @@ impl Tty {
         ensures
             final(self).wf(),
             ({
-                let (s, col, canon) = out(old(self).settings(), old(self).column(), old(self).canon(), bytes@);
+                let (s, col, canon) = out(
+                    old(self).settings(),
+                    old(self).column(),
+                    old(self).canon(),
+                    bytes@,
+                );
                 &&& sent@ == s
                 &&& final(self).column() == col
                 &&& final(self).canon() == canon
@@ -1180,12 +1348,16 @@ impl Tty {
             final(self).column() == old(self).column(),
             final(self).canon() == old(self).canon(),
             match r {
-                None => old(self).lines().len() == 0 && final(self).lines() == old(self).lines() && final(self).taken()
-                    == old(self).taken(),
+                None => old(self).lines().len() == 0 && final(self).lines() == old(self).lines()
+                    && final(self).taken() == old(self).taken(),
                 Some(bytes) => {
                     let first = old(self).lines()[0];
                     &&& old(self).lines().len() > 0
-                    &&& bytes@ == if count >= first.len() { first } else { first.take(count as int) }
+                    &&& bytes@ == if count >= first.len() {
+                        first
+                    } else {
+                        first.take(count as int)
+                    }
                     &&& final(self).lines() == if count >= first.len() {
                         old(self).lines().drop_first()
                     } else {
@@ -1221,8 +1393,18 @@ impl Tty {
             invariant
                 i <= first@.len(),
                 count < first@.len(),
-                taken@ == first@.take(if i <= count { i as int } else { count as int }),
-                rest@ == if i <= count { Seq::empty() } else { first@.subrange(count as int, i as int) },
+                taken@ == first@.take(
+                    if i <= count {
+                        i as int
+                    } else {
+                        count as int
+                    },
+                ),
+                rest@ == if i <= count {
+                    Seq::empty()
+                } else {
+                    first@.subrange(count as int, i as int)
+                },
             decreases first@.len() - i,
         {
             if i < count {
@@ -1366,7 +1548,10 @@ fn push_rubout(out: &mut Vec<u8>, t: Termios, canon: u32, line: &[u8], n: usize)
                 n <= line@.len(),
                 n <= N_TTY_BUF_SIZE,
                 cols <= 2 * (n - 1 - i),
-                cols + cols_since_tab(t, line@.take(i as int)) == cols_since_tab(t, line@.take(n - 1)),
+                cols + cols_since_tab(t, line@.take(i as int)) == cols_since_tab(
+                    t,
+                    line@.take(n - 1),
+                ),
                 has_tab(line@.take(n - 1)) == has_tab(line@.take(i as int)),
             ensures
                 cols == cols_since_tab(t, line@.take(n - 1)),
@@ -1402,7 +1587,11 @@ fn push_rubout(out: &mut Vec<u8>, t: Termios, canon: u32, line: &[u8], n: usize)
             }
             i -= 1;
         }
-        let cols: u64 = if after_tab { cols as u64 } else { cols as u64 + canon as u64 };
+        let cols: u64 = if after_tab {
+            cols as u64
+        } else {
+            cols as u64 + canon as u64
+        };
         let back = (8 - cols % 8) as usize;
         let mut k: usize = 0;
         while k < back
@@ -1415,7 +1604,8 @@ fn push_rubout(out: &mut Vec<u8>, t: Termios, canon: u32, line: &[u8], n: usize)
             k += 1;
             assert(out@ =~= start + Seq::new(k as nat, |j: int| BS));
         }
-    } else if (ctl && t.lflag & ECHOCTL == 0) || (!ctl && t.iflag & IUTF8 != 0 && c & 0xc0 == 0x80) {
+    } else if (ctl && t.lflag & ECHOCTL == 0) || (!ctl && t.iflag & IUTF8 != 0 && c & 0xc0
+        == 0x80) {
     } else {
         out.push(BS);
         out.push(SPACE);
@@ -1444,12 +1634,22 @@ fn process_char(t: Termios, col: u32, canon: u32, c: u8, sent: &mut Vec<u8>) -> 
     let add = |n: u32| -> (r: u32)
         ensures
             r == add_col(col, n as nat),
-        { if col > u32::MAX - n { u32::MAX } else { col + n } };
+        {
+            if col > u32::MAX - n {
+                u32::MAX
+            } else {
+                col + n
+            }
+        };
     let r = if o & OPOST == 0 {
         sent.push(c);
         (col, canon)
     } else if c == NL {
-        let col1 = if o & ONLRET != 0 { 0 } else { col };
+        let col1 = if o & ONLRET != 0 {
+            0
+        } else {
+            col
+        };
         if o & ONLCR != 0 {
             sent.push(CR);
             sent.push(NL);
@@ -1477,13 +1677,33 @@ fn process_char(t: Termios, col: u32, canon: u32, c: u8, sent: &mut Vec<u8>) -> 
         (add(8 - col % 8), canon)
     } else if c == BS {
         sent.push(BS);
-        (if col > 0 { col - 1 } else { 0 }, canon)
+        (
+            if col > 0 {
+                col - 1
+            } else {
+                0
+            },
+            canon,
+        )
     } else if c < SPACE || c == DEL || (0x80 <= c && c <= 0x9f) {
         sent.push(c);
         (col, canon)
     } else {
-        sent.push(if o & OLCUC != 0 && 0x61 <= c && c <= 0x7a { c - 0x20 } else { c });
-        (if t.iflag & IUTF8 != 0 && c & 0xc0 == 0x80 { col } else { add(1) }, canon)
+        sent.push(
+            if o & OLCUC != 0 && 0x61 <= c && c <= 0x7a {
+                c - 0x20
+            } else {
+                c
+            },
+        );
+        (
+            if t.iflag & IUTF8 != 0 && c & 0xc0 == 0x80 {
+                col
+            } else {
+                add(1)
+            },
+            canon,
+        )
     };
     proof {
         let (more, _, _) = out_char(t, col, canon, c);

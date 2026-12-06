@@ -35,10 +35,15 @@ pub enum Error {
 }
 
 const MAGIC: u32 = 0xd00d_feed;
+
 const BEGIN_NODE: u32 = 1;
+
 const END_NODE: u32 = 2;
+
 const PROP: u32 = 3;
+
 const NOP: u32 = 4;
+
 const END: u32 = 9;
 
 /// The big-endian 32-bit number at `pos`, or `None` if it runs past the end.
@@ -107,6 +112,7 @@ fn name_is(blob: &[u8], pos: usize, name: &[u8], unit: bool) -> bool {
     }
     let next = blob[pos + i];
     next == 0 || (unit && next == 0x40)  // '@'
+
 }
 
 /// The position just after the zero byte that ends the string at `pos`.
@@ -146,8 +152,8 @@ fn align4(pos: usize) -> (r: Option<usize>)
 /// `blob`. Every read stays inside `blob`, and the bootargs range lies in it.
 pub fn parse(blob: &[u8]) -> (r: Result<DeviceTree, Error>)
     ensures
-        r matches Ok(tree) ==> (tree.bootargs matches Some((start, len)) ==> start
-            + len <= blob@.len()),
+        r matches Ok(tree) ==> (tree.bootargs matches Some((start, len)) ==> start + len
+            <= blob@.len()),
 {
     if read_u32(blob, 0) != Some(MAGIC) {
         return Err(Error::BadMagic);
@@ -206,7 +212,8 @@ pub fn parse(blob: &[u8]) -> (r: Result<DeviceTree, Error>)
                 Some(end) => end,
                 None => return Err(Error::Truncated),
             };
-            pos = match align4(end) {
+            pos =
+            match align4(end) {
                 Some(next) => next,
                 None => return Err(Error::Truncated),
             };
@@ -244,12 +251,14 @@ pub fn parse(blob: &[u8]) -> (r: Result<DeviceTree, Error>)
             // A property's value is read only within its declared length:
             // through read_value, and, for the command line, within `len`.
             if depth == 1 && name_is(blob, name, b"#address-cells", false) {
-                address_cells = match read_value(blob, value, len, 0, 1) {
+                address_cells =
+                match read_value(blob, value, len, 0, 1) {
                     Some(cells) => cells as u32,
                     None => return Err(Error::Malformed),
                 };
             } else if depth == 1 && name_is(blob, name, b"#size-cells", false) {
-                size_cells = match read_value(blob, value, len, 0, 1) {
+                size_cells =
+                match read_value(blob, value, len, 0, 1) {
                     Some(cells) => cells as u32,
                     None => return Err(Error::Malformed),
                 };
@@ -257,7 +266,11 @@ pub fn parse(blob: &[u8]) -> (r: Result<DeviceTree, Error>)
                 // The size follows the address. A cell count other than 1 or
                 // 2, or a value too short for both, leaves the memory unknown.
                 let base = read_value(blob, value, len, 0, address_cells);
-                let size_at = if address_cells == 1 { 4 } else { 8 };
+                let size_at = if address_cells == 1 {
+                    4
+                } else {
+                    8
+                };
                 let size = read_value(blob, value, len, size_at, size_cells);
                 if let (Some(base), Some(size)) = (base, size) {
                     memory = Some((base, size));
@@ -271,7 +284,8 @@ pub fn parse(blob: &[u8]) -> (r: Result<DeviceTree, Error>)
                 };
                 bootargs = Some((value, text_len));
             }
-            pos = match align4(value + len) {
+            pos =
+            match align4(value + len) {
                 Some(next) => next,
                 None => return Err(Error::Truncated),
             };
