@@ -179,6 +179,145 @@ pub open spec fn adopt_procs(procs: Seq<Proc>, pid: u32) -> Seq<Proc> {
     Seq::new(procs.len(), |i: int| adopted(procs[i], pid))
 }
 
+/// How many of `procs` may run.
+pub open spec fn ready_count(procs: Seq<Proc>, zombies: Seq<Zombie>) -> nat
+    decreases procs.len(),
+{
+    if procs.len() == 0 {
+        0
+    } else {
+        ready_count(procs.drop_last(), zombies) + if runnable(procs.last(), zombies) {
+            1nat
+        } else {
+            0nat
+        }
+    }
+}
+
+/// The rank of process `i` of `procs`: how many before it may run.
+pub open spec fn rank(procs: Seq<Proc>, zombies: Seq<Zombie>, i: int) -> nat {
+    ready_count(procs.take(i), zombies)
+}
+
+/// Whether, after process `k` of `a` runs and the process that ran goes to
+/// the end, giving `b`, every other process of `a` that may run still may,
+/// with fewer before it that may.
+pub open spec fn fair(
+    a: Seq<Proc>,
+    za: Seq<Zombie>,
+    k: int,
+    b: Seq<Proc>,
+    zb: Seq<Zombie>,
+) -> bool {
+    forall|i: int|
+        0 <= i < a.len() && i != k && #[trigger] runnable(a[i], za) ==> k < i && runnable(
+            b[i - 1],
+            zb,
+        ) && rank(b, zb, i - 1) < rank(a, za, i)
+}
+
+proof fn lemma_ready_concat(s: Seq<Proc>, t: Seq<Proc>, zs: Seq<Zombie>)
+    ensures
+        ready_count(s + t, zs) == ready_count(s, zs) + ready_count(t, zs),
+    decreases t.len(),
+{
+    if t.len() == 0 {
+        assert(s + t =~= s);
+    } else {
+        assert((s + t).drop_last() =~= s + t.drop_last());
+        assert((s + t).last() == t.last());
+        lemma_ready_concat(s, t.drop_last(), zs);
+    }
+}
+
+proof fn lemma_ready_mono(s: Seq<Proc>, t: Seq<Proc>, z1: Seq<Zombie>, z2: Seq<Zombie>)
+    requires
+        s.len() == t.len(),
+        forall|j: int| 0 <= j < s.len() && #[trigger] runnable(t[j], z2) ==> runnable(s[j], z1),
+    ensures
+        ready_count(t, z2) <= ready_count(s, z1),
+    decreases s.len(),
+{
+    if s.len() > 0 {
+        assert forall|j: int|
+            0 <= j < s.len() - 1 && #[trigger] runnable(t.drop_last()[j], z2) implies runnable(
+            s.drop_last()[j],
+            z1,
+        ) by {
+            assert(t.drop_last()[j] == t[j] && s.drop_last()[j] == s[j]);
+        }
+        lemma_ready_mono(s.drop_last(), t.drop_last(), z1, z2);
+        if runnable(t.last(), z2) {
+            assert(runnable(t[t.len() - 1], z2));
+        }
+    }
+}
+
+proof fn lemma_ready_none(s: Seq<Proc>, zs: Seq<Zombie>)
+    requires
+        forall|j: int| 0 <= j < s.len() ==> !runnable(#[trigger] s[j], zs),
+    ensures
+        ready_count(s, zs) == 0,
+    decreases s.len(),
+{
+    if s.len() > 0 {
+        assert forall|j: int| 0 <= j < s.len() - 1 implies !runnable(
+            #[trigger] s.drop_last()[j],
+            zs,
+        ) by {
+            assert(s.drop_last()[j] == s[j]);
+        }
+        lemma_ready_none(s.drop_last(), zs);
+        assert(!runnable(s[s.len() - 1], zs));
+    }
+}
+
+/// When process `k`, the first of `a` that may run, runs, and the process
+/// that ran goes to the end as `out`, giving `b`, with zombies `zb` that let
+/// no process run that `za` did not, and that keep every other process of
+/// `a` that could run able to: the step is [`fair`].
+pub proof fn lemma_fair(a: Seq<Proc>, za: Seq<Zombie>, k: int, out: Proc, zb: Seq<Zombie>)
+    requires
+        chosen(a, za, k),
+        forall|p: Proc| #[trigger] runnable(p, zb) ==> runnable(p, za),
+        forall|i: int|
+            0 <= i < a.len() && i != k && #[trigger] runnable(a[i], za) ==> runnable(a[i], zb),
+    ensures
+        fair(a, za, k, a.remove(k).push(out), zb),
+{
+    let b = a.remove(k).push(out);
+    assert forall|i: int| 0 <= i < a.len() && i != k && #[trigger] runnable(a[i], za) implies k < i
+        && runnable(b[i - 1], zb) && rank(b, zb, i - 1) < rank(a, za, i) by {
+        assert(k < i);
+        assert(b[i - 1] == a[i]);
+        let front = a.take(k);
+        let middle = a.subrange(k + 1, i);
+        assert(b.take(i - 1) =~= front + middle);
+        assert(a.take(i) =~= front + seq![a[k]] + middle);
+        lemma_ready_none(front, za);
+        assert forall|j: int|
+            0 <= j < front.len() && #[trigger] runnable(front[j], zb) implies runnable(
+            front[j],
+            za,
+        ) by {}
+        lemma_ready_mono(front, front, za, zb);
+        assert forall|j: int|
+            0 <= j < middle.len() && #[trigger] runnable(middle[j], zb) implies runnable(
+            middle[j],
+            za,
+        ) by {}
+        lemma_ready_mono(middle, middle, za, zb);
+        lemma_ready_concat(front, middle, zb);
+        lemma_ready_concat(front + seq![a[k]], middle, za);
+        lemma_ready_concat(front, seq![a[k]], za);
+        let one = seq![a[k]];
+        assert(one.drop_last() =~= Seq::<Proc>::empty());
+        assert(ready_count(Seq::<Proc>::empty(), za) == 0);
+        assert(one.last() == a[k] && runnable(a[k], za));
+        assert(ready_count(one, za) == 1);
+    }
+}
+
 /// Whether one of `procs` owns frame `f`.
 pub open spec fn owned_by(procs: Seq<Proc>, f: u64) -> bool {
     exists|k: int| 0 <= k < procs.len() && #[trigger] procs[k].memory.owns(f)

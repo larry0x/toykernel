@@ -319,10 +319,13 @@ pub mod tests {
     pub(in crate::core) fn archive(entries: &[(&str, u32, &[u8])]) -> Vec<u8> {
         let mut out = Vec::new();
         let mut push = |name: &str, mode: u32, data: &[u8]| {
-            let rdev = if mode & 0o170000 == 0o020000 {
-                (5, 1)
-            } else {
+            // Character devices are the console, but /dev/null.
+            let rdev = if mode & 0o170000 != 0o020000 {
                 (0, 0)
+            } else if name == "dev/null" {
+                (1, 3)
+            } else {
+                (5, 1)
             };
             let header = format!(
                 "070701{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}",

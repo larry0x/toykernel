@@ -175,7 +175,7 @@ fn runs_init_in_user_mode() {
          toykernel: memory: 256 MiB\n\
          toykernel: heap ok\n\
          toykernel: kernel page tables on: 134 tables\n\
-         toykernel: initramfs: 16 inodes\n\
+         toykernel: initramfs: 17 inodes\n\
          hello from EL0\n\
          ok\n\
          toykernel: unimplemented syscall 999\n\
@@ -483,4 +483,20 @@ fn the_shell_runs_a_program_in_a_child() {
     // The shell, and the program it runs, call only syscalls the kernel
     // implements.
     assert!(!output.contains("unimplemented syscall"), "{output}");
+}
+
+#[test]
+#[ignore = "needs the kernel image; run `just kernel-boot-test`"]
+fn the_timer_preempts_a_busy_process() {
+    // The shell starts `/bin/echo` in the background, then counts in a loop
+    // without a syscall: the child prints only if the timer preempts the
+    // shell. Without preemption, the shell would end, and with it the
+    // kernel, first. No `=` in the script: the command line would make the
+    // word an environment variable.
+    let output = boot(
+        r#"init=/bin/sh -c "/bin/echo child & set -- 0; while [ $1 -lt 50000 ]; do set -- $(($1 + 1)); done; echo parent""#,
+    );
+    let child = output.find("child\n").expect(&output);
+    let parent = output.find("parent\n").expect(&output);
+    assert!(child < parent, "{output}");
 }

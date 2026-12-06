@@ -145,6 +145,7 @@ extern "C" fn kmain() -> ! {
     arch::gic::init();
     arch::gic::enable(uart::INTID);
     arch::gic::enable_private(arch::timer::INTID);
+    arch::gic::enable_private(arch::timer::TICK_INTID);
     uart::enable_receive();
     // The time since 1970 at boot, from the real-time clock.
     let epoch = (rtc::seconds() * 1_000_000_000).saturating_sub(arch::timer::now());
@@ -204,6 +205,7 @@ extern "C" fn kmain() -> ! {
     }
     // SAFETY: no other reference to the kernel's state is alive.
     let root = unsafe { kernel() }.state.tables().root() * PAGE_SIZE;
+    arch::timer::next_tick();
     // SAFETY: init's tables are written, map its code executable by user
     // code, and the kernel's state is set.
     unsafe { arch::run_user(frame.elr, frame.sp, root) }
@@ -229,12 +231,21 @@ pub fn syscall(frame: &mut arch::TrapFrame) {
     }
 }
 
-/// Handles an IRQ from user space: typed bytes, which the core echoes and
-/// keeps for the next read.
-pub fn interrupt() {
+/// Handles an IRQ from user space, whose registers its trap saved in
+/// `frame`: typed bytes, which the core echoes and keeps for the next read;
+/// or a tick, after which another process may run.
+pub fn interrupt(frame: &mut arch::TrapFrame) {
     let intid = arch::gic::acknowledge();
     if intid == arch::gic::SPURIOUS {
         return;
+    }
+    if intid == arch::timer::TICK_INTID {
+        arch::timer::next_tick();
+        // A tick may resume a process whose wait4 completes as it does:
+        // its return value goes to x0, as a syscall's does.
+        if let Some(value) = run(Event::Tick, Some(frame)) {
+            frame.x[0] = value;
+        }
     }
     if intid == uart::INTID {
         let bytes = uart::take_input();
@@ -420,6 +431,7 @@ fn sleep_until(deadline: u64, epoch: u64) -> Event {
             arch::timer::disarm();
             return Event::Input { bytes };
         }
+        arch::timer::clear_tick();
         arch::gic::wait();
     }
 }
@@ -433,6 +445,7 @@ fn wait_for_input() -> Vec<u8> {
         if !bytes.is_empty() {
             return bytes;
         }
+        arch::timer::clear_tick();
         arch::gic::wait();
     }
 }

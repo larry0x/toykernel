@@ -1,6 +1,7 @@
 //! The Arm generic timer: the virtual counter, which counts time since
-//! boot, and the virtual timer, which raises private peripheral interrupt
-//! 27 at a deadline.
+//! boot; the virtual timer, which raises private peripheral interrupt 27 at
+//! a deadline; and the EL1 physical timer, which raises interrupt 30 every
+//! tick, for preemption.
 
 use core::arch::asm;
 
@@ -42,4 +43,34 @@ pub fn arm(deadline: u64) {
 pub fn disarm() {
     // SAFETY: as in `arm`.
     unsafe { asm!("msr cntv_ctl_el0, {}", "isb", in(reg) 0u64, options(nomem, nostack)) };
+}
+
+/// The EL1 physical timer's interrupt ID at the GIC: the tick.
+pub const TICK_INTID: u32 = 30;
+
+/// A tick's length: 10 ms.
+const TICK_NS: u128 = 10_000_000;
+
+/// Raises the tick's interrupt a tick from now.
+pub fn next_tick() {
+    let ticks = (TICK_NS * frequency() / NSEC_PER_SEC) as u64;
+    // SAFETY: the timer value and the control register only configure the
+    // physical timer, which only this module uses.
+    unsafe {
+        asm!("msr cntp_tval_el0, {}", in(reg) ticks, options(nomem, nostack));
+        asm!("msr cntp_ctl_el0, {}", "isb", in(reg) 1u64, options(nomem, nostack));
+    }
+}
+
+/// If the tick fired, which raises its interrupt until the timer is set
+/// again, starts the next one: so that it does not keep waking `wfi`
+/// while the kernel waits with interrupts masked.
+pub fn clear_tick() {
+    let ctl: u64;
+    // SAFETY: reading CNTP_CTL_EL0 has no side effects.
+    unsafe { asm!("mrs {}, cntp_ctl_el0", out(reg) ctl, options(nomem, nostack)) };
+    // ISTATUS: the timer's condition is met.
+    if ctl & 0b100 != 0 {
+        next_tick();
+    }
 }
