@@ -151,6 +151,13 @@ pub const SIGWINCH: u64 = 28;
 
 pub const NSIG: u64 = 64;
 
+/// The signals whose default action stops a process.
+pub const SIGTSTP: u64 = 20;
+
+pub const SIGTTIN: u64 = 21;
+
+pub const SIGTTOU: u64 = 22;
+
 pub const SYS_GETPGID: u64 = 155;
 
 pub const SYS_GETSID: u64 = 156;
@@ -1209,6 +1216,12 @@ impl KernelState {
         self.ctty
     }
 
+    /// This state, with no copy pending, and the running process blocking
+    /// `blocked`, with `signals` pending.
+    pub closed spec fn with_mask(self, blocked: u64, signals: u64) -> KernelState {
+        KernelState { blocked, signals, pending: Pending::Nothing, ..self }
+    }
+
     /// This state, with the console controlling `ctty`.
     pub closed spec fn with_ctty(self, ctty: Option<Ctty>) -> KernelState {
         KernelState { ctty, ..self }
@@ -1597,7 +1610,8 @@ pub open spec fn block_spec(
 /// Whether `syscall` may run another process: exit, or a `wait4` that
 /// blocks.
 pub open spec fn switches(number: u64) -> bool {
-    number == SYS_EXIT || number == SYS_EXIT_GROUP || number == SYS_WAIT4
+    number == SYS_EXIT || number == SYS_EXIT_GROUP || number == SYS_WAIT4 || number == SYS_KILL
+        || number == SYS_TKILL || number == SYS_TGKILL
 }
 
 /// The size of the `struct sigaction` `rt_sigaction` reads and writes.
@@ -2966,6 +2980,57 @@ pub open spec fn signalled(a: KernelState, target: i32, sig: u64, p: Proc) -> Pr
     }
 }
 
+/// Whether signal `sig`'s default action stops a process.
+pub open spec fn stops(sig: u64) -> bool {
+    sig == SIGSTOP || sig == SIGTSTP || sig == SIGTTIN || sig == SIGTTOU
+}
+
+/// What delivering the pending signals `signals`, from signal `from` up, of
+/// a process that blocks `blocked`, with `actions`, init if `init`, leaves
+/// pending, and the signal that ends the process, if one does: as Linux's
+/// `get_signal` takes them, lowest first, a signal it blocks stays; one it
+/// ignores, or whose default action ignores it, or init's with the default
+/// action, goes; the first other one with the default action ends it.
+/// shortcut: a signal with a handler stays pending, until step 7c2 runs
+/// handlers; one whose default action stops the process too, until step
+/// 7d.
+pub open spec fn delivery(
+    signals: u64,
+    blocked: u64,
+    actions: Seq<SigAction>,
+    init: bool,
+    from: u64,
+) -> (u64, Option<u64>)
+    decreases 65 - from as int,
+{
+    if from == 0 || from > NSIG {
+        (signals, None)
+    } else if signals & !blocked & sig_bit(from) == 0 {
+        delivery(signals, blocked, actions, init, (from + 1) as u64)
+    } else {
+        let h = actions[from - 1].handler;
+        if h == SIG_IGN || (h == SIG_DFL.handler && (ignored_by_default(from) || init)) {
+            delivery(signals & !sig_bit(from), blocked, actions, init, (from + 1) as u64)
+        } else if h == SIG_DFL.handler && !stops(from) {
+            (signals & !sig_bit(from), Some(from))
+        } else {
+            delivery(signals, blocked, actions, init, (from + 1) as u64)
+        }
+    }
+}
+
+/// Whether `m` is `a` but for the running process's pending signals, and
+/// the other processes.
+pub open spec fn but_signals(a: KernelState, m: KernelState) -> bool {
+    &&& m.pending() == a.pending() && m.ids() == a.ids() && m.blocked() == a.blocked()
+    &&& m.memory() == a.memory() && m.frames() == a.frames() && m.files() == a.files()
+    &&& m.fs() == a.fs() && m.initramfs_len() == a.initramfs_len() && m.cwd() == a.cwd()
+    &&& m.tty() == a.tty() && m.pid() == a.pid() && m.ppid() == a.ppid()
+    &&& m.zombies() == a.zombies() && m.next_pid() == a.next_pid()
+    &&& m.sigactions() == a.sigactions() && m.job() == a.job() && m.ctty() == a.ctty()
+    &&& m.ticks() == a.ticks()
+}
+
 /// `kill(target, sig)`, as Linux's `kill_something_info` says: `ESRCH` for
 /// the most negative `int`, or if `target` selects no process; `EINVAL` for
 /// a signal above 64; for a process or a process group, `EPERM` unless the
@@ -3003,17 +3068,32 @@ pub open spec fn kill_spec(
     } else if target != -1 && !ok {
         refused(a, b, EPERM, actions)
     } else {
-        &&& actions == seq![Action::Return(0)]
-        &&& b.signals() == if me {
+        let signals = if me {
             sent(a.signals(), discards(a.blocked(), a.sigactions(), a.pid() == INIT, sig), sig)
         } else {
             a.signals()
+        };
+        let procs2 = a.procs().map_values(|p: Proc| signalled(a, target, sig, p));
+        let (rest, fatal) = delivery(signals, a.blocked(), a.sigactions(), a.pid() == INIT, 1);
+        match fatal {
+            None => {
+                &&& actions == seq![Action::Return(0)]
+                &&& b.signals() == rest && b.procs() == procs2
+                &&& b.pending() == a.pending() && b.ids() == a.ids() && b.blocked() == a.blocked()
+                &&& b.memory() == a.memory() && b.pid() == a.pid() && b.ppid() == a.ppid()
+                &&& b.zombies() == a.zombies() && b.next_pid() == a.next_pid()
+                &&& b.sigactions() == a.sigactions() && b.job() == a.job() && b.ctty() == a.ctty()
+                &&& b.cwd() == a.cwd() && b.files() == a.files()
+            },
+            // The caller ends, by the signal.
+            Some(s) => exists|m: KernelState| #[trigger]
+                but_signals(a, m) && m.signals() == rest && m.procs() == procs2 && exit_spec(
+                    m,
+                    b,
+                    s as u16,
+                    actions,
+                ),
         }
-        &&& b.procs() == a.procs().map_values(|p: Proc| signalled(a, target, sig, p))
-        &&& b.pending() == a.pending() && b.ids() == a.ids() && b.blocked() == a.blocked()
-        &&& b.memory() == a.memory() && b.pid() == a.pid() && b.ppid() == a.ppid()
-        &&& b.zombies() == a.zombies() && b.next_pid() == a.next_pid()
-        &&& b.sigactions() == a.sigactions() && b.job() == a.job() && b.ctty() == a.ctty()
     }
 }
 
@@ -3897,14 +3977,29 @@ pub open spec fn copied_in_spec(
                 None => actions == seq![Action::Return((-EINVAL) as i64)] && b.pending()
                     == Pending::Nothing && b.blocked() == a.blocked(),
                 Some(mask) => {
-                    &&& b.blocked() == mask
-                    &&& if oset != 0 {
-                        &&& actions.len() == 1
-                        &&& actions[0] matches Action::CopyToUser { address, bytes } && address
-                            == oset && bytes@ == le_bytes(a.blocked())
-                        &&& b.pending() == Pending::SigmaskOld
-                    } else {
-                        actions == seq![Action::Return(0)] && b.pending() == Pending::Nothing
+                    let (rest, fatal) = delivery(
+                        a.signals(),
+                        mask,
+                        a.sigactions(),
+                        a.pid() == INIT,
+                        1,
+                    );
+                    match fatal {
+                        // A signal the new mask unblocks ends the process,
+                        // which writes back no old mask.
+                        Some(s) => exit_spec(a.with_mask(mask, rest), b, s as u16, actions),
+                        None => {
+                            &&& b.blocked() == mask && b.signals() == rest
+                            &&& if oset != 0 {
+                                &&& actions.len() == 1
+                                &&& actions[0] matches Action::CopyToUser { address, bytes }
+                                    && address == oset && bytes@ == le_bytes(a.blocked())
+                                &&& b.pending() == Pending::SigmaskOld
+                            } else {
+                                actions == seq![Action::Return(0)] && b.pending()
+                                    == Pending::Nothing
+                            }
+                        },
                     }
                 },
             }
@@ -4090,7 +4185,8 @@ pub open spec fn changes_files(a: KernelState, event: Event) -> bool {
             == SYS_DUP3 || number == SYS_FCNTL || number == SYS_LSEEK || number == SYS_CLONE
             || switches(number),
         Event::Copied { .. } => a.pending() is Read || a.pending() is Dents,
-        Event::CopiedIn { .. } => a.pending() is OpenPath || a.pending() is ExecTable,
+        Event::CopiedIn { .. } => a.pending() is OpenPath || a.pending() is ExecTable
+            || a.pending() is SigmaskNew,
     }
 }
 
@@ -4118,10 +4214,14 @@ pub open spec fn changes_tty(a: KernelState, event: Event) -> bool {
 }
 
 /// Whether `event`, with `a` waiting on what it was, may change the current
-/// directory: a `chdir` whose path arrives.
+/// directory: a `chdir` whose path arrives, or a switch to another process.
 pub open spec fn changes_cwd(a: KernelState, event: Event) -> bool {
-    (event is CopiedIn && a.pending() matches Pending::PathFor { call: PathCall::Chdir, .. }) || (
-    event matches Event::Syscall { number, .. } && switches(number)) || event is Tick
+    ||| event is CopiedIn && (a.pending() is SigmaskNew || (a.pending() matches Pending::PathFor {
+        call: PathCall::Chdir,
+        ..
+    }))
+    ||| event matches Event::Syscall { number, .. } && switches(number)
+    ||| event is Tick
 }
 
 /// Carries out `event`. Every event leads somewhere: the function is total
@@ -4783,9 +4883,8 @@ fn signal_syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> (acti
         number == SYS_KILL || number == SYS_TKILL || number == SYS_TGKILL,
     ensures
         final(state).wf(),
-        same_tree(*old(state), *final(state)),
+        same_fs(*old(state), *final(state)),
         final(state).tty() == old(state).tty(),
-        final(state).files() == old(state).files(),
         signal_spec(*old(state), *final(state), number, args, actions@),
 {
     reveal(signal_spec);
@@ -4816,9 +4915,8 @@ fn kill(state: &mut KernelState, target: i32, sig: u64) -> (actions: Vec<Action>
         old(state).wf(),
     ensures
         final(state).wf(),
-        same_tree(*old(state), *final(state)),
+        same_fs(*old(state), *final(state)),
         final(state).tty() == old(state).tty(),
-        final(state).files() == old(state).files(),
         kill_spec(*old(state), *final(state), target, sig, actions@),
 {
     let ghost a = *old(state);
@@ -4945,8 +5043,61 @@ fn kill(state: &mut KernelState, target: i32, sig: u64) -> (actions: Vec<Action>
     proof {
         assert(state.procs@ =~= a.procs().map_values(|p: Proc| signalled(a, target, sig, p)));
     }
+    let (rest, fatal) = delivery_of(
+        state.signals,
+        state.blocked,
+        &state.sigactions,
+        state.pid == INIT,
+    );
+    state.signals = rest;
+    if let Some(s) = fatal {
+        proof {
+            assert(but_signals(a, *state));
+        }
+        return exit_process(state, s as u16);
+    }
     actions.push(Action::Return(0));
     actions
+}
+
+/// [`delivery`] from signal 1, computed; a signal that ends the process is
+/// never init's.
+fn delivery_of(signals: u64, blocked: u64, actions: &SigActions, init: bool) -> (r: (
+    u64,
+    Option<u64>,
+))
+    ensures
+        r == delivery(signals, blocked, actions@, init, 1),
+        r.1 matches Some(s) ==> !init && 1 <= s <= NSIG,
+{
+    let mut rest = signals;
+    let mut sig: u64 = 1;
+    while sig <= NSIG
+        invariant
+            1 <= sig <= NSIG + 1,
+            delivery(signals, blocked, actions@, init, 1) == delivery(
+                rest,
+                blocked,
+                actions@,
+                init,
+                sig,
+            ),
+        decreases NSIG + 1 - sig,
+    {
+        let bit = 1u64 << (sig - 1);
+        if rest & !blocked & bit != 0 {
+            let h = actions[(sig - 1) as usize].handler;
+            if h == SIG_IGN || (h == SIG_DFL.handler && (sig == SIGCHLD || sig == SIGCONT || sig
+                == SIGURG || sig == SIGWINCH || init)) {
+                rest &= !bit;
+            } else if h == SIG_DFL.handler && !(sig == SIGSTOP || sig == SIGTSTP || sig == SIGTTIN
+                || sig == SIGTTOU) {
+                return (rest & !bit, Some(sig));
+            }
+        }
+        sig += 1;
+    }
+    (rest, None)
 }
 
 /// `setpgid`, `setsid`, `getpgid`, and `getsid`, as [`job_spec`] says.
@@ -10896,10 +11047,12 @@ fn copied_in(state: &mut KernelState, bytes: &[u8]) -> (actions: Vec<Action>)
     ensures
         final(state).wf(),
         same_fs(*old(state), *final(state)),
-        !(old(state).pending() matches Pending::PathFor { call: PathCall::Chdir, .. })
-            ==> final(state).cwd() == old(state).cwd(),
-        !(old(state).pending() is OpenPath || old(state).pending() is ExecTable)
-            ==> final(state).files() == old(state).files(),
+        !((old(state).pending() matches Pending::PathFor { call: PathCall::Chdir, .. }) || old(
+            state,
+        ).pending() is SigmaskNew) ==> final(state).cwd() == old(state).cwd(),
+        !(old(state).pending() is OpenPath || old(state).pending() is ExecTable || old(
+            state,
+        ).pending() is SigmaskNew) ==> final(state).files() == old(state).files(),
         !(old(state).pending() is TermiosIn || old(state).pending() is WinsizeIn || old(
             state,
         ).pending() is Write || old(state).pending() is WritevData) ==> final(state).tty() == old(
@@ -11150,6 +11303,16 @@ fn copied_in(state: &mut KernelState, bytes: &[u8]) -> (actions: Vec<Action>)
         } else {
             actions.push(Action::Return(-EINVAL));
             return actions;
+        }
+        let (rest, fatal) = delivery_of(
+            state.signals,
+            state.blocked,
+            &state.sigactions,
+            state.pid == INIT,
+        );
+        state.signals = rest;
+        if let Some(s) = fatal {
+            return exit_process(state, s as u16);
         }
         if oset != 0 {
             state.pending = Pending::SigmaskOld;
@@ -14393,5 +14556,111 @@ mod tests {
         assert_eq!(call(&mut state, SYS_TGKILL, [c, c, SIGUSR1]), 0);
         assert_eq!(call(&mut state, SYS_TKILL, [c, SIGUSR1, 0]), 0);
         assert_eq!(state.procs[0].signals, bit);
+    }
+
+    const SIGTERM: u64 = 15;
+
+    /// Forks a child, and runs it while its parent waits for it, writing
+    /// the status to 0x7f00; returns the child's ID.
+    fn run_child(state: &mut KernelState) -> u32 {
+        let child = fork(state);
+        assert_eq!(
+            syscall(state, SYS_WAIT4, [child as u64, 0x7f00, 0, 0, 0, 0]),
+            [Action::Switch {
+                pid: child,
+                save: true
+            }]
+        );
+        child
+    }
+
+    /// The actions of the parent, waiting with [`run_child`], collecting
+    /// its child with `status`.
+    fn collected(status: u16) -> [Action; 2] {
+        [
+            Action::Switch {
+                pid: 1,
+                save: false,
+            },
+            Action::CopyToUser {
+                address: 0x7f00,
+                bytes: vec![(status & 0xff) as u8, (status >> 8) as u8, 0, 0],
+            },
+        ]
+    }
+
+    #[test]
+    fn a_signal_with_the_default_action_ends_the_process() {
+        let mut state = state();
+        let child = run_child(&mut state) as u64;
+        // The parent collects the status: the signal.
+        assert_eq!(
+            syscall(&mut state, SYS_KILL, [child, SIGTERM, 0, 0, 0, 0]),
+            collected(SIGTERM as u16)
+        );
+        assert_eq!(state.pid, 1);
+        // SIGKILL too, and tkill.
+        let child = run_child(&mut state) as u64;
+        assert_eq!(
+            syscall(&mut state, SYS_TKILL, [child, SIGKILL, 0, 0, 0, 0]),
+            collected(SIGKILL as u16)
+        );
+    }
+
+    #[test]
+    fn a_blocked_signal_waits_until_it_is_unblocked() {
+        let mut state = state();
+        run_child(&mut state);
+        let term = 1u64 << (SIGTERM - 1);
+        let chld = 1u64 << (SIGCHLD - 1);
+        let stop = 1u64 << (SIGTSTP - 1);
+        state.blocked = term | chld | stop;
+        for sig in [SIGTERM, SIGCHLD, SIGTSTP] {
+            assert_eq!(
+                syscall(&mut state, SYS_KILL, [0, sig, 0, 0, 0, 0]),
+                [Action::Return(0)]
+            );
+        }
+        assert_eq!(state.signals, term | chld | stop);
+        // Unblocking SIGCHLD and SIGTSTP: the first, ignored by default,
+        // goes; the second stays, as no process stops yet.
+        let unblock = |state: &mut KernelState, set: u64| {
+            assert_eq!(
+                syscall(state, SYS_RT_SIGPROCMASK, [SIG_UNBLOCK, 0x1000, 0, 8, 0, 0]),
+                [Action::CopyFromUser {
+                    address: 0x1000,
+                    len: 8,
+                    to: Sink::Kernel
+                }]
+            );
+            step(
+                state,
+                Event::CopiedIn {
+                    bytes: set.to_le_bytes().to_vec(),
+                },
+            )
+        };
+        assert_eq!(unblock(&mut state, chld | stop), [Action::Return(0)]);
+        assert_eq!(state.signals, term | stop);
+        // Unblocking SIGTERM ends the process.
+        assert_eq!(unblock(&mut state, term), collected(SIGTERM as u16));
+    }
+
+    #[test]
+    fn init_survives_a_signal_with_the_default_action() {
+        let mut state = state();
+        let term = 1u64 << (SIGTERM - 1);
+        state.blocked = term;
+        assert_eq!(
+            syscall(&mut state, SYS_KILL, [1, SIGTERM, 0, 0, 0, 0]),
+            [Action::Return(0)]
+        );
+        assert_eq!(state.signals, term);
+        state.blocked = 0;
+        assert_eq!(
+            syscall(&mut state, SYS_KILL, [1, 0, 0, 0, 0, 0]),
+            [Action::Return(0)]
+        );
+        assert_eq!((state.pid, state.signals), (1, 0));
     }
 }
