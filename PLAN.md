@@ -206,12 +206,12 @@ Prove that the MMU's four-level walk over the descriptors the HAL writes to the 
 
 ### Step 6b3a: copying and freeing an address space
 
-- **Delivers:** `PageTables::pages`, a walk that lists every page the tables map; `Memory::copy`, which copies an address space for `fork`: each page mapped to a new frame, with the same flags, and the same heap and reservations, with the pairs of frames whose contents the HAL is to copy; and `Memory::release`, which frees every frame an address space owns, for exit.
+- **Delivers:** `PageTables::pages`, a walk that lists every page the tables map; `Memory::copy`, which copies an address space for `fork`: each page mapped to a new frame, with the same flags, and the same heap and reservations, with the pairs of frames whose contents the HAL is to copy; and `Memory::release`, which frees every frame an address space owns, for exit, with `PageTables::free_pages`, which frees each page's frame as its walk finds it, so that cleaning up allocates no list.
 - **Proofs:**
   - The walk lists only pages the tables map, each with its mapping, and every page they map.
   - The copy maps exactly the pages the original maps, each with the same flags. Each pair it returns is one page's frame in the original and its frame in the copy, and every page of the copy has its pair. Every frame allocated before is among the copy's others, so the copy's frames are new, and owned by no other memory; the original still fits the allocator (`Memory::lemma_grow`). Without frames enough, the frames allocated are as they were.
-  - Releasing a memory leaves allocated exactly the others' frames: every page's and every table's frame is freed, and no other.
-- **Checks:** unit tests copy a memory with code, heap, and stack, and check each page's flags, frames, and pair; run out of frames halfway through a copy, which gives back what it took; and release a memory, which frees every frame it took. As controls, the copy making a page writable, the walk skipping a table's last entry, or `release` keeping the pages' frames, makes Verus reject the code.
+  - `free_pages` frees exactly the frames of the pages the tables map. Releasing a memory leaves allocated exactly the others' frames: every page's and every table's frame is freed, and no other.
+- **Checks:** unit tests copy a memory with code, heap, and stack, and check each page's flags, frames, and pair; run out of frames halfway through a copy, which gives back what it took; and release a memory, which frees every frame it took. As controls, the copy making a page writable, either walk skipping a table's last entry, or `release` keeping the pages' frames, makes Verus reject the code.
 
 ### Step 6b3b: processes in the core
 
