@@ -541,3 +541,23 @@ fn a_shell_in_its_own_session_has_job_control() {
     let output = boot_typed("init=/bin/sh", b"exit 6\r");
     assert!(output.contains("job control turned off"), "{output:?}");
 }
+
+#[test]
+#[ignore = "needs the kernel image; run `just kernel-boot-test`"]
+fn a_signal_ends_a_process() {
+    // A shell that sends itself SIGTERM ends by it: its parent reports 143,
+    // 128 and the signal. Then a middle shell's subshell, in which `$$` is
+    // still the middle shell's ID, sends SIGTERM to the middle shell, which
+    // waits for it, so is not running: it ends at once, without echoing
+    // `never`, and the subshell goes on. No `=` in the script: the command
+    // line would make the word a variable.
+    let output = boot(
+        r#"init=/bin/sh -c "/bin/sh -c 'kill -TERM $$'; echo A$?; /bin/sh -c '(kill -TERM $$; echo C); echo never'; echo B$?""#,
+    );
+    assert!(output.contains("A143\n"), "{output}");
+    assert!(output.contains("C\n"), "{output}");
+    assert!(output.contains("B143\n"), "{output}");
+    // The kernel prints the command line, which has the word.
+    assert!(!output.contains("\nnever\n"), "{output}");
+    assert!(!output.contains("unimplemented syscall"), "{output}");
+}
