@@ -163,6 +163,7 @@ pub fn close(fs: &Fs, files: &mut Files, fd: u64) -> (r: i64)
         files_ok(*fs, *old(files)),
     ensures
         final(files).wf(),
+        files::same_others(*old(files), *final(files)),
         files_ok(*fs, *final(files)),
         close_spec(*old(files), *final(files), fd, r),
 {
@@ -195,6 +196,7 @@ pub fn dup(fs: &Fs, files: &mut Files, fd: u64) -> (r: i64)
         files_ok(*fs, *old(files)),
     ensures
         final(files).wf(),
+        files::same_others(*old(files), *final(files)),
         files_ok(*fs, *final(files)),
         dup_spec(*old(files), *final(files), fd, r),
 {
@@ -222,6 +224,7 @@ pub fn dup3(fs: &Fs, files: &mut Files, fd: u64, new: u64, flags: u64) -> (r: i6
         files_ok(*fs, *old(files)),
     ensures
         final(files).wf(),
+        files::same_others(*old(files), *final(files)),
         files_ok(*fs, *final(files)),
         dup3_spec(*old(files), *final(files), fd, new, flags, r),
 {
@@ -281,6 +284,7 @@ pub fn fcntl(fs: &Fs, files: &mut Files, fd: u64, cmd: u64, arg: u64) -> (r: i64
         files_ok(*fs, *old(files)),
     ensures
         final(files).wf(),
+        files::same_others(*old(files), *final(files)),
         files_ok(*fs, *final(files)),
         fcntl_spec(*old(files), *final(files), fd, cmd, arg, r),
 {
@@ -371,6 +375,7 @@ pub fn lseek(fs: &Fs, files: &mut Files, fd: u64, offset: i64, whence: u64) -> (
         files_ok(*fs, *old(files)),
     ensures
         final(files).wf(),
+        files::same_others(*old(files), *final(files)),
         files_ok(*fs, *final(files)),
         lseek_spec(*fs, *old(files), *final(files), fd, offset, whence, r),
 {
@@ -531,6 +536,7 @@ pub fn read_done(fs: &Fs, files: &mut Files, fd: usize, offset: u64, asked: u64,
         asked <= MAX_RW_COUNT,
     ensures
         final(files).wf(),
+        files::same_others(*old(files), *final(files)),
         files_ok(*fs, *final(files)),
         read_done_spec(*old(files), *final(files), fd, offset, asked, len, r),
 {
@@ -716,6 +722,7 @@ fn open_from(fs: &Fs, files: &mut Files, start: usize, path: &[u8], flags: u64, 
         !(forall|d: int| 0 <= d < MAX_FDS ==> #[trigger] old(files).is_open(d)),
     ensures
         final(files).wf(),
+        files::same_others(*old(files), *final(files)),
         files_ok(*fs, *final(files)),
         open_from_spec(*fs, *old(files), *final(files), start as int, path@, flags, creds, r),
 {
@@ -766,6 +773,7 @@ pub fn open(fs: &Fs, files: &mut Files, cwd: usize, dirfd: u64, path: &[u8], fla
         files_ok(*fs, *old(files)),
     ensures
         final(files).wf(),
+        files::same_others(*old(files), *final(files)),
         files_ok(*fs, *final(files)),
         open_spec(*fs, *old(files), *final(files), cwd as int, dirfd, path@, flags, creds, r),
 {

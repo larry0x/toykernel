@@ -2,8 +2,10 @@
 //! open file, its inode, offset, and flags. After `dup`, several descriptors
 //! share one open file, and with it one offset.
 //!
-//! Both tables have [`MAX_FDS`] slots. An open file lives while a
-//! descriptor refers to it: closing the last one frees it.
+//! Both tables have [`MAX_FDS`] slots. Each open file counts the descriptors
+//! referring to it, in every process: closing the last one frees it. The
+//! descriptors of the running process are in [`Files`], beside the open
+//! files.
 
 use super::kernel::EBADF;
 use alloc::vec::Vec;
@@ -13,6 +15,10 @@ verus! {
 
 /// The most descriptors a process has: Linux's default `RLIMIT_NOFILE`.
 pub const MAX_FDS: usize = 1024;
+
+/// The most references to one open file from descriptors other than the
+/// running process's.
+pub const MAX_SHARED: u64 = 0xffff_ffff;
 
 /// Error numbers, from Linux.
 pub const ENFILE: i64 = 23;
@@ -34,10 +40,94 @@ pub struct OpenFile {
     pub flags: u64,
 }
 
-/// A process's descriptors and the open files they refer to.
+/// The running process's descriptors, and the open files, shared by every
+/// process, with how many descriptors refer to each.
+/// shortcut: as many open files as one process's descriptors, system-wide;
+/// raise it when processes run out of them.
 pub struct Files {
     fds: Vec<Option<Fd>>,
     files: Vec<Option<OpenFile>>,
+    counts: Vec<u64>,
+}
+
+/// Whether descriptor slot `fd` refers to open file `i`.
+pub open spec fn refers_to(fd: Option<Fd>, i: int) -> bool {
+    fd matches Some(f) && f.file == i
+}
+
+/// How many of the descriptors `fds` refer to open file `i`.
+pub open spec fn refs(fds: Seq<Option<Fd>>, i: int) -> nat
+    decreases fds.len(),
+{
+    if fds.len() == 0 {
+        0
+    } else {
+        refs(fds.drop_last(), i) + if refers_to(fds.last(), i) {
+            1nat
+        } else {
+            0nat
+        }
+    }
+}
+
+/// 1 if `fd` refers to open file `i`, else 0.
+pub open spec fn one(fd: Option<Fd>, i: int) -> int {
+    if refers_to(fd, i) {
+        1
+    } else {
+        0
+    }
+}
+
+/// Changing descriptor `k` changes the references to open file `i` by what
+/// the old and the new descriptor contribute.
+proof fn lemma_refs_update(s: Seq<Option<Fd>>, k: int, v: Option<Fd>, i: int)
+    requires
+        0 <= k < s.len(),
+    ensures
+        refs(s.update(k, v), i) + one(s[k], i) == refs(s, i) + one(v, i),
+    decreases s.len(),
+{
+    let t = s.update(k, v);
+    if k == s.len() - 1 {
+        assert(t.drop_last() =~= s.drop_last());
+    } else {
+        assert(t.drop_last() =~= s.drop_last().update(k, v));
+        lemma_refs_update(s.drop_last(), k, v, i);
+    }
+}
+
+/// No descriptor refers to open file `i` exactly when it has no references.
+proof fn lemma_refs_none(s: Seq<Option<Fd>>, i: int)
+    ensures
+        (refs(s, i) == 0) == (forall|k: int| 0 <= k < s.len() ==> !#[trigger] refers_to(s[k], i)),
+    decreases s.len(),
+{
+    if s.len() > 0 {
+        let t = s.drop_last();
+        lemma_refs_none(t, i);
+        if refs(s, i) == 0 {
+            assert forall|k: int| 0 <= k < s.len() implies !#[trigger] refers_to(s[k], i) by {
+                if k < s.len() - 1 {
+                    assert(s[k] == t[k]);
+                }
+            }
+        } else if !refers_to(s.last(), i) {
+            let k = choose|k: int| 0 <= k < t.len() && #[trigger] refers_to(t[k], i);
+            assert(s[k] == t[k]);
+        }
+    }
+}
+
+/// There are no more references than descriptors.
+proof fn lemma_refs_len(s: Seq<Option<Fd>>, i: int)
+    ensures
+        refs(s, i) <= s.len(),
+    decreases s.len(),
+{
+    if s.len() > 0 {
+        lemma_refs_len(s.drop_last(), i);
+    }
 }
 
 /// Whether `b` is `a` with `file` opened on descriptor `d`, the lowest closed
@@ -107,6 +197,12 @@ pub open spec fn file_set(a: Files, b: Files, d: int, file: OpenFile) -> bool {
     &&& forall|i: int| 0 <= i < MAX_FDS && i != f ==> #[trigger] b.file(i) == a.file(i)
 }
 
+/// Whether `b` has as many references to each open file from other
+/// processes' descriptors as `a`.
+pub open spec fn same_others(a: Files, b: Files) -> bool {
+    forall|i: int| 0 <= i < MAX_FDS ==> #[trigger] b.others(i) == a.others(i)
+}
+
 impl Files {
     /// Descriptor `d`.
     pub closed spec fn fd(&self, d: int) -> Option<Fd> {
@@ -116,6 +212,17 @@ impl Files {
     /// Open file `i`.
     pub closed spec fn file(&self, i: int) -> Option<OpenFile> {
         self.files@[i]
+    }
+
+    /// How many of the running process's descriptors refer to open file
+    /// `i`.
+    pub closed spec fn held(&self, i: int) -> nat {
+        refs(self.fds@, i)
+    }
+
+    /// How many other processes' descriptors refer to open file `i`.
+    pub closed spec fn others(&self, i: int) -> int {
+        self.counts@[i] - refs(self.fds@, i)
     }
 
     /// Whether descriptor `d` is open.
@@ -143,22 +250,27 @@ impl Files {
         self.fd(d) matches Some(f) && f.file == i
     }
 
-    /// Whether descriptor `d` is the only one referring to open file `i`.
+    /// Whether descriptor `d` is the only one referring to open file `i`,
+    /// in every process.
     pub open spec fn only(&self, d: int, i: int) -> bool {
-        forall|e: int| 0 <= e < MAX_FDS && e != d ==> !#[trigger] self.refers(e, i)
+        &&& forall|e: int| 0 <= e < MAX_FDS && e != d ==> !#[trigger] self.refers(e, i)
+        &&& self.others(i) == 0
     }
 
-    /// Both tables have `MAX_FDS` slots; every open descriptor refers to an
-    /// open file; and every open file has a descriptor referring to it, so
-    /// none is lost.
+    /// The tables have `MAX_FDS` slots; every open descriptor refers to an
+    /// open file; an open file is one some descriptor refers to, as its
+    /// count says, so none is lost; and at most [`MAX_SHARED`] of those are
+    /// other processes'.
     pub closed spec fn wf(&self) -> bool {
         &&& self.fds@.len() == MAX_FDS
         &&& self.files@.len() == MAX_FDS
+        &&& self.counts@.len() == MAX_FDS
         &&& forall|d: int|
             0 <= d < MAX_FDS && #[trigger] self.fds@[d] is Some ==> self.fds@[d].unwrap().file < MAX_FDS
                 && self.files@[self.fds@[d].unwrap().file as int] is Some
+        &&& forall|i: int| 0 <= i < MAX_FDS ==> (#[trigger] self.files@[i] is Some <==> self.counts@[i] > 0)
         &&& forall|i: int|
-            0 <= i < MAX_FDS && #[trigger] self.files@[i] is Some ==> exists|d: int| 0 <= d < MAX_FDS && #[trigger] self.refers(d, i)
+            0 <= i < MAX_FDS ==> refs(self.fds@, i) <= #[trigger] self.counts@[i] <= refs(self.fds@, i) + MAX_SHARED
     }
 
     /// No descriptor open.
@@ -167,20 +279,30 @@ impl Files {
             r.wf(),
             forall|d: int| 0 <= d < MAX_FDS ==> !#[trigger] r.is_open(d),
             forall|i: int| 0 <= i < MAX_FDS ==> #[trigger] r.file(i) is None,
+            forall|i: int| 0 <= i < MAX_FDS ==> #[trigger] r.others(i) == 0,
     {
         let mut fds = Vec::new();
         let mut files = Vec::new();
+        let mut counts = Vec::new();
         while fds.len() < MAX_FDS
             invariant
-                fds@.len() == files@.len() <= MAX_FDS,
+                fds@.len() == files@.len() == counts@.len() <= MAX_FDS,
                 forall|d: int| 0 <= d < fds@.len() ==> #[trigger] fds@[d] is None,
                 forall|i: int| 0 <= i < files@.len() ==> #[trigger] files@[i] is None,
+                forall|i: int| 0 <= i < counts@.len() ==> #[trigger] counts@[i] == 0,
             decreases MAX_FDS - fds@.len(),
         {
             fds.push(None);
             files.push(None);
+            counts.push(0);
         }
-        Files { fds, files }
+        proof {
+            lemma_refs_none(fds@, 0);
+            assert forall|i: int| 0 <= i < MAX_FDS implies refs(fds@, i) == 0 by {
+                lemma_refs_none(fds@, i);
+            }
+        }
+        Files { fds, files, counts }
     }
 
     /// Descriptor `d`, if it is open.
@@ -270,6 +392,36 @@ impl Files {
         None
     }
 
+    /// With descriptor `d` referring to open file `i`, the file has a
+    /// reference, and it is the last when no other descriptor of any
+    /// process refers to it.
+    proof fn lemma_last(&self, d: int, i: int)
+        requires
+            self.wf(),
+            0 <= d < MAX_FDS,
+            0 <= i < MAX_FDS,
+            self.refers(d, i),
+        ensures
+            self.counts@[i] >= refs(self.fds@, i) >= 1,
+            (self.counts@[i] == 1) == self.only(d, i),
+    {
+        let t = self.fds@.update(d, None);
+        lemma_refs_update(self.fds@, d, None, i);
+        lemma_refs_none(t, i);
+        if forall|e: int| 0 <= e < MAX_FDS && e != d ==> !#[trigger] self.refers(e, i) {
+            assert forall|k: int| 0 <= k < t.len() implies !#[trigger] refers_to(t[k], i) by {
+                if k != d {
+                    assert(!self.refers(k, i));
+                }
+            }
+        }
+        if refs(t, i) == 0 {
+            assert forall|e: int| 0 <= e < MAX_FDS && e != d implies !#[trigger] self.refers(e, i) by {
+                assert(!refers_to(t[e], i));
+            }
+        }
+    }
+
     /// Opens `file` on the lowest closed descriptor, which `execve` closes
     /// if `cloexec`. With no descriptor closed, `EMFILE`; with no slot free
     /// for an open file, `ENFILE`; both change nothing.
@@ -278,6 +430,7 @@ impl Files {
             old(self).wf(),
         ensures
             final(self).wf(),
+            same_others(*old(self), *final(self)),
             match r {
                 Ok(d) => opened(*old(self), *final(self), d as int, file, cloexec),
                 Err(e) => {
@@ -296,112 +449,45 @@ impl Files {
             None => return Err(ENFILE),
         };
         let ghost before = *self;
+        let fd = Fd { file: i, cloexec };
         self.files.set(i, Some(file));
-        self.fds.set(d, Some(Fd { file: i, cloexec }));
+        self.counts.set(i, 1);
+        self.fds.set(d, Some(fd));
         proof {
-            assert(self.refers(d as int, i as int));
-            self.lemma_kept(before, d as int);
+            assert forall|j: int| 0 <= j < MAX_FDS implies #[trigger] refs(self.fds@, j) == refs(before.fds@, j) + one(
+                Some(fd),
+                j,
+            ) by {
+                lemma_refs_update(before.fds@, d as int, Some(fd), j);
+            }
+            assert(before.counts@[i as int] == 0);
+            assert(refs(self.fds@, i as int) == 1);
         }
         Ok(d)
     }
 
-    /// After a change to descriptor `d` and to open files no other
-    /// descriptor refers to, every open file still has a descriptor, if `d`
-    /// refers to one where it should.
-    proof fn lemma_kept(&self, before: Files, d: int)
+    /// Takes a reference away from open file `i`, freeing it if that was
+    /// the last.
+    fn release(&mut self, i: usize)
         requires
-            before.wf(),
-            0 <= d < MAX_FDS,
-            self.fds@.len() == MAX_FDS,
-            self.files@.len() == MAX_FDS,
-            forall|e: int| 0 <= e < MAX_FDS && e != d ==> #[trigger] self.fds@[e] == before.fds@[e],
-            self.fds@[d] matches Some(f) ==> f.file < MAX_FDS && self.files@[f.file as int] is Some,
-            // An open file is one from before, or the one `d` refers to.
-            forall|i: int|
-                0 <= i < MAX_FDS && #[trigger] self.files@[i] is Some ==> self.refers(d, i) || (before.files@[i] is Some
-                    && !(before.refers(d, i) && before.only(d, i))),
-            // A descriptor other than `d` refers to an open file.
-            forall|e: int|
-                0 <= e < MAX_FDS && e != d && #[trigger] before.fds@[e] is Some ==> self.files@[before.fds@[e].unwrap().file as int] is Some,
-        ensures
-            self.wf(),
-    {
-        assert forall|e: int| 0 <= e < MAX_FDS && #[trigger] self.fds@[e] is Some implies self.fds@[e].unwrap().file < MAX_FDS
-            && self.files@[self.fds@[e].unwrap().file as int] is Some by {
-            if e != d {
-                assert(before.fds@[e] is Some);
-            }
-        }
-        assert forall|i: int| 0 <= i < MAX_FDS && #[trigger] self.files@[i] is Some implies exists|e: int|
-            0 <= e < MAX_FDS && #[trigger] self.refers(e, i) by {
-            if !self.refers(d, i) {
-                let e = choose|e: int| 0 <= e < MAX_FDS && #[trigger] before.refers(e, i);
-                if e == d {
-                    let e2 = choose|e2: int| 0 <= e2 < MAX_FDS && e2 != d && #[trigger] before.refers(e2, i);
-                    assert(self.refers(e2, i));
-                } else {
-                    assert(self.refers(e, i));
-                }
-            }
-        }
-    }
-
-    /// Two tables whose descriptors other than `d` are the same agree on
-    /// whether `d` is the only one referring to open file `i`.
-    proof fn lemma_only_same(a: Files, b: Files, d: int, i: int)
-        requires
-            forall|e: int| 0 <= e < MAX_FDS && e != d ==> #[trigger] a.refers(e, i) == b.refers(e, i),
-        ensures
-            a.only(d, i) == b.only(d, i),
-    {
-        if a.only(d, i) {
-            assert forall|e: int| 0 <= e < MAX_FDS && e != d implies !#[trigger] b.refers(e, i) by {
-                assert(a.refers(e, i) == b.refers(e, i));
-            }
-        }
-        if b.only(d, i) {
-            assert forall|e: int| 0 <= e < MAX_FDS && e != d implies !#[trigger] a.refers(e, i) by {
-                assert(a.refers(e, i) == b.refers(e, i));
-            }
-        }
-    }
-
-    /// Frees open file `i` if no descriptor but `d`, which no longer refers
-    /// to it, refers to it.
-    fn release(&mut self, d: usize, i: usize)
-        requires
-            old(self).fds@.len() == MAX_FDS,
+            old(self).counts@.len() == MAX_FDS,
             old(self).files@.len() == MAX_FDS,
-            d < MAX_FDS,
             i < MAX_FDS,
+            old(self).counts@[i as int] >= 1,
         ensures
             final(self).fds@ == old(self).fds@,
-            forall|j: int| 0 <= j < MAX_FDS && j != i ==> #[trigger] final(self).files@[j] == old(self).files@[j],
-            final(self).files@[i as int] == if old(self).only(d as int, i as int) {
-                None
+            final(self).counts@ == old(self).counts@.update(i as int, (old(self).counts@[i as int] - 1) as u64),
+            final(self).files@ == if old(self).counts@[i as int] == 1 {
+                old(self).files@.update(i as int, None)
             } else {
-                old(self).files@[i as int]
+                old(self).files@
             },
-            final(self).files@.len() == MAX_FDS,
     {
-        let mut e = 0;
-        while e < MAX_FDS
-            invariant
-                self.fds@.len() == MAX_FDS,
-                self.files@.len() == MAX_FDS,
-                d < MAX_FDS,
-                *self == *old(self),
-                forall|k: int| 0 <= k < e && k != d ==> !#[trigger] self.refers(k, i as int),
-            decreases MAX_FDS - e,
-        {
-            if e != d && self.fds[e].is_some() && self.fds[e].unwrap().file == i {
-                assert(self.refers(e as int, i as int));
-                return;
-            }
-            e += 1;
+        let c = self.counts[i];
+        self.counts.set(i, c - 1);
+        if c == 1 {
+            self.files.set(i, None);
         }
-        assert(old(self).only(d as int, i as int));
-        self.files.set(i, None);
     }
 
     /// Closes descriptor `d`, and frees its open file if no other
@@ -412,6 +498,7 @@ impl Files {
             old(self).wf(),
         ensures
             final(self).wf(),
+            same_others(*old(self), *final(self)),
             r == (d < MAX_FDS && old(self).is_open(d as int)),
             !r ==> *final(self) == *old(self),
             r ==> closed(*old(self), *final(self), d as int),
@@ -422,24 +509,25 @@ impl Files {
         };
         let d = d as usize;
         let ghost before = *self;
-        self.fds.set(d, None);
-        let ghost mid = *self;
-        self.release(d, f.file);
         proof {
-            let g = f.file as int;
-            // Only descriptor `d` changed, so the others refer as before.
-            assert forall|e: int, i: int| 0 <= e < MAX_FDS && e != d implies #[trigger] mid.refers(e, i) == before.refers(e, i)
-                && self.refers(e, i) == before.refers(e, i) by {
-                assert(mid.fds@[e] == before.fds@[e]);
+            before.lemma_last(d as int, f.file as int);
+        }
+        self.fds.set(d, None);
+        self.release(f.file);
+        proof {
+            assert forall|j: int| 0 <= j < MAX_FDS implies #[trigger] refs(self.fds@, j) + one(before.fds@[d as int], j)
+                == refs(before.fds@, j) by {
+                lemma_refs_update(before.fds@, d as int, None, j);
             }
-            Files::lemma_only_same(mid, before, d as int, g);
-            assert forall|e: int| 0 <= e < MAX_FDS && e != d && #[trigger] before.fds@[e] is Some implies self.files@[before.fds@[e].unwrap().file as int] is Some by {
-                let h = before.fds@[e].unwrap().file as int;
-                assert(before.refers(e, h) && mid.refers(e, h));
+            assert forall|e: int| 0 <= e < MAX_FDS && #[trigger] self.fds@[e] is Some implies self.fds@[e].unwrap().file < MAX_FDS
+                && self.files@[self.fds@[e].unwrap().file as int] is Some by {
+                let g = self.fds@[e].unwrap().file as int;
+                assert(before.fds@[e] == self.fds@[e]);
+                if g == f.file {
+                    // Another descriptor still refers to it.
+                    assert(before.refers(e, g));
+                }
             }
-            assert forall|i: int| 0 <= i < MAX_FDS && #[trigger] self.files@[i] is Some implies self.refers(d as int, i) || (
-            before.files@[i] is Some && !(before.refers(d as int, i) && before.only(d as int, i))) by {}
-            self.lemma_kept(before, d as int);
         }
         true
     }
@@ -453,6 +541,7 @@ impl Files {
             old(self).wf(),
         ensures
             final(self).wf(),
+            same_others(*old(self), *final(self)),
             match r {
                 Ok(n) => d < MAX_FDS && old(self).is_open(d as int) && duped(*old(self), *final(self), d as int, min as int, n as int, cloexec),
                 Err(e) => {
@@ -471,11 +560,20 @@ impl Files {
             None => return Err(EMFILE),
         };
         let ghost before = *self;
-        self.fds.set(n, Some(Fd { file: f.file, cloexec }));
+        let fd = Fd { file: f.file, cloexec };
         proof {
-            assert forall|i: int| 0 <= i < MAX_FDS && #[trigger] self.files@[i] is Some implies !(before.refers(n as int, i)
-                && before.only(n as int, i)) by {}
-            self.lemma_kept(before, n as int);
+            lemma_refs_len(before.fds@, f.file as int);
+        }
+        let c = self.counts[f.file];
+        self.counts.set(f.file, c + 1);
+        self.fds.set(n, Some(fd));
+        proof {
+            assert forall|j: int| 0 <= j < MAX_FDS implies #[trigger] refs(self.fds@, j) == refs(before.fds@, j) + one(
+                Some(fd),
+                j,
+            ) by {
+                lemma_refs_update(before.fds@, n as int, Some(fd), j);
+            }
         }
         Ok(n)
     }
@@ -490,6 +588,7 @@ impl Files {
             d != n,
         ensures
             final(self).wf(),
+            same_others(*old(self), *final(self)),
             match r {
                 Ok(()) => d < MAX_FDS && old(self).is_open(d as int) && duped_to(*old(self), *final(self), d as int, n as int, cloexec),
                 Err(e) => e == EBADF && !(d < MAX_FDS && old(self).is_open(d as int)) && *final(self) == *old(self),
@@ -500,41 +599,52 @@ impl Files {
             None => return Err(EBADF),
         };
         let ghost before = *self;
+        let fd = Fd { file: f.file, cloexec };
         let previous = self.fds[n];
-        self.fds.set(n, Some(Fd { file: f.file, cloexec }));
-        let ghost mid = *self;
-        if let Some(p) = previous {
-            if p.file != f.file {
-                self.release(n, p.file);
+        proof {
+            lemma_refs_len(before.fds@, f.file as int);
+            if let Some(p) = previous {
+                before.lemma_last(n as int, p.file as int);
             }
         }
+        let c = self.counts[f.file];
+        self.counts.set(f.file, c + 1);
+        self.fds.set(n, Some(fd));
+        let ghost mid = *self;
+        if let Some(p) = previous {
+            self.release(p.file);
+        }
         proof {
-            assert(self.fds@ == mid.fds@);
-            assert forall|e: int, i: int| 0 <= e < MAX_FDS && e != n implies #[trigger] mid.refers(e, i) == before.refers(e, i)
-                && self.refers(e, i) == before.refers(e, i) by {
-                assert(mid.fds@[e] == before.fds@[e]);
+            assert forall|j: int| 0 <= j < MAX_FDS implies #[trigger] refs(self.fds@, j) + one(previous, j) == refs(
+                before.fds@,
+                j,
+            ) + one(Some(fd), j) by {
+                lemma_refs_update(before.fds@, n as int, Some(fd), j);
             }
-            assert forall|i: int| 0 <= i < MAX_FDS implies mid.only(n as int, i) == before.only(n as int, i) by {
-                Files::lemma_only_same(mid, before, n as int, i);
-            }
-            assert(self.refers(n as int, f.file as int));
             assert(before.refers(d as int, f.file as int));
-            assert forall|i: int|
-                0 <= i < MAX_FDS implies #[trigger] self.files@[i] == if i != f.file && before.refers(n as int, i)
-                && before.only(n as int, i) {
-                None
-            } else {
-                before.files@[i]
-            } by {
-                if i != f.file && before.refers(n as int, i) {
-                    assert(previous == before.fds@[n as int]);
+            assert forall|e: int| 0 <= e < MAX_FDS && #[trigger] self.fds@[e] is Some implies self.fds@[e].unwrap().file < MAX_FDS
+                && self.files@[self.fds@[e].unwrap().file as int] is Some by {
+                let g = self.fds@[e].unwrap().file as int;
+                if e != n {
+                    assert(before.fds@[e] == self.fds@[e]);
+                    if previous matches Some(p) && g == p.file && g != f.file {
+                        assert(before.refers(e, g));
+                    }
                 }
             }
-            assert forall|e: int| 0 <= e < MAX_FDS && e != n && #[trigger] before.fds@[e] is Some implies self.files@[before.fds@[e].unwrap().file as int] is Some by {
-                let g = before.fds@[e].unwrap().file as int;
-                assert(before.refers(e, g) && mid.refers(e, g));
+            assert forall|i: int|
+                0 <= i < MAX_FDS implies #[trigger] self.file(i) == if i != f.file && before.refers(n as int, i) && before.only(
+                n as int,
+                i,
+            ) {
+                None
+            } else {
+                before.file(i)
+            } by {
+                if previous matches Some(p) && i == p.file && i != f.file {
+                    assert(mid.counts@[i] == before.counts@[i]);
+                }
             }
-            self.lemma_kept(before, n as int);
         }
         Ok(())
     }
@@ -546,20 +656,17 @@ impl Files {
             old(self).is_open(d as int),
         ensures
             final(self).wf(),
+            same_others(*old(self), *final(self)),
             cloexec_set(*old(self), *final(self), d as int, cloexec),
     {
         let ghost before = *self;
         let f = self.fds[d].unwrap();
-        self.fds.set(d, Some(Fd { file: f.file, cloexec }));
+        let fd = Fd { file: f.file, cloexec };
+        self.fds.set(d, Some(fd));
         proof {
-            assert(self.refers(d as int, f.file as int));
-            assert forall|i: int| 0 <= i < MAX_FDS && #[trigger] self.files@[i] is Some implies self.refers(d as int, i) || (
-            before.files@[i] is Some && !(before.refers(d as int, i) && before.only(d as int, i))) by {
-                if before.refers(d as int, i) {
-                    assert(self.refers(d as int, i));
-                }
+            assert forall|j: int| 0 <= j < MAX_FDS implies #[trigger] refs(self.fds@, j) == refs(before.fds@, j) by {
+                lemma_refs_update(before.fds@, d as int, Some(fd), j);
             }
-            self.lemma_kept(before, d as int);
         }
     }
 
@@ -571,23 +678,14 @@ impl Files {
             old(self).is_open(d as int),
         ensures
             final(self).wf(),
+            same_others(*old(self), *final(self)),
             file_set(*old(self), *final(self), d as int, file),
     {
-        let ghost before = *self;
         let f = self.fds[d].unwrap();
         self.files.set(f.file, Some(file));
-        proof {
-            assert forall|i: int| 0 <= i < MAX_FDS && #[trigger] self.files@[i] is Some implies exists|e: int|
-                0 <= e < MAX_FDS && #[trigger] self.refers(e, i) by {
-                if i == f.file {
-                    assert(self.refers(d as int, i));
-                } else {
-                    let e = choose|e: int| 0 <= e < MAX_FDS && #[trigger] before.refers(e, i);
-                    assert(self.refers(e, i));
-                }
-            }
-        }
     }
+
+
 }
 
 } // verus!
