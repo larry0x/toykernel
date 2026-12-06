@@ -1926,4 +1926,25 @@ mod tests {
         memory.release(&mut frames);
         assert_eq!(free_count(&mut frames), before);
     }
+
+    #[test]
+    fn mprotect_opens_exactly_the_reserved_pages_it_covers() {
+        let mut frames = FrameAllocator::new(100, 40);
+        let mut memory = Memory::new(&mut frames, 0x40_1000).unwrap();
+        let (address, _) = memory.mmap(&mut frames, 3, None).unwrap();
+        let first = address / PAGE;
+        assert!((first..first + 3).all(|v| memory.reserved(v)));
+        let fresh = memory
+            .mprotect(&mut frames, first, 2, Some(USER_DATA))
+            .unwrap();
+        assert_eq!(fresh.len(), 2);
+        assert!(!memory.reserved(first) && !memory.reserved(first + 1));
+        // The neighbour it did not cover stays reserved; without access, it
+        // stays so, and unmapped.
+        assert!(memory.reserved(first + 2));
+        let fresh = memory.mprotect(&mut frames, first + 2, 1, None).unwrap();
+        assert!(fresh.is_empty());
+        assert!(memory.reserved(first + 2));
+        assert_eq!(memory.tables().lookup(first + 2), None);
+    }
 }
