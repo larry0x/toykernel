@@ -108,6 +108,14 @@ pub open spec fn alive(pid: u32, procs: Seq<Proc>, p: u32) -> bool {
     p == pid || exists|k: int| 0 <= k < procs.len() && #[trigger] procs[k].pid == p
 }
 
+/// Whether one of `procs` is in process group `pgid`, and in session `sid`
+/// unless `None`.
+pub open spec fn in_group(procs: Seq<Proc>, pgid: u32, sid: Option<u32>) -> bool {
+    exists|k: int|
+        0 <= k < procs.len() && #[trigger] procs[k].job.pgid == pgid && (sid matches Some(s)
+            ==> procs[k].job.sid == s)
+}
+
 /// Whether one of `zombies` is a child of `parent` that `target` selects.
 pub open spec fn zombie_for(zombies: Seq<Zombie>, parent: u32, target: i32) -> bool {
     exists|k: int|
@@ -509,6 +517,32 @@ pub(in crate::core) fn first_runnable(procs: &[Proc], zombies: &[Zombie]) -> (r:
         k += 1;
     }
     None
+}
+
+/// [`in_group`], computed.
+pub(in crate::core) fn has_group(procs: &[Proc], pgid: u32, sid: Option<u32>) -> (r: bool)
+    ensures
+        r == in_group(procs@, pgid, sid),
+{
+    let mut k = 0;
+    while k < procs.len()
+        invariant
+            k <= procs@.len(),
+            forall|j: int|
+                0 <= j < k ==> !(#[trigger] procs@[j].job.pgid == pgid && (sid matches Some(s)
+                    ==> procs@[j].job.sid == s)),
+        decreases procs@.len() - k,
+    {
+        let j = procs[k].job;
+        if j.pgid == pgid && match sid {
+            Some(s) => j.sid == s,
+            None => true,
+        } {
+            return true;
+        }
+        k += 1;
+    }
+    false
 }
 
 /// The index of the process with ID `pid` among `procs`, if one has it.
