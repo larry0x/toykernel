@@ -2546,6 +2546,83 @@ pub open spec fn setpgid_spec(
     }
 }
 
+/// What `clock_gettime`, `gettimeofday`, `nanosleep`, `clock_nanosleep`,
+/// and `ppoll` do.
+#[verifier::opaque]
+pub open spec fn clock_spec(
+    a: KernelState,
+    b: KernelState,
+    number: u64,
+    args: [u64; 6],
+    actions: Seq<Action>,
+) -> bool {
+    let unchanged = b.pending() == a.pending() && b.ids() == a.ids() && b.blocked() == a.blocked()
+        && b.memory() == a.memory();
+    if number == SYS_CLOCK_GETTIME {
+        match clock_kind(args[0] & 0xffff_ffff) {
+            None => actions == seq![Action::Return((-EINVAL) as i64)] && unchanged,
+            Some(wall) => actions == seq![Action::ReadClock] && b.pending() == Pending::ClockRead {
+                wall,
+                buf: args[1],
+            },
+        }
+    } else if number == SYS_GETTIMEOFDAY {
+        let (tv, tz) = (args[0], args[1]);
+        if tv != 0 {
+            actions == seq![Action::ReadClock] && b.pending() == Pending::TodRead { tv, tz }
+        } else if tz != 0 {
+            &&& actions.len() == 1
+            &&& actions[0] matches Action::CopyToUser { address, bytes } && address == tz && bytes@
+                == Seq::new(8, |i: int| 0u8)
+            &&& b.pending() == Pending::Fill { size: 8 }
+        } else {
+            actions == seq![Action::Return(0)] && unchanged
+        }
+    } else if number == SYS_NANOSLEEP || number == SYS_CLOCK_NANOSLEEP {
+        let (clock, flags, req) = if number == SYS_NANOSLEEP {
+            (1u64, 0u64, args[0])
+        } else {
+            (args[0] & 0xffff_ffff, args[1] & 0xffff_ffff, args[2])
+        };
+        let kind = clock_kind(clock);
+        if !(kind matches Some(_)) || clock == 2 || clock == 3 || clock == 4 || clock == 5 || clock
+            == 6 {
+            // Linux sleeps on the realtime, monotonic, boot-time, and TAI
+            // clocks (and the alarm forms) only, not the raw, coarse, or
+            // thread CPU-time ones.
+            // shortcut: no sleeping on CLOCK_PROCESS_CPUTIME_ID.
+            actions == seq![Action::Return((-EINVAL) as i64)] && unchanged
+        } else if req >= USER_LIMIT {
+            actions == seq![Action::Return((-EFAULT) as i64)] && unchanged
+        } else {
+            &&& actions == seq![Action::CopyFromUser { address: req, len: 16, to: Sink::Kernel }]
+            &&& b.pending() == Pending::SleepRequest {
+                wall: kind == Some(true),
+                abs: flags & TIMER_ABSTIME != 0,
+            }
+        }
+    } else {
+        // ppoll.
+        let (fds, nfds, tsp) = (args[0], args[1] & 0xffff_ffff, args[2]);
+        // A signal mask of the wrong size, or more entries than descriptors.
+        let bad = (args[3] != 0 && args[4] != 8) || nfds > MAX_FDS;
+        if tsp != 0 {
+            if !user_range(tsp, 16) {
+                actions == seq![Action::Return((-EFAULT) as i64)] && unchanged
+            } else {
+                &&& actions == seq![
+                    Action::CopyFromUser { address: tsp, len: 16, to: Sink::Kernel },
+                ]
+                &&& b.pending() == Pending::PollTimeout { fds, nfds, bad }
+            }
+        } else if bad {
+            actions == seq![Action::Return((-EINVAL) as i64)] && unchanged
+        } else {
+            poll_fds_spec(a, b, fds, nfds, None, actions)
+        }
+    }
+}
+
 /// What `setpgid`, `setsid`, `getpgid`, and `getsid` do.
 #[verifier::opaque]
 pub open spec fn job_spec(
@@ -2721,67 +2798,9 @@ pub open spec fn syscall_spec(
     } else if number == SYS_SETPGID || number == SYS_SETSID || number == SYS_GETPGID || number
         == SYS_GETSID {
         job_spec(a, b, number, args, actions)
-    } else if number == SYS_CLOCK_GETTIME {
-        match clock_kind(args[0] & 0xffff_ffff) {
-            None => actions == seq![Action::Return((-EINVAL) as i64)] && unchanged,
-            Some(wall) => actions == seq![Action::ReadClock] && b.pending() == Pending::ClockRead {
-                wall,
-                buf: args[1],
-            },
-        }
-    } else if number == SYS_GETTIMEOFDAY {
-        let (tv, tz) = (args[0], args[1]);
-        if tv != 0 {
-            actions == seq![Action::ReadClock] && b.pending() == Pending::TodRead { tv, tz }
-        } else if tz != 0 {
-            &&& actions.len() == 1
-            &&& actions[0] matches Action::CopyToUser { address, bytes } && address == tz && bytes@
-                == Seq::new(8, |i: int| 0u8)
-            &&& b.pending() == Pending::Fill { size: 8 }
-        } else {
-            actions == seq![Action::Return(0)] && unchanged
-        }
-    } else if number == SYS_NANOSLEEP || number == SYS_CLOCK_NANOSLEEP {
-        let (clock, flags, req) = if number == SYS_NANOSLEEP {
-            (1u64, 0u64, args[0])
-        } else {
-            (args[0] & 0xffff_ffff, args[1] & 0xffff_ffff, args[2])
-        };
-        let kind = clock_kind(clock);
-        if !(kind matches Some(_)) || clock == 2 || clock == 3 || clock == 4 || clock == 5 || clock
-            == 6 {
-            // Linux sleeps on the realtime, monotonic, boot-time, and TAI
-            // clocks (and the alarm forms) only, not the raw, coarse, or
-            // thread CPU-time ones.
-            // shortcut: no sleeping on CLOCK_PROCESS_CPUTIME_ID.
-            actions == seq![Action::Return((-EINVAL) as i64)] && unchanged
-        } else if req >= USER_LIMIT {
-            actions == seq![Action::Return((-EFAULT) as i64)] && unchanged
-        } else {
-            &&& actions == seq![Action::CopyFromUser { address: req, len: 16, to: Sink::Kernel }]
-            &&& b.pending() == Pending::SleepRequest {
-                wall: kind == Some(true),
-                abs: flags & TIMER_ABSTIME != 0,
-            }
-        }
-    } else if number == SYS_PPOLL {
-        let (fds, nfds, tsp) = (args[0], args[1] & 0xffff_ffff, args[2]);
-        // A signal mask of the wrong size, or more entries than descriptors.
-        let bad = (args[3] != 0 && args[4] != 8) || nfds > MAX_FDS;
-        if tsp != 0 {
-            if !user_range(tsp, 16) {
-                actions == seq![Action::Return((-EFAULT) as i64)] && unchanged
-            } else {
-                &&& actions == seq![
-                    Action::CopyFromUser { address: tsp, len: 16, to: Sink::Kernel },
-                ]
-                &&& b.pending() == Pending::PollTimeout { fds, nfds, bad }
-            }
-        } else if bad {
-            actions == seq![Action::Return((-EINVAL) as i64)] && unchanged
-        } else {
-            poll_fds_spec(a, b, fds, nfds, None, actions)
-        }
+    } else if number == SYS_CLOCK_GETTIME || number == SYS_GETTIMEOFDAY || number == SYS_NANOSLEEP
+        || number == SYS_CLOCK_NANOSLEEP || number == SYS_PPOLL {
+        clock_spec(a, b, number, args, actions)
     } else if number == SYS_UNAME {
         let buf = args[0];
         if !user_range(buf, (UTS_FIELD * UTS_FIELDS) as u64) {
@@ -3913,59 +3932,9 @@ fn syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> (actions: Ve
     } else if number == SYS_SETPGID || number == SYS_SETSID || number == SYS_GETPGID || number
         == SYS_GETSID {
         return job_syscall(state, number, args);
-    } else if number == SYS_CLOCK_GETTIME {
-        match clock_kind_of(args[0] & 0xffff_ffff) {
-            None => actions.push(Action::Return(-EINVAL)),
-            Some(wall) => {
-                state.pending = Pending::ClockRead { wall, buf: args[1] };
-                actions.push(Action::ReadClock);
-            },
-        }
-    } else if number == SYS_GETTIMEOFDAY {
-        let (tv, tz) = (args[0], args[1]);
-        if tv != 0 {
-            state.pending = Pending::TodRead { tv, tz };
-            actions.push(Action::ReadClock);
-        } else if tz != 0 {
-            state.pending = Pending::Fill { size: 8 };
-            actions.push(Action::CopyToUser { address: tz, bytes: zeros(8) });
-        } else {
-            actions.push(Action::Return(0));
-        }
-    } else if number == SYS_PPOLL {
-        let (fds, nfds, tsp) = (args[0], args[1] & 0xffff_ffff, args[2]);
-        // shortcut: the signal mask is checked for its size, then neither
-        // copied nor applied, as no signal is delivered yet; step 7c applies
-        // it while the call waits.
-        let bad = (args[3] != 0 && args[4] != 8) || nfds > MAX_FDS as u64;
-        if tsp != 0 {
-            if tsp > USER_LIMIT - 16 {
-                actions.push(Action::Return(-EFAULT));
-            } else {
-                state.pending = Pending::PollTimeout { fds, nfds, bad };
-                actions.push(Action::CopyFromUser { address: tsp, len: 16, to: Sink::Kernel });
-            }
-        } else if bad {
-            actions.push(Action::Return(-EINVAL));
-        } else {
-            return poll_fds(state, fds, nfds, None);
-        }
-    } else if number == SYS_NANOSLEEP || number == SYS_CLOCK_NANOSLEEP {
-        let (clock, flags, req) = if number == SYS_NANOSLEEP {
-            (1u64, 0u64, args[0])
-        } else {
-            (args[0] & 0xffff_ffff, args[1] & 0xffff_ffff, args[2])
-        };
-        let kind = clock_kind_of(clock);
-        if kind.is_none() || clock == 2 || clock == 3 || clock == 4 || clock == 5 || clock == 6 {
-            actions.push(Action::Return(-EINVAL));
-        } else if req >= USER_LIMIT {
-            actions.push(Action::Return(-EFAULT));
-        } else {
-            let wall = matches!(kind, Some(true));
-            state.pending = Pending::SleepRequest { wall, abs: flags & TIMER_ABSTIME != 0 };
-            actions.push(Action::CopyFromUser { address: req, len: 16, to: Sink::Kernel });
-        }
+    } else if number == SYS_CLOCK_GETTIME || number == SYS_GETTIMEOFDAY || number == SYS_NANOSLEEP
+        || number == SYS_CLOCK_NANOSLEEP || number == SYS_PPOLL {
+        return clock_syscall(state, number, args);
     } else if number == SYS_UNAME {
         let buf = args[0];
         let size = (UTS_FIELD * UTS_FIELDS) as u64;
@@ -4285,6 +4254,79 @@ fn syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> (actions: Ve
     }
     proof {
         assert(actions@ =~= actions@);
+    }
+    actions
+}
+
+/// `clock_gettime`, `gettimeofday`, `nanosleep`, `clock_nanosleep`, and
+/// `ppoll`, as [`clock_spec`] says.
+fn clock_syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> (actions: Vec<Action>)
+    requires
+        old(state).wf(),
+        number == SYS_CLOCK_GETTIME || number == SYS_GETTIMEOFDAY || number == SYS_NANOSLEEP
+            || number == SYS_CLOCK_NANOSLEEP || number == SYS_PPOLL,
+    ensures
+        final(state).wf(),
+        same_tree(*old(state), *final(state)),
+        final(state).tty() == old(state).tty(),
+        final(state).files() == old(state).files(),
+        clock_spec(*old(state), *final(state), number, args, actions@),
+{
+    reveal(clock_spec);
+    let mut actions = Vec::new();
+    if number == SYS_CLOCK_GETTIME {
+        match clock_kind_of(args[0] & 0xffff_ffff) {
+            None => actions.push(Action::Return(-EINVAL)),
+            Some(wall) => {
+                state.pending = Pending::ClockRead { wall, buf: args[1] };
+                actions.push(Action::ReadClock);
+            },
+        }
+    } else if number == SYS_GETTIMEOFDAY {
+        let (tv, tz) = (args[0], args[1]);
+        if tv != 0 {
+            state.pending = Pending::TodRead { tv, tz };
+            actions.push(Action::ReadClock);
+        } else if tz != 0 {
+            state.pending = Pending::Fill { size: 8 };
+            actions.push(Action::CopyToUser { address: tz, bytes: zeros(8) });
+        } else {
+            actions.push(Action::Return(0));
+        }
+    } else if number == SYS_PPOLL {
+        let (fds, nfds, tsp) = (args[0], args[1] & 0xffff_ffff, args[2]);
+        // shortcut: the signal mask is checked for its size, then neither
+        // copied nor applied, as no signal is delivered yet; step 7c applies
+        // it while the call waits.
+        let bad = (args[3] != 0 && args[4] != 8) || nfds > MAX_FDS as u64;
+        if tsp != 0 {
+            if tsp > USER_LIMIT - 16 {
+                actions.push(Action::Return(-EFAULT));
+            } else {
+                state.pending = Pending::PollTimeout { fds, nfds, bad };
+                actions.push(Action::CopyFromUser { address: tsp, len: 16, to: Sink::Kernel });
+            }
+        } else if bad {
+            actions.push(Action::Return(-EINVAL));
+        } else {
+            return poll_fds(state, fds, nfds, None);
+        }
+    } else if number == SYS_NANOSLEEP || number == SYS_CLOCK_NANOSLEEP {
+        let (clock, flags, req) = if number == SYS_NANOSLEEP {
+            (1u64, 0u64, args[0])
+        } else {
+            (args[0] & 0xffff_ffff, args[1] & 0xffff_ffff, args[2])
+        };
+        let kind = clock_kind_of(clock);
+        if kind.is_none() || clock == 2 || clock == 3 || clock == 4 || clock == 5 || clock == 6 {
+            actions.push(Action::Return(-EINVAL));
+        } else if req >= USER_LIMIT {
+            actions.push(Action::Return(-EFAULT));
+        } else {
+            let wall = matches!(kind, Some(true));
+            state.pending = Pending::SleepRequest { wall, abs: flags & TIMER_ABSTIME != 0 };
+            actions.push(Action::CopyFromUser { address: req, len: 16, to: Sink::Kernel });
+        }
     }
     actions
 }
