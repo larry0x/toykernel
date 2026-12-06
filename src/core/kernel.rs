@@ -9375,6 +9375,7 @@ proof fn lemma_total_split(segments: Seq<(u64, u64)>, from: int, to: int)
 
 /// Once segment `next` of a `writev` that had written `done` bytes is
 /// written, making `written`, what is left fits as it did.
+#[verifier::spinoff_prover]
 proof fn lemma_writev_next(segments: Seq<(u64, u64)>, next: int, done: u64, written: u64)
     requires
         writev_ok(segments, next, done),
@@ -9440,6 +9441,7 @@ pub open spec fn segments_ok(segments: Seq<(u64, u64)>) -> bool {
 
 /// Appends the segment of `len` bytes at `base` to `segments`, unless it is
 /// empty.
+#[verifier::spinoff_prover]
 fn add_segment(segments: &mut Vec<(u64, u64)>, base: u64, len: u64)
     requires
         segments_ok(old(segments)@),
@@ -9472,6 +9474,9 @@ fn add_segment(segments: &mut Vec<(u64, u64)>, base: u64, len: u64)
         ) && segments@[k].1 > 0 by {
             if k < before.len() {
                 assert(segments@[k] == before[k]);
+                assert(user_range(before[k].0, before[k].1) && before[k].1 > 0);
+            } else {
+                assert(segments@[k] == (base, len));
             }
         }
         assert(segments_ok(segments@));
@@ -9482,6 +9487,7 @@ fn add_segment(segments: &mut Vec<(u64, u64)>, base: u64, len: u64)
 /// negative length is EINVAL; the first segment outside user space is
 /// EFAULT, and a later one ends the list; the total is cut to
 /// `MAX_RW_COUNT`; empty segments are skipped.
+#[verifier::spinoff_prover]
 fn start_writev(state: &mut KernelState, bytes: &[u8], count: u64) -> (actions: Vec<Action>)
     requires
         old(state).wf(),
