@@ -8929,6 +8929,53 @@ fn slice_prefix(bytes: &[u8], n: usize) -> (r: Vec<u8>)
     r
 }
 
+/// The nanoseconds of the `struct timespec` at the start of `bytes`, as
+/// [`timespec_ns`] says.
+fn timespec_of(bytes: &[u8]) -> (r: Option<u64>)
+    requires
+        bytes@.len() >= 16,
+    ensures
+        r == timespec_ns(le_value(bytes@.subrange(0, 8)), le_value(bytes@.subrange(8, 16))),
+{
+    let sec = read_u64(bytes, 0);
+    let nsec = read_u64(bytes, 8);
+    if sec > i64::MAX as u64 || nsec >= NSEC_PER_SEC {
+        return None;
+    }
+    // The nanoseconds, held at u64::MAX: `q` seconds is the most that
+    // fits with `nsec` more.
+
+    let q = (u64::MAX - nsec) / NSEC_PER_SEC;
+    let ns = if sec > q {
+        proof {
+            assert(sec as int * NSEC_PER_SEC >= (q + 1) * NSEC_PER_SEC) by (nonlinear_arith)
+                requires
+                    sec >= q + 1,
+            ;
+            assert((q + 1) * NSEC_PER_SEC > u64::MAX - nsec) by (nonlinear_arith)
+                requires
+                    q as int == (u64::MAX - nsec) as int / NSEC_PER_SEC as int,
+                    nsec < NSEC_PER_SEC,
+            ;
+        }
+        u64::MAX
+    } else {
+        proof {
+            assert(sec as int * NSEC_PER_SEC <= q * NSEC_PER_SEC) by (nonlinear_arith)
+                requires
+                    sec <= q,
+            ;
+            assert(q * NSEC_PER_SEC <= u64::MAX - nsec) by (nonlinear_arith)
+                requires
+                    q as int == (u64::MAX - nsec) as int / NSEC_PER_SEC as int,
+                    nsec < NSEC_PER_SEC,
+            ;
+        }
+        sec * NSEC_PER_SEC + nsec
+    };
+    Some(ns)
+}
+
 fn copied_in(state: &mut KernelState, bytes: &[u8]) -> (actions: Vec<Action>)
     requires
         old(state).wf(),
@@ -8972,45 +9019,13 @@ fn copied_in(state: &mut KernelState, bytes: &[u8]) -> (actions: Vec<Action>)
             actions.push(Action::Return(-EFAULT));
             return actions;
         }
-        let sec = read_u64(bytes, 0);
-        let nsec = read_u64(bytes, 8);
-        if sec > i64::MAX as u64 || nsec >= NSEC_PER_SEC {
-            actions.push(Action::Return(-EINVAL));
-            return actions;
+        match timespec_of(bytes) {
+            None => actions.push(Action::Return(-EINVAL)),
+            Some(ns) => {
+                state.pending = Pending::SleepClock { ns, wall, abs };
+                actions.push(Action::ReadClock);
+            },
         }
-        // The nanoseconds, held at u64::MAX: `q` seconds is the most that
-        // fits with `nsec` more.
-
-        let q = (u64::MAX - nsec) / NSEC_PER_SEC;
-        let ns = if sec > q {
-            proof {
-                assert(sec as int * NSEC_PER_SEC >= (q + 1) * NSEC_PER_SEC) by (nonlinear_arith)
-                    requires
-                        sec >= q + 1,
-                ;
-                assert((q + 1) * NSEC_PER_SEC > u64::MAX - nsec) by (nonlinear_arith)
-                    requires
-                        q as int == (u64::MAX - nsec) as int / NSEC_PER_SEC as int,
-                        nsec < NSEC_PER_SEC,
-                ;
-            }
-            u64::MAX
-        } else {
-            proof {
-                assert(sec as int * NSEC_PER_SEC <= q * NSEC_PER_SEC) by (nonlinear_arith)
-                    requires
-                        sec <= q,
-                ;
-                assert(q * NSEC_PER_SEC <= u64::MAX - nsec) by (nonlinear_arith)
-                    requires
-                        q as int == (u64::MAX - nsec) as int / NSEC_PER_SEC as int,
-                        nsec < NSEC_PER_SEC,
-                ;
-            }
-            sec * NSEC_PER_SEC + nsec
-        };
-        state.pending = Pending::SleepClock { ns, wall, abs };
-        actions.push(Action::ReadClock);
         return actions;
     }
     if let Pending::TermiosIn { flush } = state.pending {
