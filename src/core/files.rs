@@ -236,6 +236,30 @@ impl Fds {
     pub closed spec fn wf(&self) -> bool {
         self.fds@.len() == MAX_FDS
     }
+
+    /// No open file has more references than there are descriptors.
+    pub proof fn lemma_bound(&self, i: int)
+        requires
+            self.wf(),
+        ensures
+            self.held(i) <= MAX_FDS,
+    {
+        lemma_refs_len(self.fds@, i);
+    }
+
+    /// The open file an open descriptor refers to has a reference.
+    pub proof fn lemma_held(&self, d: int)
+        requires
+            self.wf(),
+            0 <= d < MAX_FDS,
+            self.fd(d) is Some,
+        ensures
+            self.held(self.fd(d).unwrap().file as int) >= 1,
+    {
+        let i = self.fd(d).unwrap().file as int;
+        lemma_refs_none(self.fds@, i);
+        assert(refers_to(self.fds@[d], i));
+    }
 }
 
 impl Files {
@@ -761,6 +785,62 @@ impl Files {
         self.files.set(f.file, Some(file));
     }
 
+    /// No open file has more references from the running process than
+    /// there are descriptors.
+    pub proof fn lemma_bound(&self, i: int)
+        requires
+            self.wf(),
+        ensures
+            self.held(i) <= MAX_FDS,
+    {
+        lemma_refs_len(self.fds@, i);
+    }
+
+    /// An open descriptor refers to an open file.
+    pub proof fn lemma_fd_open(&self, d: int)
+        requires
+            self.wf(),
+            0 <= d < MAX_FDS,
+            self.fd(d) is Some,
+        ensures
+            self.fd(d).unwrap().file < MAX_FDS,
+            self.file(self.fd(d).unwrap().file as int) is Some,
+    {
+    }
+
+    /// An open file other processes refer to is open.
+    pub proof fn lemma_shared_open(&self, i: int)
+        requires
+            self.wf(),
+            0 <= i < MAX_FDS,
+            self.others(i) > 0,
+        ensures
+            self.file(i) is Some,
+    {
+    }
+
+    /// Whether no descriptor of the running process is open.
+    pub open spec fn none_open(&self) -> bool {
+        forall|d: int| 0 <= d < MAX_FDS ==> !#[trigger] self.is_open(d)
+    }
+
+    /// With no descriptor open, the running process refers to no open file.
+    pub proof fn lemma_none_held(&self, i: int)
+        requires
+            self.wf(),
+            self.none_open(),
+        ensures
+            self.held(i) == 0,
+    {
+        assert forall|k: int| 0 <= k < self.fds@.len() implies !#[trigger] refers_to(
+            self.fds@[k],
+            i,
+        ) by {
+            assert(!self.is_open(k));
+        }
+        lemma_refs_none(self.fds@, i);
+    }
+
     /// A copy of the running process's descriptors, for a child it forks:
     /// they refer to the same open files, which count the copy's references
     /// as other processes'.
@@ -772,9 +852,8 @@ impl Files {
         ensures
             final(self).wf(),
             r.wf(),
-            forall|d: int|
-                0 <= d < MAX_FDS ==> #[trigger] final(self).fd(d) == old(self).fd(d) && r.fd(d)
-                    == old(self).fd(d),
+            forall|d: int| 0 <= d < MAX_FDS ==> #[trigger] final(self).fd(d) == old(self).fd(d),
+            forall|d: int| 0 <= d < MAX_FDS ==> #[trigger] r.fd(d) == old(self).fd(d),
             forall|i: int| 0 <= i < MAX_FDS ==> #[trigger] final(self).file(i) == old(self).file(i),
             forall|i: int|
                 0 <= i < MAX_FDS ==> #[trigger] final(self).others(i) == old(self).others(i) + old(
@@ -856,10 +935,8 @@ impl Files {
         ensures
             final(self).wf(),
             r.wf(),
-            forall|d: int|
-                0 <= d < MAX_FDS ==> #[trigger] final(self).fd(d) == fds.fd(d) && r.fd(d) == old(
-                    self,
-                ).fd(d),
+            forall|d: int| 0 <= d < MAX_FDS ==> #[trigger] final(self).fd(d) == fds.fd(d),
+            forall|d: int| 0 <= d < MAX_FDS ==> #[trigger] r.fd(d) == old(self).fd(d),
             forall|i: int| 0 <= i < MAX_FDS ==> #[trigger] final(self).file(i) == old(self).file(i),
             forall|i: int|
                 0 <= i < MAX_FDS ==> #[trigger] final(self).others(i) == old(self).others(i) + old(
