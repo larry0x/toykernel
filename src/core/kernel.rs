@@ -252,6 +252,9 @@ pub enum Event {
     /// The time, after an [`Action::ReadClock`] or [`Action::SleepUntil`]:
     /// nanoseconds since boot, and since 1970, as the clocks keep them.
     Time { monotonic: u64, realtime: u64 },
+    /// The timer interrupted user code: a tick of the running process's
+    /// time slice.
+    Tick,
 }
 
 /// Where the bytes of an [`Action::CopyFromUser`] go: back to the core,
@@ -467,6 +470,8 @@ pub struct KernelState {
     exec: ExecCopy,
     /// The running process's signal actions.
     sigactions: SigActions,
+    /// The ticks of its time slice the running process has used.
+    ticks: u64,
 }
 
 /// What an `execve` in progress has: its file and the path it was given,
@@ -961,6 +966,7 @@ impl KernelState {
     closed spec fn base_wf(&self) -> bool {
         &&& self.memory.wf()
         &&& self.memory.fits(self.frames)
+        &&& self.ticks < QUANTUM
         &&& self.segments@.len() <= UIO_MAXIOV
         &&& self.pending matches Pending::Write { address, asked, done } ==> asked <= MAX_RW_COUNT
             && done < asked && user_range(address, asked)
@@ -1071,6 +1077,16 @@ impl KernelState {
         self.sigactions@
     }
 
+    /// The ticks of its time slice the running process has used.
+    pub closed spec fn ticks(&self) -> u64 {
+        self.ticks
+    }
+
+    /// This state, with `ticks` used of the running process's time slice.
+    pub closed spec fn with_ticks(self, ticks: u64) -> KernelState {
+        KernelState { ticks, ..self }
+    }
+
     /// The file of the `execve` in progress.
     pub closed spec fn exec_file(&self) -> int {
         self.exec.ino as int
@@ -1140,6 +1156,7 @@ impl KernelState {
             next_pid: INIT + 1,
             kernel: Ghost(memory.others(frames)),
             sigactions: [SIG_DFL;64],
+            ticks: 0,
             exec: ExecCopy {
                 ino: 0,
                 path: Vec::new(),
@@ -1299,6 +1316,7 @@ pub open spec fn same_running(a: KernelState, b: KernelState) -> bool {
     &&& b.procs() == a.procs()
     &&& b.next_pid() == a.next_pid()
     &&& b.sigactions() == a.sigactions()
+    &&& b.ticks() == a.ticks()
 }
 
 /// Whether `b` runs process `p`: its IDs, memory, descriptors, and
@@ -1395,7 +1413,7 @@ pub open spec fn wait4_spec(
     } else if options & WNOHANG != 0 {
         actions == seq![Action::Return(0)] && b == a
     } else {
-        block_spec(a, b, WaitFor { target, status, rusage }, actions)
+        block_spec(a, b, Some(WaitFor { target, status, rusage }), actions)
     }
 }
 
@@ -1405,7 +1423,7 @@ pub open spec fn wait4_spec(
 pub open spec fn block_spec(
     a: KernelState,
     b: KernelState,
-    w: WaitFor,
+    w: Option<WaitFor>,
     actions: Seq<Action>,
 ) -> bool {
     if forall|k: int|
@@ -1415,7 +1433,7 @@ pub open spec fn block_spec(
         exists|k: int| #[trigger]
             procs::chosen(a.procs(), a.zombies(), k) && runs(b, a.procs()[k]) && b.procs().len()
                 == a.procs().len() && b.procs().drop_last() == a.procs().remove(k)
-                && b.procs().last().pid == a.pid() && b.procs().last().wait == Some(w)
+                && b.procs().last().pid == a.pid() && b.procs().last().wait == w
                 && b.procs().last().memory == a.memory() && b.next_pid() == a.next_pid()
                 && actions.len() >= 1 && actions[0] == Action::Switch {
                 pid: a.procs()[k].pid,
@@ -1468,6 +1486,37 @@ pub open spec fn exec_action(a: SigAction) -> SigAction {
         flags: 0,
         restorer: 0,
         mask: 0,
+    }
+}
+
+/// The ticks of a time slice.
+pub const QUANTUM: u64 = 2;
+
+/// A tick of the timer: the running process uses a tick of its time slice;
+/// once it has used [`QUANTUM`] ticks, the first process that may run runs,
+/// and the running one goes to the end of the processes, as one that may
+/// run. The step is [`procs::fair`]: every other process that may run still
+/// may, with fewer before it that may. A tick while a syscall waits on the
+/// HAL changes nothing.
+pub open spec fn tick_spec(a: KernelState, b: KernelState, actions: Seq<Action>) -> bool {
+    if a.pending() != Pending::Nothing {
+        actions.len() == 0 && b == a
+    } else if a.ticks() + 1 < QUANTUM {
+        actions.len() == 0 && b == a.with_ticks((a.ticks() + 1) as u64)
+    } else if forall|k: int|
+        0 <= k < a.procs().len() ==> !procs::runnable(#[trigger] a.procs()[k], a.zombies()) {
+        actions.len() == 0 && b == a.with_ticks(0)
+    } else {
+        &&& block_spec(a, b, None, actions)
+        &&& b.ticks() == 0
+        &&& exists|k: int| #[trigger]
+            procs::chosen(a.procs(), a.zombies(), k) && procs::fair(
+                a.procs(),
+                a.zombies(),
+                k,
+                b.procs(),
+                b.zombies(),
+            )
     }
 }
 
@@ -3148,6 +3197,7 @@ pub open spec fn changes_files(a: KernelState, event: Event) -> bool {
     match event {
         Event::Input { .. } => false,
         Event::Time { .. } => false,
+        Event::Tick => true,
         Event::Syscall { number, .. } => number == SYS_CLOSE || number == SYS_DUP || number
             == SYS_DUP3 || number == SYS_FCNTL || number == SYS_LSEEK || number == SYS_CLONE
             || switches(number),
@@ -3183,7 +3233,7 @@ pub open spec fn changes_tty(a: KernelState, event: Event) -> bool {
 /// directory: a `chdir` whose path arrives.
 pub open spec fn changes_cwd(a: KernelState, event: Event) -> bool {
     (event is CopiedIn && a.pending() matches Pending::PathFor { call: PathCall::Chdir, .. }) || (
-    event matches Event::Syscall { number, .. } && switches(number))
+    event matches Event::Syscall { number, .. } && switches(number)) || event is Tick
 }
 
 /// Carries out `event`. Every event leads somewhere: the function is total
@@ -3220,6 +3270,7 @@ pub fn step(state: &mut KernelState, event: Event) -> (actions: Vec<Action>)
                 realtime,
                 actions@,
             ),
+            Event::Tick => tick_spec(*old(state), *final(state), actions@),
         },
 {
     match event {
@@ -3228,6 +3279,7 @@ pub fn step(state: &mut KernelState, event: Event) -> (actions: Vec<Action>)
         Event::CopiedIn { bytes } => copied_in(state, bytes.as_slice()),
         Event::Input { bytes } => input(state, bytes.as_slice()),
         Event::Time { monotonic, realtime } => time(state, monotonic, realtime),
+        Event::Tick => tick(state),
     }
 }
 
@@ -5729,7 +5781,7 @@ fn resume(state: &mut KernelState, wait: Option<WaitFor>) -> (actions: Vec<Actio
 
 /// Blocks the running process in `wait4` on `w`, and runs the first process
 /// that may run; with none, halts.
-fn block(state: &mut KernelState, w: WaitFor) -> (actions: Vec<Action>)
+fn block(state: &mut KernelState, w: Option<WaitFor>) -> (actions: Vec<Action>)
     requires
         old(state).wf(),
     ensures
@@ -5737,6 +5789,11 @@ fn block(state: &mut KernelState, w: WaitFor) -> (actions: Vec<Action>)
         same_fs(*old(state), *final(state)),
         final(state).tty() == old(state).tty(),
         block_spec(*old(state), *final(state), w, actions@),
+        !(forall|k: int|
+            0 <= k < old(state).procs().len() ==> !procs::runnable(
+                #[trigger] old(state).procs()[k],
+                old(state).zombies(),
+            )) ==> final(state).ticks() == 0,
 {
     let k = match procs::first_runnable(state.procs.as_slice(), state.zombies.as_slice()) {
         Some(k) => k,
@@ -5771,7 +5828,7 @@ fn block(state: &mut KernelState, w: WaitFor) -> (actions: Vec<Action>)
     let out = Proc {
         pid: state.pid,
         ppid: state.ppid,
-        wait: Some(w),
+        wait: w,
         uid: state.uid,
         euid: state.euid,
         gid: state.gid,
@@ -5793,6 +5850,7 @@ fn block(state: &mut KernelState, w: WaitFor) -> (actions: Vec<Action>)
     state.blocked = blocked;
     state.cwd = cwd;
     state.sigactions = sigactions;
+    state.ticks = 0;
     state.pending = Pending::Nothing;
     state.segments = Vec::new();
     proof {
@@ -5832,7 +5890,7 @@ fn block(state: &mut KernelState, w: WaitFor) -> (actions: Vec<Action>)
         assert(procs::chosen(a.procs(), a.zombies(), k as int) && runs(*state, a.procs()[k as int])
             && state.procs().len() == a.procs().len() && state.procs().drop_last()
             == a.procs().remove(k as int) && state.procs().last().pid == a.pid()
-            && state.procs().last().wait == Some(w) && state.procs().last().memory == a.memory()
+            && state.procs().last().wait == w && state.procs().last().memory == a.memory()
             && state.next_pid() == a.next_pid() && actions@.len() >= 1 && actions@[0]
             == Action::Switch { pid: a.procs()[k as int].pid, save: true } && resumed(
             a.zombies(),
@@ -5872,7 +5930,7 @@ fn wait4(state: &mut KernelState, args: [u64; 6]) -> (actions: Vec<Action>)
         actions.push(Action::Return(0));
         return actions;
     }
-    block(state, WaitFor { target, status, rusage })
+    block(state, Some(WaitFor { target, status, rusage }))
 }
 
 /// Ends the running process, which is not init, with `code`: it becomes a
@@ -5954,6 +6012,7 @@ fn exit_process(state: &mut KernelState, code: u8) -> (actions: Vec<Action>)
     state.blocked = blocked;
     state.cwd = cwd;
     state.sigactions = sigactions;
+    state.ticks = 0;
     state.pending = Pending::Nothing;
     state.segments = Vec::new();
     proof {
@@ -7266,6 +7325,110 @@ fn sync_code(memory: &Memory, first: u64, count: u64, actions: &mut Vec<Action>)
             assert(actions@[i] == start[i]);
         }
     }
+}
+
+/// A tick of the timer.
+fn tick(state: &mut KernelState) -> (actions: Vec<Action>)
+    requires
+        old(state).wf(),
+    ensures
+        final(state).wf(),
+        same_fs(*old(state), *final(state)),
+        final(state).tty() == old(state).tty(),
+        tick_spec(*old(state), *final(state), actions@),
+{
+    if !matches!(state.pending, Pending::Nothing) {
+        return Vec::new();
+    }
+    if state.ticks + 1 < QUANTUM {
+        state.ticks += 1;
+        return Vec::new();
+    }
+    if procs::first_runnable(state.procs.as_slice(), state.zombies.as_slice()).is_none() {
+        state.ticks = 0;
+        return Vec::new();
+    }
+    let ghost a = *state;
+    let actions = block(state, None);
+    proof {
+        reveal(ids_ok);
+        let k = choose|k: int| #[trigger]
+            procs::chosen(a.procs(), a.zombies(), k) && runs(*state, a.procs()[k])
+                && state.procs().len() == a.procs().len() && state.procs().drop_last()
+                == a.procs().remove(k) && state.procs().last().pid == a.pid()
+                && state.procs().last().wait == None::<WaitFor> && state.procs().last().memory
+                == a.memory() && state.next_pid() == a.next_pid() && actions@.len() >= 1
+                && actions@[0] == Action::Switch { pid: a.procs()[k].pid, save: true } && resumed(
+                a.zombies(),
+                a.procs()[k].pid,
+                a.procs()[k].wait,
+                *state,
+                actions@.drop_first(),
+            );
+        let out = state.procs().last();
+        assert(state.procs() =~= a.procs().remove(k).push(out));
+        let (za, zb) = (a.zombies(), state.zombies());
+        // Collecting a zombie of the process that runs lets no other run
+        // that could not, nor stops one that could.
+        assert forall|p: Proc| #[trigger] procs::runnable(p, zb) implies procs::runnable(p, za) by {
+            if let Some(w) = a.procs()[k].wait {
+                let j = choose|j: int| #[trigger]
+                    procs::first_zombie(za, a.procs()[k].pid, w.target, j) && zb == za.remove(j)
+                        && collected(
+                        za[j],
+                        w.status,
+                        w.rusage,
+                        state.pending(),
+                        actions@.drop_first(),
+                    );
+                if let Some(pw) = p.wait {
+                    let l = choose|l: int|
+                        0 <= l < zb.len() && #[trigger] zb[l].ppid == p.pid && procs::selects(
+                            pw.target,
+                            zb[l].pid,
+                        );
+                    let o = if l < j {
+                        l
+                    } else {
+                        l + 1
+                    };
+                    assert(za[o] == zb[l]);
+                }
+            }
+        }
+        assert forall|i: int|
+            0 <= i < a.procs().len() && i != k && #[trigger] procs::runnable(
+                a.procs()[i],
+                za,
+            ) implies procs::runnable(a.procs()[i], zb) by {
+            if let Some(w) = a.procs()[k].wait {
+                let j = choose|j: int| #[trigger]
+                    procs::first_zombie(za, a.procs()[k].pid, w.target, j) && zb == za.remove(j)
+                        && collected(
+                        za[j],
+                        w.status,
+                        w.rusage,
+                        state.pending(),
+                        actions@.drop_first(),
+                    );
+                if let Some(pw) = a.procs()[i].wait {
+                    let l = choose|l: int|
+                        0 <= l < za.len() && #[trigger] za[l].ppid == a.procs()[i].pid
+                            && procs::selects(pw.target, za[l].pid);
+                    assert(a.procs()[i].pid != a.procs()[k].pid);
+                    assert(l != j);
+                    let o = if l < j {
+                        l
+                    } else {
+                        l - 1
+                    };
+                    assert(zb[o] == za[l]);
+                }
+            }
+        }
+        procs::lemma_fair(a.procs(), za, k, out, zb);
+    }
+    actions
 }
 
 fn memory_syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> (actions: Vec<Action>)
@@ -11418,6 +11581,69 @@ mod tests {
                 Action::SyncTables,
                 Action::Return(0)
             ]
+        );
+    }
+
+    /// Two ticks: a time slice.
+    fn slice(state: &mut KernelState) -> Vec<Action> {
+        assert_eq!(step(state, Event::Tick), []);
+        step(state, Event::Tick)
+    }
+
+    #[test]
+    fn a_tick_waits_for_the_slice_and_another_process() {
+        let mut state = state();
+        // Alone, the process runs on, its slice restarting.
+        assert_eq!(slice(&mut state), []);
+        assert_eq!(state.ticks, 0);
+        // A tick while a syscall waits on the HAL changes nothing.
+        syscall(&mut state, SYS_RT_SIGACTION, [2, 0x1000, 0, 8, 0, 0]);
+        assert_eq!(step(&mut state, Event::Tick), []);
+        assert_eq!(state.ticks, 0);
+        assert!(matches!(state.pending, Pending::SigactionNew { .. }));
+    }
+
+    #[test]
+    fn processes_take_turns_round_robin() {
+        let mut state = state_with(FrameAllocator::new(0x80000, 64));
+        let first = fork(&mut state);
+        let second = fork(&mut state);
+        for next in [first, second, 1, first] {
+            assert_eq!(
+                slice(&mut state),
+                [Action::Switch {
+                    pid: next,
+                    save: true
+                }]
+            );
+            assert_eq!(state.pid, next);
+            // The process that ran waits at the end, ready to run.
+            assert!(state.procs.last().unwrap().wait.is_none());
+        }
+    }
+
+    #[test]
+    fn a_tick_skips_a_process_blocked_in_wait4() {
+        let mut state = state_with(FrameAllocator::new(0x80000, 64));
+        let first = fork(&mut state);
+        let second = fork(&mut state);
+        // Init waits for the second child; the first runs.
+        syscall(&mut state, SYS_WAIT4, [second as u64, 0, 0, 0, 0, 0]);
+        assert_eq!(state.pid, first);
+        assert_eq!(
+            slice(&mut state),
+            [Action::Switch {
+                pid: second,
+                save: true
+            }]
+        );
+        // Init still waits: the first child runs again.
+        assert_eq!(
+            slice(&mut state),
+            [Action::Switch {
+                pid: first,
+                save: true
+            }]
         );
     }
 
