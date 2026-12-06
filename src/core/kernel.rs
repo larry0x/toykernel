@@ -22,7 +22,7 @@ use super::{
     paging::{Flags, Mapping, PageTables, VPN_LIMIT},
     perm::Creds,
     procs::{
-        self, INIT, MAX_PROCS, Proc, SIG_DFL, SIG_IGN, SigAction, SigActions, WaitFor, Zombie,
+        self, INIT, Job, MAX_PROCS, Proc, SIG_DFL, SIG_IGN, SigAction, SigActions, WaitFor, Zombie,
     },
     tty::{self, TERMIOS_SIZE, Tty, WINSIZE_SIZE},
 };
@@ -129,6 +129,16 @@ pub const POLLWRNORM: u16 = 0x100;
 pub const SYS_GETPID: u64 = 172;
 
 pub const SYS_GETPPID: u64 = 173;
+
+pub const SYS_SETPGID: u64 = 154;
+
+pub const SYS_GETPGID: u64 = 155;
+
+pub const SYS_GETSID: u64 = 156;
+
+pub const SYS_SETSID: u64 = 157;
+
+pub const ESRCH: i64 = 3;
 
 pub const SYS_GETTID: u64 = 178;
 
@@ -506,6 +516,8 @@ pub struct KernelState {
     exec: ExecCopy,
     /// The running process's signal actions.
     sigactions: SigActions,
+    /// The running process's process group and session.
+    job: Job,
     /// The ticks of its time slice the running process has used.
     ticks: u64,
 }
@@ -1128,6 +1140,11 @@ impl KernelState {
         self.sigactions@
     }
 
+    /// The running process's process group and session.
+    pub closed spec fn job(&self) -> Job {
+        self.job
+    }
+
     /// The ticks of its time slice the running process has used.
     pub closed spec fn ticks(&self) -> u64 {
         self.ticks
@@ -1208,6 +1225,8 @@ impl KernelState {
             next_pid: INIT + 1,
             kernel: Ghost(memory.others(frames)),
             sigactions: [SIG_DFL;64],
+            // As Linux starts init: in process group 0 and session 0.
+            job: Job { pgid: 0, sid: 0, execed: false },
             ticks: 0,
             exec: ExecCopy {
                 ino: 0,
@@ -1298,6 +1317,7 @@ pub open spec fn clone_spec(
         &&& (child.uid, child.euid, child.gid, child.egid) == a.ids()
         &&& child.blocked == a.blocked() && child.cwd == a.cwd()
         &&& child.sigactions@ == a.sigactions() && b.sigactions() == a.sigactions()
+        &&& child.job == (Job { execed: false, ..a.job() }) && b.job() == a.job()
         &&& forall|v: u64|
             v < VPN_LIMIT ==> (#[trigger] child.memory.translate(v) is Some
                 <==> a.memory().translate(v) is Some)
@@ -1368,6 +1388,7 @@ pub open spec fn same_running(a: KernelState, b: KernelState) -> bool {
     &&& b.procs() == a.procs()
     &&& b.next_pid() == a.next_pid()
     &&& b.sigactions() == a.sigactions()
+    &&& b.job() == a.job()
     &&& b.ticks() == a.ticks()
 }
 
@@ -1381,6 +1402,7 @@ pub open spec fn runs(b: KernelState, p: Proc) -> bool {
     &&& b.memory() == p.memory
     &&& b.cwd() == p.cwd
     &&& b.sigactions() == p.sigactions@
+    &&& b.job() == p.job
     &&& forall|d: int| 0 <= d < MAX_FDS ==> #[trigger] b.files().fd(d) == p.fds.fd(d)
 }
 
@@ -2449,6 +2471,15 @@ pub open spec fn poll_fds_spec(
     }
 }
 
+/// What `getpgid`, or else `getsid`, returns of `job`.
+pub open spec fn job_id(number: u64, job: Job) -> i64 {
+    if number == SYS_GETPGID {
+        job.pgid as i64
+    } else {
+        job.sid as i64
+    }
+}
+
 /// What a syscall does when no copy is pending, as Linux defines it.
 pub open spec fn syscall_spec(
     a: KernelState,
@@ -2561,6 +2592,26 @@ pub open spec fn syscall_spec(
     } else if number == SYS_GETPPID {
         // Its parent's: 0 for init, which has none.
         actions == seq![Action::Return(a.ppid() as i64)] && unchanged
+    } else if number == SYS_GETPGID || number == SYS_GETSID {
+        // The process group or session of process `pid`, 0 for the running
+        // one; ESRCH for no such process, a negative ID among them.
+        // shortcut: zombies are not found, where Linux finds them until
+        // they are collected; keep their process group and session when a
+        // program asks for a zombie's.
+        let pid = (args[0] & 0xffff_ffff) as u32;
+        if pid >= 0x8000_0000 {
+            actions == seq![Action::Return((-ESRCH) as i64)] && unchanged
+        } else if pid == 0 || pid == a.pid() {
+            actions == seq![Action::Return(job_id(number, a.job()))] && unchanged
+        } else if exists|k: int| 0 <= k < a.procs().len() && #[trigger] a.procs()[k].pid == pid {
+            &&& unchanged
+            &&& exists|k: int|
+                0 <= k < a.procs().len() && #[trigger] a.procs()[k].pid == pid && actions == seq![
+                    Action::Return(job_id(number, a.procs()[k].job)),
+                ]
+        } else {
+            actions == seq![Action::Return((-ESRCH) as i64)] && unchanged
+        }
     } else if number == SYS_CLOCK_GETTIME {
         match clock_kind(args[0] & 0xffff_ffff) {
             None => actions == seq![Action::Return((-EINVAL) as i64)] && unchanged,
@@ -3750,6 +3801,35 @@ fn syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> (actions: Ve
         actions.push(Action::Return(state.pid as i64));
     } else if number == SYS_GETPPID {
         actions.push(Action::Return(state.ppid as i64));
+    } else if number == SYS_GETPGID || number == SYS_GETSID {
+        let pid = (args[0] & 0xffff_ffff) as u32;
+        let job = if pid >= 0x8000_0000 {
+            None
+        } else if pid == 0 || pid == state.pid {
+            Some(state.job)
+        } else {
+            match procs::index_of(&state.procs, pid) {
+                Some(k) => {
+                    proof {
+                        assert(state.procs@[k as int].pid == pid);
+                    }
+                    Some(state.procs[k].job)
+                },
+                None => None,
+            }
+        };
+        match job {
+            None => actions.push(Action::Return(-ESRCH)),
+            Some(j) => actions.push(
+                Action::Return(
+                    if number == SYS_GETPGID {
+                        j.pgid as i64
+                    } else {
+                        j.sid as i64
+                    },
+                ),
+            ),
+        }
     } else if number == SYS_CLOCK_GETTIME {
         match clock_kind_of(args[0] & 0xffff_ffff) {
             None => actions.push(Action::Return(-EINVAL)),
@@ -6016,6 +6096,7 @@ fn fork(state: &mut KernelState, args: [u64; 6]) -> (actions: Vec<Action>)
                 fds,
                 cwd: state.cwd,
                 sigactions: state.sigactions,
+                job: Job { execed: false, ..state.job },
             };
             let ghost kid = child;
             state.procs.push(child);
@@ -6168,7 +6249,7 @@ fn block(state: &mut KernelState, w: Option<WaitFor>) -> (actions: Vec<Action>)
         );
     }
     let ghost p = a.procs@[k as int];
-    let Proc { pid, ppid, wait, uid, euid, gid, egid, blocked, memory, fds, cwd, sigactions } =
+    let Proc { pid, ppid, wait, uid, euid, gid, egid, blocked, memory, fds, cwd, sigactions, job } =
         state.procs.remove(k);
     let mut m = memory;
     core::mem::swap(&mut state.memory, &mut m);
@@ -6186,6 +6267,7 @@ fn block(state: &mut KernelState, w: Option<WaitFor>) -> (actions: Vec<Action>)
         fds: out_fds,
         cwd: state.cwd,
         sigactions: state.sigactions,
+        job: state.job,
     };
     let ghost o = out;
     state.procs.push(out);
@@ -6198,6 +6280,7 @@ fn block(state: &mut KernelState, w: Option<WaitFor>) -> (actions: Vec<Action>)
     state.blocked = blocked;
     state.cwd = cwd;
     state.sigactions = sigactions;
+    state.job = job;
     state.ticks = 0;
     state.pending = Pending::Nothing;
     state.segments = Vec::new();
@@ -6344,7 +6427,7 @@ fn exit_process(state: &mut KernelState, code: u8) -> (actions: Vec<Action>)
     procs::adopt(&mut state.procs, state.pid);
     state.zombies = zs;
     let ghost rp = state.procs@;
-    let Proc { pid, ppid, wait, uid, euid, gid, egid, blocked, memory, fds, cwd, sigactions } =
+    let Proc { pid, ppid, wait, uid, euid, gid, egid, blocked, memory, fds, cwd, sigactions, job } =
         state.procs.remove(k);
     let mut m = memory;
     core::mem::swap(&mut state.memory, &mut m);
@@ -6360,6 +6443,7 @@ fn exit_process(state: &mut KernelState, code: u8) -> (actions: Vec<Action>)
     state.blocked = blocked;
     state.cwd = cwd;
     state.sigactions = sigactions;
+    state.job = job;
     state.ticks = 0;
     state.pending = Pending::Nothing;
     state.segments = Vec::new();
@@ -6615,6 +6699,7 @@ pub open spec fn exec_started(a: KernelState, b: KernelState, actions: Seq<Actio
     &&& b.ids() == a.ids() && b.blocked() == a.blocked() && b.cwd() == a.cwd()
     &&& forall|i: int|
         0 <= i < 64 ==> #[trigger] b.sigactions()[i] == exec_action(a.sigactions()[i])
+    &&& b.job() == (Job { execed: true, ..a.job() })
     &&& b.pid() == a.pid() && b.ppid() == a.ppid() && b.procs() == a.procs()
     &&& b.zombies() == a.zombies() && b.next_pid() == a.next_pid()
 }
@@ -7311,6 +7396,7 @@ fn exec_load(
     let ghost files = state.files;
     file::close_cloexec(&state.fs, &mut state.files);
     state.sigactions = exec_actions(&state.sigactions);
+    state.job.execed = true;
     proof {
         lemma_table_files(
             state.pid,
@@ -12157,6 +12243,7 @@ mod tests {
         copied_in(&mut state, &program[..64]);
         let actions = copied_in(&mut state, &program[64..120]);
         assert!(matches!(actions.last(), Some(Action::Exec { .. })), "{at}");
+        assert!(state.job.execed && !state.procs[0].job.execed);
         assert_eq!(state.sigactions[1], SIG_DFL);
         assert_eq!(
             state.sigactions[12],
@@ -12741,5 +12828,48 @@ mod tests {
             ),
             [Action::Return(-EINVAL)]
         );
+    }
+
+    #[test]
+    fn getpgid_and_getsid_report_a_process_group_and_session() {
+        let mut state = state();
+        // Init starts in process group 0 and session 0, as Linux starts it.
+        for number in [SYS_GETPGID, SYS_GETSID] {
+            assert_eq!(
+                syscall(&mut state, number, [0, 0, 0, 0, 0, 0]),
+                [Action::Return(0)]
+            );
+            assert_eq!(
+                syscall(&mut state, number, [1, 0, 0, 0, 0, 0]),
+                [Action::Return(0)]
+            );
+        }
+        state.job = Job {
+            pgid: 7,
+            sid: 5,
+            execed: false,
+        };
+        // A child has its parent's; no process, or a negative ID, ESRCH.
+        let child = fork(&mut state) as u64;
+        assert_eq!(
+            syscall(&mut state, SYS_GETPGID, [child, 0, 0, 0, 0, 0]),
+            [Action::Return(7)]
+        );
+        assert_eq!(
+            syscall(&mut state, SYS_GETSID, [child, 0, 0, 0, 0, 0]),
+            [Action::Return(5)]
+        );
+        for pid in [child + 1, 0xffff_ffff, 0x1_0000_0000 | child] {
+            let r = if pid == 0x1_0000_0000 | child {
+                // The high half of the `pid_t` is ignored.
+                7
+            } else {
+                -ESRCH
+            };
+            assert_eq!(
+                syscall(&mut state, SYS_GETPGID, [pid, 0, 0, 0, 0, 0]),
+                [Action::Return(r)]
+            );
+        }
     }
 }

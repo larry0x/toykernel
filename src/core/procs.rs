@@ -51,6 +51,15 @@ pub const SIG_DFL: SigAction = SigAction { handler: 0, flags: 0, restorer: 0, ma
 /// The handler that ignores a signal.
 pub const SIG_IGN: u64 = 1;
 
+/// A process's process group and session, and whether it ran `execve`
+/// since it was forked, which `setpgid` checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Job {
+    pub pgid: u32,
+    pub sid: u32,
+    pub execed: bool,
+}
+
 /// A process that is not running: ready to run, or blocked in `wait4` if
 /// `wait` says so.
 pub struct Proc {
@@ -66,6 +75,7 @@ pub struct Proc {
     pub fds: Fds,
     pub cwd: usize,
     pub sigactions: SigActions,
+    pub job: Job,
 }
 
 /// A process that exited with status `code`, which its parent has not
@@ -163,6 +173,7 @@ pub open spec fn adopted(p: Proc, pid: u32) -> Proc {
             fds: p.fds,
             cwd: p.cwd,
             sigactions: p.sigactions,
+            job: p.job,
         }
     } else {
         p
@@ -500,6 +511,27 @@ pub(in crate::core) fn first_runnable(procs: &[Proc], zombies: &[Zombie]) -> (r:
     None
 }
 
+/// The index of the process with ID `pid` among `procs`, if one has it.
+pub(in crate::core) fn index_of(procs: &[Proc], pid: u32) -> (r: Option<usize>)
+    ensures
+        r matches Some(k) ==> k < procs@.len() && procs@[k as int].pid == pid,
+        r is None ==> forall|k: int| 0 <= k < procs@.len() ==> #[trigger] procs@[k].pid != pid,
+{
+    let mut k = 0;
+    while k < procs.len()
+        invariant
+            k <= procs@.len(),
+            forall|j: int| 0 <= j < k ==> #[trigger] procs@[j].pid != pid,
+        decreases procs@.len() - k,
+    {
+        if procs[k].pid == pid {
+            return Some(k);
+        }
+        k += 1;
+    }
+    None
+}
+
 /// `zombies` with the children of `pid` given to init.
 pub(in crate::core) fn adopt_zombies_of(zombies: &[Zombie], pid: u32) -> (r: Vec<Zombie>)
     ensures
@@ -562,6 +594,7 @@ pub(in crate::core) fn adopt(procs: &mut Vec<Proc>, pid: u32)
                 fds: p.fds,
                 cwd: p.cwd,
                 sigactions: p.sigactions,
+                job: p.job,
             };
             procs.insert(k, q);
         }
