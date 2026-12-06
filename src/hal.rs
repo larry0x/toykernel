@@ -365,9 +365,12 @@ fn carry_out(mut actions: Vec<Action>, mut frame: Option<&mut arch::TrapFrame>) 
                     frame,
                     offset,
                     bytes,
+                    code,
                 } => {
                     fill_frame_at_offset(frame, offset as usize, &bytes);
-                    arch::sync_instructions(frame_bytes(frame, PAGE_SIZE as usize));
+                    if code {
+                        arch::sync_instructions(frame_bytes(frame, PAGE_SIZE as usize));
+                    }
                 },
                 Action::Exec { entry, sp } => {
                     let frame = frame

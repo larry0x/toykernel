@@ -310,8 +310,9 @@ pub enum Action {
     /// `from` into it, from byte `offset`; it holds code or data of a
     /// program `execve` loads.
     LoadPage { frame: u64, offset: u64, from: usize, len: u64 },
-    /// Write `bytes` into frame `frame`, from byte `offset`.
-    WriteFrame { frame: u64, offset: u64, bytes: Vec<u8> },
+    /// Write `bytes` into frame `frame`, from byte `offset`; if `code`, they
+    /// are instructions, which instruction fetch must then see.
+    WriteFrame { frame: u64, offset: u64, bytes: Vec<u8>, code: bool },
     /// The running process starts a new program: every register 0, but the
     /// stack pointer `sp`, and the program counter `entry`; load the page
     /// tables the state's [`KernelState::tables`] gives.
@@ -5907,10 +5908,8 @@ pub open spec fn loads_into(m: Memory, at: int, len: int, action: Action) -> boo
             &&& at <= from && from + n <= at + len
             &&& maps_frame(m, frame)
         },
-        Action::WriteFrame { frame, offset, bytes } => offset + bytes@.len() <= PAGE && maps_frame(
-            m,
-            frame,
-        ),
+        Action::WriteFrame { frame, offset, bytes, .. } => offset + bytes@.len() <= PAGE
+            && maps_frame(m, frame),
         _ => false,
     }
 }
@@ -6423,7 +6422,7 @@ fn write_through(memory: &Memory, address: u64, bytes: &[u8], actions: &mut Vec<
             assert(maps_frame(*memory, m.frame));
         }
         let ghost prior = actions@;
-        actions.push(Action::WriteFrame { frame: m.frame, offset, bytes: piece });
+        actions.push(Action::WriteFrame { frame: m.frame, offset, bytes: piece, code: false });
         proof {
             assert forall|j: int, at2: int, len2: int|
                 before.len() <= j < actions@.len() implies #[trigger] loads_into(
@@ -6933,7 +6932,9 @@ impl KernelState {
             );
         }
         actions.push(Action::ZeroFrame(code));
-        actions.push(Action::WriteFrame { frame: code, offset: 0, bytes: copy_bytes(program) });
+        actions.push(
+            Action::WriteFrame { frame: code, offset: 0, bytes: copy_bytes(program), code: true },
+        );
         actions.push(Action::ZeroFrame(stack));
         actions.push(Action::Exec { entry: INIT_CODE_VPN * PAGE, sp: (INIT_STACK_VPN + 1) * PAGE });
         actions
@@ -10610,7 +10611,7 @@ mod tests {
         }));
         let stack = state.tables().lookup(*sp / PAGE).unwrap().frame;
         assert!(actions.iter().any(
-            |a| matches!(a, Action::WriteFrame { frame, offset, bytes } if *frame == stack
+            |a| matches!(a, Action::WriteFrame { frame, offset, bytes, code: false } if *frame == stack
                 && *offset == *sp % PAGE && bytes[..8] == 1u64.to_le_bytes())
         ));
         // AT_EXECFN's string is the path, not the first argument.
@@ -10713,7 +10714,8 @@ mod tests {
                 Action::WriteFrame {
                     frame: code,
                     offset: 0,
-                    bytes: vec![1, 2, 3, 4]
+                    bytes: vec![1, 2, 3, 4],
+                    code: true
                 },
                 Action::ZeroFrame(stack),
                 Action::Exec {
