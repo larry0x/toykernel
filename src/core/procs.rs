@@ -21,12 +21,58 @@ pub const MAX_PROCS: usize = 64;
 /// The process `init`, which adopts orphans.
 pub const INIT: u32 = 1;
 
-/// Which children a `wait4` that blocked waits for (its `pid` argument, as an
-/// `int`), and where it writes the status and the resource usage, unless
-/// null.
+/// The children a `wait4` waits for, from its `pid` argument: any (-1),
+/// that one (above 0), or those of a process group: the caller's, as it is
+/// when the call starts, for 0, as Linux's `kernel_waitid` takes it, and
+/// `-pid` below -1; none for the most negative `int`, which has no
+/// opposite.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Want {
+    Any,
+    Child(u32),
+    Group(u32),
+    Nothing,
+}
+
+/// [`Want`] from `wait4`'s `pid` argument `target`, for a caller in process
+/// group `pgid`.
+pub open spec fn want(target: i32, pgid: u32) -> Want {
+    if target == -1 {
+        Want::Any
+    } else if target == 0 {
+        Want::Group(pgid)
+    } else if target > 0 {
+        Want::Child(target as u32)
+    } else if target == i32::MIN {
+        Want::Nothing
+    } else {
+        Want::Group((-target) as u32)
+    }
+}
+
+/// [`want`], computed.
+pub(in crate::core) fn want_of(target: i32, pgid: u32) -> (r: Want)
+    ensures
+        r == want(target, pgid),
+{
+    if target == -1 {
+        Want::Any
+    } else if target == 0 {
+        Want::Group(pgid)
+    } else if target > 0 {
+        Want::Child(target as u32)
+    } else if target == i32::MIN {
+        Want::Nothing
+    } else {
+        Want::Group((-target) as u32)
+    }
+}
+
+/// Which children a `wait4` that blocked waits for, and where it writes the
+/// status and the resource usage, unless null.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WaitFor {
-    pub target: i32,
+    pub want: Want,
     pub status: u64,
     pub rusage: u64,
 }
@@ -51,6 +97,15 @@ pub const SIG_DFL: SigAction = SigAction { handler: 0, flags: 0, restorer: 0, ma
 /// The handler that ignores a signal.
 pub const SIG_IGN: u64 = 1;
 
+/// A process's process group and session, and whether it ran `execve`
+/// since it was forked, which `setpgid` checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Job {
+    pub pgid: u32,
+    pub sid: u32,
+    pub execed: bool,
+}
+
 /// A process that is not running: ready to run, or blocked in `wait4` if
 /// `wait` says so.
 pub struct Proc {
@@ -66,6 +121,7 @@ pub struct Proc {
     pub fds: Fds,
     pub cwd: usize,
     pub sigactions: SigActions,
+    pub job: Job,
 }
 
 /// A process that exited with status `code`, which its parent has not
@@ -75,21 +131,31 @@ pub struct Zombie {
     pub pid: u32,
     pub ppid: u32,
     pub code: u8,
+    /// Its process group, which a `wait4` may wait for.
+    pub pgid: u32,
 }
 
-/// Whether a `wait4` with `pid` argument `target` waits for a child with ID
-/// `child`: -1 or 0 for any child, a positive ID for that one.
-/// shortcut: every process is in one process group, so 0, the caller's
-/// group, is any child, and a group below -1 none; track groups in step 7.
-pub open spec fn selects(target: i32, child: u32) -> bool {
-    target == -1 || target == 0 || target as int == child as int
+/// Whether a `wait4` that wants `want` waits for a child with ID `child`, in
+/// process group `pgid`.
+pub open spec fn selects(want: Want, child: u32, pgid: u32) -> bool {
+    match want {
+        Want::Any => true,
+        Want::Child(c) => c == child,
+        Want::Group(g) => g == pgid,
+        Want::Nothing => false,
+    }
 }
 
-fn selects_of(target: i32, child: u32) -> (r: bool)
+fn selects_of(want: Want, child: u32, pgid: u32) -> (r: bool)
     ensures
-        r == selects(target, child),
+        r == selects(want, child, pgid),
 {
-    target == -1 || target == 0 || target as i64 == child as i64
+    match want {
+        Want::Any => true,
+        Want::Child(c) => c == child,
+        Want::Group(g) => g == pgid,
+        Want::Nothing => false,
+    }
 }
 
 /// Whether process `p` is alive: running, as `pid`, or waiting among
@@ -98,19 +164,32 @@ pub open spec fn alive(pid: u32, procs: Seq<Proc>, p: u32) -> bool {
     p == pid || exists|k: int| 0 <= k < procs.len() && #[trigger] procs[k].pid == p
 }
 
+/// Whether one of `procs` is in process group `pgid`, and in session `sid`
+/// unless `None`.
+pub open spec fn in_group(procs: Seq<Proc>, pgid: u32, sid: Option<u32>) -> bool {
+    exists|k: int|
+        0 <= k < procs.len() && #[trigger] procs[k].job.pgid == pgid && (sid matches Some(s)
+            ==> procs[k].job.sid == s)
+}
+
 /// Whether one of `zombies` is a child of `parent` that `target` selects.
-pub open spec fn zombie_for(zombies: Seq<Zombie>, parent: u32, target: i32) -> bool {
+pub open spec fn zombie_for(zombies: Seq<Zombie>, parent: u32, want: Want) -> bool {
     exists|k: int|
         0 <= k < zombies.len() && #[trigger] zombies[k].ppid == parent && selects(
-            target,
+            want,
             zombies[k].pid,
+            zombies[k].pgid,
         )
 }
 
 /// Whether one of `procs` is a child of `parent` that `target` selects.
-pub open spec fn proc_for(procs: Seq<Proc>, parent: u32, target: i32) -> bool {
+pub open spec fn proc_for(procs: Seq<Proc>, parent: u32, want: Want) -> bool {
     exists|k: int|
-        0 <= k < procs.len() && #[trigger] procs[k].ppid == parent && selects(target, procs[k].pid)
+        0 <= k < procs.len() && #[trigger] procs[k].ppid == parent && selects(
+            want,
+            procs[k].pid,
+            procs[k].job.pgid,
+        )
 }
 
 /// Whether process `p` may run: it is not blocked in `wait4`, or a child it
@@ -118,17 +197,21 @@ pub open spec fn proc_for(procs: Seq<Proc>, parent: u32, target: i32) -> bool {
 pub open spec fn runnable(p: Proc, zombies: Seq<Zombie>) -> bool {
     match p.wait {
         None => true,
-        Some(w) => zombie_for(zombies, p.pid, w.target),
+        Some(w) => zombie_for(zombies, p.pid, w.want),
     }
 }
 
 /// Whether zombie `j` is the first of `zombies` that is a child of
 /// `parent` and that `target` selects.
-pub open spec fn first_zombie(zombies: Seq<Zombie>, parent: u32, target: i32, j: int) -> bool {
+pub open spec fn first_zombie(zombies: Seq<Zombie>, parent: u32, want: Want, j: int) -> bool {
     &&& 0 <= j < zombies.len()
-    &&& zombies[j].ppid == parent && selects(target, zombies[j].pid)
+    &&& zombies[j].ppid == parent && selects(want, zombies[j].pid, zombies[j].pgid)
     &&& forall|i: int|
-        0 <= i < j ==> !(#[trigger] zombies[i].ppid == parent && selects(target, zombies[i].pid))
+        0 <= i < j ==> !(#[trigger] zombies[i].ppid == parent && selects(
+            want,
+            zombies[i].pid,
+            zombies[i].pgid,
+        ))
 }
 
 /// Whether process `k` is the first of `procs` that may run.
@@ -141,7 +224,7 @@ pub open spec fn chosen(procs: Seq<Proc>, zombies: Seq<Zombie>, k: int) -> bool 
 /// Zombie `z`, given to init if its parent is `pid`.
 pub open spec fn adopted_zombie(z: Zombie, pid: u32) -> Zombie {
     if z.ppid == pid {
-        Zombie { pid: z.pid, ppid: INIT, code: z.code }
+        Zombie { pid: z.pid, ppid: INIT, code: z.code, pgid: z.pgid }
     } else {
         z
     }
@@ -163,6 +246,7 @@ pub open spec fn adopted(p: Proc, pid: u32) -> Proc {
             fds: p.fds,
             cwd: p.cwd,
             sigactions: p.sigactions,
+            job: p.job,
         }
     } else {
         p
@@ -420,13 +504,13 @@ pub proof fn lemma_shared_bound(s: Seq<Proc>, i: int)
 
 /// The first of `zombies` that is a child of `parent` and that `target`
 /// selects.
-pub(in crate::core) fn find_zombie(zombies: &[Zombie], parent: u32, target: i32) -> (r: Option<
+pub(in crate::core) fn find_zombie(zombies: &[Zombie], parent: u32, want: Want) -> (r: Option<
     usize,
 >)
     ensures
         match r {
-            Some(k) => first_zombie(zombies@, parent, target, k as int),
-            None => !zombie_for(zombies@, parent, target),
+            Some(k) => first_zombie(zombies@, parent, want, k as int),
+            None => !zombie_for(zombies@, parent, want),
         },
 {
     let mut k = 0;
@@ -435,12 +519,13 @@ pub(in crate::core) fn find_zombie(zombies: &[Zombie], parent: u32, target: i32)
             k <= zombies@.len(),
             forall|j: int|
                 0 <= j < k ==> !(#[trigger] zombies@[j].ppid == parent && selects(
-                    target,
+                    want,
                     zombies@[j].pid,
+                    zombies@[j].pgid,
                 )),
         decreases zombies@.len() - k,
     {
-        if zombies[k].ppid == parent && selects_of(target, zombies[k].pid) {
+        if zombies[k].ppid == parent && selects_of(want, zombies[k].pid, zombies[k].pgid) {
             return Some(k);
         }
         k += 1;
@@ -449,9 +534,9 @@ pub(in crate::core) fn find_zombie(zombies: &[Zombie], parent: u32, target: i32)
 }
 
 /// Whether one of `procs` is a child of `parent` that `target` selects.
-pub(in crate::core) fn has_proc(procs: &[Proc], parent: u32, target: i32) -> (r: bool)
+pub(in crate::core) fn has_proc(procs: &[Proc], parent: u32, want: Want) -> (r: bool)
     ensures
-        r == proc_for(procs@, parent, target),
+        r == proc_for(procs@, parent, want),
 {
     let mut k = 0;
     while k < procs.len()
@@ -459,12 +544,13 @@ pub(in crate::core) fn has_proc(procs: &[Proc], parent: u32, target: i32) -> (r:
             k <= procs@.len(),
             forall|j: int|
                 0 <= j < k ==> !(#[trigger] procs@[j].ppid == parent && selects(
-                    target,
+                    want,
                     procs@[j].pid,
+                    procs@[j].job.pgid,
                 )),
         decreases procs@.len() - k,
     {
-        if procs[k].ppid == parent && selects_of(target, procs[k].pid) {
+        if procs[k].ppid == parent && selects_of(want, procs[k].pid, procs[k].job.pgid) {
             return true;
         }
         k += 1;
@@ -490,9 +576,56 @@ pub(in crate::core) fn first_runnable(procs: &[Proc], zombies: &[Zombie]) -> (r:
     {
         let ready = match procs[k].wait {
             None => true,
-            Some(w) => find_zombie(zombies, procs[k].pid, w.target).is_some(),
+            Some(w) => find_zombie(zombies, procs[k].pid, w.want).is_some(),
         };
         if ready {
+            return Some(k);
+        }
+        k += 1;
+    }
+    None
+}
+
+/// [`in_group`], computed.
+pub(in crate::core) fn has_group(procs: &[Proc], pgid: u32, sid: Option<u32>) -> (r: bool)
+    ensures
+        r == in_group(procs@, pgid, sid),
+{
+    let mut k = 0;
+    while k < procs.len()
+        invariant
+            k <= procs@.len(),
+            forall|j: int|
+                0 <= j < k ==> !(#[trigger] procs@[j].job.pgid == pgid && (sid matches Some(s)
+                    ==> procs@[j].job.sid == s)),
+        decreases procs@.len() - k,
+    {
+        let j = procs[k].job;
+        if j.pgid == pgid && match sid {
+            Some(s) => j.sid == s,
+            None => true,
+        } {
+            return true;
+        }
+        k += 1;
+    }
+    false
+}
+
+/// The index of the process with ID `pid` among `procs`, if one has it.
+pub(in crate::core) fn index_of(procs: &[Proc], pid: u32) -> (r: Option<usize>)
+    ensures
+        r matches Some(k) ==> k < procs@.len() && procs@[k as int].pid == pid,
+        r is None ==> forall|k: int| 0 <= k < procs@.len() ==> #[trigger] procs@[k].pid != pid,
+{
+    let mut k = 0;
+    while k < procs.len()
+        invariant
+            k <= procs@.len(),
+            forall|j: int| 0 <= j < k ==> #[trigger] procs@[j].pid != pid,
+        decreases procs@.len() - k,
+    {
+        if procs[k].pid == pid {
             return Some(k);
         }
         k += 1;
@@ -516,7 +649,7 @@ pub(in crate::core) fn adopt_zombies_of(zombies: &[Zombie], pid: u32) -> (r: Vec
         let z = zombies[k];
         r.push(
             if z.ppid == pid {
-                Zombie { pid: z.pid, ppid: INIT, code: z.code }
+                Zombie { pid: z.pid, ppid: INIT, code: z.code, pgid: z.pgid }
             } else {
                 z
             },
@@ -562,6 +695,7 @@ pub(in crate::core) fn adopt(procs: &mut Vec<Proc>, pid: u32)
                 fds: p.fds,
                 cwd: p.cwd,
                 sigactions: p.sigactions,
+                job: p.job,
             };
             procs.insert(k, q);
         }

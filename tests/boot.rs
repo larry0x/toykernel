@@ -175,7 +175,7 @@ fn runs_init_in_user_mode() {
          toykernel: memory: 256 MiB\n\
          toykernel: heap ok\n\
          toykernel: kernel page tables on: 134 tables\n\
-         toykernel: initramfs: 17 inodes\n\
+         toykernel: initramfs: 18 inodes\n\
          hello from EL0\n\
          ok\n\
          toykernel: unimplemented syscall 999\n\
@@ -516,4 +516,28 @@ fn the_interactive_shell_edits_its_lines() {
         "{output:?}"
     );
     assert!(!output.contains("unimplemented syscall"), "{output:?}");
+}
+
+#[test]
+#[ignore = "needs the kernel image; run `just kernel-boot-test`"]
+fn a_shell_in_its_own_session_has_job_control() {
+    // `setsid -c` leads a new session and takes the console as its
+    // controlling terminal, then runs the shell, which turns job control on
+    // and runs `/bin/echo` as a foreground job, in a process group of its
+    // own. `X42` is the program's, not the echo's.
+    let output = boot_typed(
+        "init=/bin/setsid -c /bin/sh",
+        b"/bin/echo X$((6*7))\rexit 5\r",
+    );
+    assert!(!output.contains("job control turned off"), "{output:?}");
+    assert!(output.contains("X42\n"), "{output:?}");
+    assert!(
+        output.contains("toykernel: init exited with status 5"),
+        "{output:?}"
+    );
+    assert!(!output.contains("unimplemented syscall"), "{output:?}");
+    // Without a session of its own, the shell has no controlling terminal,
+    // as init on Linux has none.
+    let output = boot_typed("init=/bin/sh", b"exit 6\r");
+    assert!(output.contains("job control turned off"), "{output:?}");
 }

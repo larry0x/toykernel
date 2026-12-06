@@ -13,6 +13,7 @@ slink /bin/cat busybox 0777 0 0
 slink /bin/echo busybox 0777 0 0
 slink /bin/ls busybox 0777 0 0
 slink /bin/pwd busybox 0777 0 0
+slink /bin/setsid busybox 0777 0 0
 slink /bin/whoami busybox 0777 0 0
 
 dir /dev 0755 0 0
