@@ -1456,7 +1456,7 @@ pub open spec fn resumed(
     match wait {
         None => actions.len() == 0 && b.pending() == Pending::Nothing && b.zombies() == zs,
         Some(w) => exists|j: int| #[trigger]
-            procs::first_zombie(zs, pid, w.target, j) && b.zombies() == zs.remove(j) && collected(
+            procs::first_zombie(zs, pid, w.want, j) && b.zombies() == zs.remove(j) && collected(
                 zs[j],
                 w.status,
                 w.rusage,
@@ -1475,7 +1475,7 @@ pub open spec fn exit_spec(a: KernelState, b: KernelState, code: u8, actions: Se
         actions == seq![Action::Exit(code)] && b == a
     } else {
         let zs = procs::adopt_zombies(a.zombies(), a.pid()).push(
-            Zombie { pid: a.pid(), ppid: a.ppid(), code },
+            Zombie { pid: a.pid(), ppid: a.ppid(), code, pgid: a.job().pgid },
         );
         let rp = procs::adopt_procs(a.procs(), a.pid());
         if forall|k: int|
@@ -1505,26 +1505,27 @@ pub open spec fn wait4_spec(
     args: [u64; 6],
     actions: Seq<Action>,
 ) -> bool {
-    let target = args[0] as i32;
+    let want = procs::want(args[0] as i32, a.job().pgid);
     let (status, options, rusage) = (args[1], args[2] & 0xffff_ffff, args[3]);
     if options & !WAIT_OPTIONS != 0 {
         actions == seq![Action::Return((-EINVAL) as i64)] && b == a
-    } else if procs::zombie_for(a.zombies(), a.pid(), target) {
+    } else if procs::zombie_for(a.zombies(), a.pid(), want) {
         exists|j: int| #[trigger]
-            procs::first_zombie(a.zombies(), a.pid(), target, j) && b.zombies()
-                == a.zombies().remove(j) && same_running(a, b) && collected(
+            procs::first_zombie(a.zombies(), a.pid(), want, j) && b.zombies() == a.zombies().remove(
+                j,
+            ) && same_running(a, b) && collected(
                 a.zombies()[j],
                 status,
                 rusage,
                 b.pending(),
                 actions,
             ) && gone(b, a.zombies()[j].pid)
-    } else if !procs::proc_for(a.procs(), a.pid(), target) {
+    } else if !procs::proc_for(a.procs(), a.pid(), want) {
         actions == seq![Action::Return((-ECHILD) as i64)] && b == a
     } else if options & WNOHANG != 0 {
         actions == seq![Action::Return(0)] && b == a
     } else {
-        block_spec(a, b, Some(WaitFor { target, status, rusage }), actions)
+        block_spec(a, b, Some(WaitFor { want, status, rusage }), actions)
     }
 }
 
@@ -6088,6 +6089,7 @@ proof fn lemma_table_exit_ids(
     fs: Fs,
     kernel: ISet<u64>,
     code: u8,
+    pgid: u32,
     k: int,
     files1: Files,
     files2: Files,
@@ -6114,13 +6116,13 @@ proof fn lemma_table_exit_ids(
     ensures
         ({
             let rp = procs::adopt_procs(procs, pid);
-            let zs = procs::adopt_zombies(zombies, pid).push(Zombie { pid, ppid, code });
+            let zs = procs::adopt_zombies(zombies, pid).push(Zombie { pid, ppid, code, pgid });
             ids_ok(rp[k].pid, rp.remove(k), zs, next_pid)
         }),
 {
     reveal(ids_ok);
     let rp = procs::adopt_procs(procs, pid);
-    let zs = procs::adopt_zombies(zombies, pid).push(Zombie { pid, ppid, code });
+    let zs = procs::adopt_zombies(zombies, pid).push(Zombie { pid, ppid, code, pgid });
     let procs2 = rp.remove(k);
     let p = procs[k];
     let n = procs.len();
@@ -6136,7 +6138,7 @@ proof fn lemma_table_exit_ids(
     assert forall|l: int| 0 <= l < m + 1 implies #[trigger] zs[l] == if l < m {
         procs::adopted_zombie(zombies[l], pid)
     } else {
-        Zombie { pid, ppid, code }
+        Zombie { pid, ppid, code, pgid }
     } by {}
     assert(rp[k].pid == p.pid && rp[k].memory == p.memory && rp[k].fds == p.fds);
     // IDs.
@@ -6193,6 +6195,7 @@ proof fn lemma_table_exit_parents(
     fs: Fs,
     kernel: ISet<u64>,
     code: u8,
+    pgid: u32,
     k: int,
     files1: Files,
     files2: Files,
@@ -6219,14 +6222,14 @@ proof fn lemma_table_exit_parents(
     ensures
         ({
             let rp = procs::adopt_procs(procs, pid);
-            let zs = procs::adopt_zombies(zombies, pid).push(Zombie { pid, ppid, code });
+            let zs = procs::adopt_zombies(zombies, pid).push(Zombie { pid, ppid, code, pgid });
             parents_ok(rp[k].pid, rp[k].ppid, rp.remove(k), zs)
         }),
 {
     reveal(parents_ok);
     reveal(ids_ok);
     let rp = procs::adopt_procs(procs, pid);
-    let zs = procs::adopt_zombies(zombies, pid).push(Zombie { pid, ppid, code });
+    let zs = procs::adopt_zombies(zombies, pid).push(Zombie { pid, ppid, code, pgid });
     let procs2 = rp.remove(k);
     let p = procs[k];
     let n = procs.len();
@@ -6242,7 +6245,7 @@ proof fn lemma_table_exit_parents(
     assert forall|l: int| 0 <= l < m + 1 implies #[trigger] zs[l] == if l < m {
         procs::adopted_zombie(zombies[l], pid)
     } else {
-        Zombie { pid, ppid, code }
+        Zombie { pid, ppid, code, pgid }
     } by {}
     assert(rp[k].pid == p.pid && rp[k].memory == p.memory && rp[k].fds == p.fds);
     // Alive now: the processes that were, but `pid`.
@@ -6324,6 +6327,7 @@ proof fn lemma_table_exit_memory(
     fs: Fs,
     kernel: ISet<u64>,
     code: u8,
+    pgid: u32,
     k: int,
     files1: Files,
     files2: Files,
@@ -6351,13 +6355,13 @@ proof fn lemma_table_exit_memory(
         procs[k].memory.fits(fb),
         ({
             let rp = procs::adopt_procs(procs, pid);
-            let zs = procs::adopt_zombies(zombies, pid).push(Zombie { pid, ppid, code });
+            let zs = procs::adopt_zombies(zombies, pid).push(Zombie { pid, ppid, code, pgid });
             memory_ok(rp.remove(k), fb, procs[k].memory, fs, kernel)
         }),
 {
     reveal(memory_ok);
     let rp = procs::adopt_procs(procs, pid);
-    let zs = procs::adopt_zombies(zombies, pid).push(Zombie { pid, ppid, code });
+    let zs = procs::adopt_zombies(zombies, pid).push(Zombie { pid, ppid, code, pgid });
     let procs2 = rp.remove(k);
     let p = procs[k];
     let n = procs.len();
@@ -6373,7 +6377,7 @@ proof fn lemma_table_exit_memory(
     assert forall|l: int| 0 <= l < m + 1 implies #[trigger] zs[l] == if l < m {
         procs::adopted_zombie(zombies[l], pid)
     } else {
-        Zombie { pid, ppid, code }
+        Zombie { pid, ppid, code, pgid }
     } by {}
     assert(rp[k].pid == p.pid && rp[k].memory == p.memory && rp[k].fds == p.fds);
     // Frames: the exiting process's are free, and the others fit.
@@ -6465,6 +6469,7 @@ proof fn lemma_table_exit_fds(
     fs: Fs,
     kernel: ISet<u64>,
     code: u8,
+    pgid: u32,
     k: int,
     files1: Files,
     files2: Files,
@@ -6491,13 +6496,13 @@ proof fn lemma_table_exit_fds(
     ensures
         ({
             let rp = procs::adopt_procs(procs, pid);
-            let zs = procs::adopt_zombies(zombies, pid).push(Zombie { pid, ppid, code });
+            let zs = procs::adopt_zombies(zombies, pid).push(Zombie { pid, ppid, code, pgid });
             fds_ok(rp.remove(k), files2)
         }),
 {
     reveal(fds_ok);
     let rp = procs::adopt_procs(procs, pid);
-    let zs = procs::adopt_zombies(zombies, pid).push(Zombie { pid, ppid, code });
+    let zs = procs::adopt_zombies(zombies, pid).push(Zombie { pid, ppid, code, pgid });
     let procs2 = rp.remove(k);
     let p = procs[k];
     let n = procs.len();
@@ -6513,7 +6518,7 @@ proof fn lemma_table_exit_fds(
     assert forall|l: int| 0 <= l < m + 1 implies #[trigger] zs[l] == if l < m {
         procs::adopted_zombie(zombies[l], pid)
     } else {
-        Zombie { pid, ppid, code }
+        Zombie { pid, ppid, code, pgid }
     } by {}
     assert(rp[k].pid == p.pid && rp[k].memory == p.memory && rp[k].fds == p.fds);
     // Open files: the exiting process's references are gone.
@@ -6572,6 +6577,7 @@ proof fn lemma_table_exit(
     fs: Fs,
     kernel: ISet<u64>,
     code: u8,
+    pgid: u32,
     k: int,
     files1: Files,
     files2: Files,
@@ -6599,7 +6605,7 @@ proof fn lemma_table_exit(
         procs[k].memory.fits(fb),
         ({
             let rp = procs::adopt_procs(procs, pid);
-            let zs = procs::adopt_zombies(zombies, pid).push(Zombie { pid, ppid, code });
+            let zs = procs::adopt_zombies(zombies, pid).push(Zombie { pid, ppid, code, pgid });
             table_ok(
                 rp[k].pid,
                 rp[k].ppid,
@@ -6626,6 +6632,7 @@ proof fn lemma_table_exit(
         fs,
         kernel,
         code,
+        pgid,
         k,
         files1,
         files2,
@@ -6643,6 +6650,7 @@ proof fn lemma_table_exit(
         fs,
         kernel,
         code,
+        pgid,
         k,
         files1,
         files2,
@@ -6660,6 +6668,7 @@ proof fn lemma_table_exit(
         fs,
         kernel,
         code,
+        pgid,
         k,
         files1,
         files2,
@@ -6677,6 +6686,7 @@ proof fn lemma_table_exit(
         fs,
         kernel,
         code,
+        pgid,
         k,
         files1,
         files2,
@@ -6869,11 +6879,7 @@ fn resume(state: &mut KernelState, wait: Option<WaitFor>) -> (actions: Vec<Actio
     requires
         old(state).wf(),
         old(state).pending() == Pending::Nothing,
-        wait matches Some(w) ==> procs::zombie_for(
-            old(state).zombies(),
-            old(state).pid(),
-            w.target,
-        ),
+        wait matches Some(w) ==> procs::zombie_for(old(state).zombies(), old(state).pid(), w.want),
     ensures
         final(state).wf(),
         same_fs(*old(state), *final(state)),
@@ -6883,7 +6889,7 @@ fn resume(state: &mut KernelState, wait: Option<WaitFor>) -> (actions: Vec<Actio
 {
     match wait {
         None => Vec::new(),
-        Some(w) => match procs::find_zombie(state.zombies.as_slice(), state.pid, w.target) {
+        Some(w) => match procs::find_zombie(state.zombies.as_slice(), state.pid, w.want) {
             Some(j) => collect(state, j, w.status, w.rusage),
             None => Vec::new(),
         },
@@ -7025,17 +7031,17 @@ fn wait4(state: &mut KernelState, args: [u64; 6]) -> (actions: Vec<Action>)
         final(state).tty() == old(state).tty(),
         wait4_spec(*old(state), *final(state), args, actions@),
 {
-    let target = args[0] as i32;
+    let want = procs::want_of(args[0] as i32, state.job.pgid);
     let (status, options, rusage) = (args[1], args[2] & 0xffff_ffff, args[3]);
     let mut actions = Vec::new();
     if options & !WAIT_OPTIONS != 0 {
         actions.push(Action::Return(-EINVAL));
         return actions;
     }
-    if let Some(j) = procs::find_zombie(state.zombies.as_slice(), state.pid, target) {
+    if let Some(j) = procs::find_zombie(state.zombies.as_slice(), state.pid, want) {
         return collect(state, j, status, rusage);
     }
-    if !procs::has_proc(state.procs.as_slice(), state.pid, target) {
+    if !procs::has_proc(state.procs.as_slice(), state.pid, want) {
         actions.push(Action::Return(-ECHILD));
         return actions;
     }
@@ -7043,7 +7049,7 @@ fn wait4(state: &mut KernelState, args: [u64; 6]) -> (actions: Vec<Action>)
         actions.push(Action::Return(0));
         return actions;
     }
-    block(state, Some(WaitFor { target, status, rusage }))
+    block(state, Some(WaitFor { want, status, rusage }))
 }
 
 /// Ends the running process, which is not init, with `code`: it becomes a
@@ -7060,7 +7066,7 @@ fn exit_process(state: &mut KernelState, code: u8) -> (actions: Vec<Action>)
         exit_spec(*old(state), *final(state), code, actions@),
 {
     let mut zs = procs::adopt_zombies_of(state.zombies.as_slice(), state.pid);
-    zs.push(Zombie { pid: state.pid, ppid: state.ppid, code });
+    zs.push(Zombie { pid: state.pid, ppid: state.ppid, code, pgid: state.job.pgid });
     let k = match procs::first_runnable(state.procs.as_slice(), zs.as_slice()) {
         Some(k) => k,
         None => {
@@ -7069,7 +7075,7 @@ fn exit_process(state: &mut KernelState, code: u8) -> (actions: Vec<Action>)
             proof {
                 assert(actions@ =~= seq![Action::Halt]);
                 assert(zs@ =~= procs::adopt_zombies(state.zombies@, state.pid).push(
-                    Zombie { pid: state.pid, ppid: state.ppid, code },
+                    Zombie { pid: state.pid, ppid: state.ppid, code, pgid: state.job.pgid },
                 ));
             }
             return actions;
@@ -7150,6 +7156,7 @@ fn exit_process(state: &mut KernelState, code: u8) -> (actions: Vec<Action>)
             a.fs,
             a.kernel@,
             code,
+            a.job.pgid,
             k as int,
             files1,
             files2,
@@ -7171,7 +7178,7 @@ fn exit_process(state: &mut KernelState, code: u8) -> (actions: Vec<Action>)
     actions.append(&mut rest);
     proof {
         let zs = procs::adopt_zombies(a.zombies@, a.pid).push(
-            Zombie { pid: a.pid, ppid: a.ppid, code },
+            Zombie { pid: a.pid, ppid: a.ppid, code, pgid: a.job.pgid },
         );
         let rps = procs::adopt_procs(a.procs@, a.pid);
         assert(actions@.drop_first() =~= r);
@@ -7184,7 +7191,7 @@ fn exit_process(state: &mut KernelState, code: u8) -> (actions: Vec<Action>)
         assert(resumed(zs, rps[k as int].pid, rps[k as int].wait, *state, actions@.drop_first()));
         let rpa = procs::adopt_procs(a.procs(), a.pid());
         let zsa = procs::adopt_zombies(a.zombies(), a.pid()).push(
-            Zombie { pid: a.pid(), ppid: a.ppid(), code },
+            Zombie { pid: a.pid(), ppid: a.ppid(), code, pgid: a.job().pgid },
         );
         assert(rpa == rps && zsa == zs);
         assert(procs::chosen(a.procs(), zsa, k as int));
@@ -8497,7 +8504,7 @@ fn tick(state: &mut KernelState) -> (actions: Vec<Action>)
         assert forall|p: Proc| #[trigger] procs::runnable(p, zb) implies procs::runnable(p, za) by {
             if let Some(w) = a.procs()[k].wait {
                 let j = choose|j: int| #[trigger]
-                    procs::first_zombie(za, a.procs()[k].pid, w.target, j) && zb == za.remove(j)
+                    procs::first_zombie(za, a.procs()[k].pid, w.want, j) && zb == za.remove(j)
                         && collected(
                         za[j],
                         w.status,
@@ -8508,8 +8515,9 @@ fn tick(state: &mut KernelState) -> (actions: Vec<Action>)
                 if let Some(pw) = p.wait {
                     let l = choose|l: int|
                         0 <= l < zb.len() && #[trigger] zb[l].ppid == p.pid && procs::selects(
-                            pw.target,
+                            pw.want,
                             zb[l].pid,
+                            zb[l].pgid,
                         );
                     let o = if l < j {
                         l
@@ -8527,7 +8535,7 @@ fn tick(state: &mut KernelState) -> (actions: Vec<Action>)
             ) implies procs::runnable(a.procs()[i], zb) by {
             if let Some(w) = a.procs()[k].wait {
                 let j = choose|j: int| #[trigger]
-                    procs::first_zombie(za, a.procs()[k].pid, w.target, j) && zb == za.remove(j)
+                    procs::first_zombie(za, a.procs()[k].pid, w.want, j) && zb == za.remove(j)
                         && collected(
                         za[j],
                         w.status,
@@ -8538,7 +8546,7 @@ fn tick(state: &mut KernelState) -> (actions: Vec<Action>)
                 if let Some(pw) = a.procs()[i].wait {
                     let l = choose|l: int|
                         0 <= l < za.len() && #[trigger] za[l].ppid == a.procs()[i].pid
-                            && procs::selects(pw.target, za[l].pid);
+                            && procs::selects(pw.want, za[l].pid, za[l].pgid);
                     assert(a.procs()[i].pid != a.procs()[k].pid);
                     assert(l != j);
                     let o = if l < j {
@@ -13748,5 +13756,45 @@ mod tests {
         syscall(&mut state, SYS_EXIT, [0; 6]);
         assert_eq!(state.pid, 1);
         assert_eq!(state.ctty, None);
+    }
+
+    #[test]
+    fn wait4_waits_for_the_children_of_a_process_group() {
+        let mut state = state();
+        let child = fork(&mut state);
+        let wait = |state: &mut KernelState, target: u64, options: u64| {
+            syscall(state, SYS_WAIT4, [target, 0, options, 0, 0, 0])
+        };
+        // In the caller's process group, 0 waits for the child; once the
+        // child leads a group of its own, only that group and -1 do.
+        assert_eq!(wait(&mut state, 0, WNOHANG), [Action::Return(0)]);
+        syscall(&mut state, SYS_SETPGID, [child as u64, 0, 0, 0, 0, 0]);
+        assert_eq!(wait(&mut state, 0, WNOHANG), [Action::Return(-ECHILD)]);
+        let group = (-(child as i64)) as u64 & 0xffff_ffff;
+        assert_eq!(wait(&mut state, group, WNOHANG), [Action::Return(0)]);
+        assert_eq!(wait(&mut state, WAIT_ANY, WNOHANG), [Action::Return(0)]);
+        // The most negative `int` has no opposite: no child.
+        assert_eq!(
+            wait(&mut state, 0x8000_0000, WNOHANG),
+            [Action::Return(-ECHILD)]
+        );
+        // Blocked on the group, the parent collects the child once it exits.
+        assert_eq!(
+            wait(&mut state, group, 0),
+            [Action::Switch {
+                pid: child,
+                save: true
+            }]
+        );
+        assert_eq!(
+            syscall(&mut state, SYS_EXIT, [3, 0, 0, 0, 0, 0]),
+            [
+                Action::Switch {
+                    pid: 1,
+                    save: false
+                },
+                Action::Return(child as i64)
+            ]
+        );
     }
 }
