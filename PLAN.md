@@ -285,9 +285,21 @@ Prove that the MMU's four-level walk over the descriptors the HAL writes to the 
 - **Shortcuts:** a process blocked in a syscall (reading the console, or sleeping) keeps the CPU: the kernel waits in the HAL, and other processes run only once it returns. `/dev/null` cannot be written yet.
 - **Not done from the earlier plan:** the boot test `sh -c "sleep 1; echo done"` passes without preemption, as the shell waits in `wait4` while `sleep` runs; the test above needs it.
 
-### Step 7: interactive shell: signals and job control
+### Step 7a: non-canonical mode and `ppoll`
 
-- **Delivers:** signal delivery (the signal frame on the user stack, `SA_RESTORER`, `rt_sigreturn`); default actions; `kill`; sessions and process groups (`setsid`, `setpgid`, `getpgid`, `TIOCSCTTY`, `TIOCSPGRP`, `TIOCGPGRP`); `^C` sending SIGINT to the foreground process group; raw mode (`VMIN`, `VTIME`) for `ash`'s line editing. With no `init=`, the kernel runs `/bin/sh`.
+- **Delivers:** the terminal's non-canonical mode, which `ash`'s line editing sets: without `ICANON`, each typed byte is ready to read at once, after the line typed before it, and echoes only with `ECHO`; a console `read` with `VMIN` 0 returns at once, even with nothing to read. `ppoll`, which `poll` is on aarch64: it reads its timeout, then its entries, and writes them back with their returned events; with none ready, it waits, with no end or until its timeout, and typed bytes may make the console ready. The kernel's state keeps the entries while the call waits.
+- **Proofs:**
+  - Non-canonical input: each typed byte is a line of its own for `read`, as `tty::cook` says; leaving canonical mode makes the line being edited readable.
+  - `ppoll` checks as Linux does, in Linux's order: `EFAULT` for a timeout it cannot read, `EINVAL` for an invalid one, then `EINVAL` for a signal mask whose size is not 8 or for more entries than `RLIMIT_NOFILE` (1024), then `EFAULT` for entries it cannot read, or write back.
+  - Each entry's returned events are as `revents` says: none for a negative descriptor; `POLLNVAL` for one not open; otherwise what the file is ready for, masked by the events asked and `POLLERR` and `POLLHUP`. The console has input exactly when the terminal has bytes for a `read`; every other file always has input and room.
+  - With an entry ready, or a timeout of 0, `ppoll` returns at once the number of entries with events; otherwise it waits, and returns once typed bytes make an entry ready, or 0 once the time since boot reaches its deadline.
+- **Boot test:** with `init=/bin/sh`, typing `echo X$((6*8`, DEL, `7))`, Enter, then `exit 4`, Enter, prints `X42`, then `toykernel: init exited with status 4`, and reports no unimplemented syscall.
+- **Checks:** unit tests read each byte at once in non-canonical mode, read with `VMIN` 0 without waiting, report each kind of entry, wait for a line or a byte on the console, time out, return at once with a timeout of 0, and check `ppoll`'s errors in order. As controls, `ppoll` reporting no event for a closed descriptor, waiting with a timeout of 0, or not failing a short write back, makes Verus reject the code; the console always having input makes a unit test fail; and `ppoll` unimplemented makes the boot test fail.
+- **Shortcuts:** a `VMIN` above 1 counts as 1, and `VTIME` is ignored. `ppoll`'s signal mask is checked for its size only, neither read nor applied: step 7c applies it while the call waits. `ISIG`'s characters are ordinary bytes until step 7d.
+
+### Steps 7b to 7d: interactive shell: signals and job control
+
+- **Delivers:** 7b: sessions and process groups (`setsid`, `setpgid`, `getpgid`, `TIOCSCTTY`, `TIOCSPGRP`, `TIOCGPGRP`). 7c: signal delivery (the signal frame on the user stack, `SA_RESTORER`, `rt_sigreturn`); default actions; `kill`. 7d: `^C` sending SIGINT, and `^Z` SIGTSTP, to the foreground process group; stopped processes. With no `init=`, the kernel runs `/bin/sh`.
 - **Proofs:** a blocked (masked) signal is never delivered. `rt_sigreturn` restores exactly the context saved in the signal frame. A signal sent to a process group reaches exactly that group's members. `^C` signals only the foreground group.
 - **Boot test:** at the prompt, typing `echo hi` prints `hi`. Typing `sleep 100`, then `^C`, returns to the prompt within 2 seconds. Typing `exit` prints `toykernel: init exited with status 0`.
 - **Manual check:** run `just kernel-run`. A prompt ending in `#` followed by a space appears. Type `echo hi`, press Enter, check for `hi`. Type `sleep 100`, press Enter, press `Ctrl-C`, and check that the prompt returns. Type `exit`, press Enter, and check for the exit line.
@@ -328,5 +340,6 @@ Prove that the MMU's four-level walk over the descriptors the HAL writes to the 
 | 6e1: signal actions | done |
 | 6e2: `mprotect` | done |
 | 6e3: preemption | done |
-| 7: interactive shell | not started |
+| 7a: non-canonical mode and `ppoll` | done |
+| 7b to 7d: interactive shell | not started |
 | 8: target utilities and differential testing | not started |
