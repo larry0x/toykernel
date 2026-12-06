@@ -57,7 +57,8 @@ pub open spec fn permitted(mode: u32, owner: u32, group: u32, creds: Creds, mask
 }
 
 /// [`permitted`], computed.
-pub fn permission(mode: u32, owner: u32, group: u32, creds: Creds, mask: u32) -> (r: bool)
+pub(in crate::core) fn permission(mode: u32, owner: u32, group: u32, creds: Creds, mask: u32) -> (r:
+    bool)
     ensures
         r == permitted(mode, owner, group, creds, mask),
 {

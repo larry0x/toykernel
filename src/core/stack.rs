@@ -137,7 +137,7 @@ pub const MAX_STRINGS: usize = 256;
 /// `aux`, to which it adds `AT_RANDOM`, pointing to `random`, and
 /// `AT_EXECFN`, pointing to the first argument. Returns `None` if it does not
 /// fit.
-pub fn initial_stack(
+pub(in crate::core) fn initial_stack(
     top: u64,
     bottom: u64,
     args: &[Vec<u8>],

@@ -337,7 +337,7 @@ impl Files {
     }
 
     /// No descriptor open.
-    pub fn new() -> (r: Files)
+    pub(in crate::core) fn new() -> (r: Files)
         ensures
             r.wf(),
             forall|d: int| 0 <= d < MAX_FDS ==> !#[trigger] r.is_open(d),
@@ -369,7 +369,7 @@ impl Files {
     }
 
     /// Descriptor `d`, if it is open.
-    pub fn fd_of(&self, d: u64) -> (r: Option<Fd>)
+    pub(in crate::core) fn fd_of(&self, d: u64) -> (r: Option<Fd>)
         requires
             self.wf(),
         ensures
@@ -387,7 +387,7 @@ impl Files {
     }
 
     /// The open file descriptor `d` refers to, if it is open.
-    pub fn get(&self, d: u64) -> (r: Option<OpenFile>)
+    pub(in crate::core) fn get(&self, d: u64) -> (r: Option<OpenFile>)
         requires
             self.wf(),
         ensures
@@ -408,7 +408,7 @@ impl Files {
     }
 
     /// Whether every descriptor is open.
-    pub fn full(&self) -> (r: bool)
+    pub(in crate::core) fn full(&self) -> (r: bool)
         requires
             self.wf(),
         ensures
@@ -500,7 +500,10 @@ impl Files {
     /// Opens `file` on the lowest closed descriptor, which `execve` closes
     /// if `cloexec`. With no descriptor closed, `EMFILE`; with no slot free
     /// for an open file, `ENFILE`; both change nothing.
-    pub fn open_file(&mut self, file: OpenFile, cloexec: bool) -> (r: Result<usize, i64>)
+    pub(in crate::core) fn open_file(&mut self, file: OpenFile, cloexec: bool) -> (r: Result<
+        usize,
+        i64,
+    >)
         requires
             old(self).wf(),
         ensures
@@ -572,7 +575,7 @@ impl Files {
     /// Closes descriptor `d`, and frees its open file if no other
     /// descriptor refers to it. Returns whether `d` was open; if it was
     /// not, nothing changes.
-    pub fn close(&mut self, d: u64) -> (r: bool)
+    pub(in crate::core) fn close(&mut self, d: u64) -> (r: bool)
         requires
             old(self).wf(),
         ensures
@@ -619,7 +622,10 @@ impl Files {
     /// descriptor `d` refers to, as `F_DUPFD` does. `EBADF` if `d` is not
     /// open, `EMFILE` if every descriptor from `min` is; both change
     /// nothing.
-    pub fn dup(&mut self, d: u64, min: usize, cloexec: bool) -> (r: Result<usize, i64>)
+    pub(in crate::core) fn dup(&mut self, d: u64, min: usize, cloexec: bool) -> (r: Result<
+        usize,
+        i64,
+    >)
         requires
             old(self).wf(),
         ensures
@@ -672,7 +678,10 @@ impl Files {
     /// Makes descriptor `n` refer to the open file descriptor `d` refers
     /// to, as `dup3` does, first closing `n` if it is open. `EBADF` if `d`
     /// is not open, changing nothing.
-    pub fn dup_to(&mut self, d: u64, n: usize, cloexec: bool) -> (r: Result<(), i64>)
+    pub(in crate::core) fn dup_to(&mut self, d: u64, n: usize, cloexec: bool) -> (r: Result<
+        (),
+        i64,
+    >)
         requires
             old(self).wf(),
             n < MAX_FDS,
@@ -747,7 +756,7 @@ impl Files {
     }
 
     /// Sets whether `execve` closes open descriptor `d`.
-    pub fn set_cloexec(&mut self, d: usize, cloexec: bool)
+    pub(in crate::core) fn set_cloexec(&mut self, d: usize, cloexec: bool)
         requires
             old(self).wf(),
             old(self).is_open(d as int),
@@ -772,7 +781,7 @@ impl Files {
 
     /// Replaces the open file descriptor `d` refers to, shared with every
     /// descriptor that refers to it, with `file`.
-    pub fn set_file(&mut self, d: usize, file: OpenFile)
+    pub(in crate::core) fn set_file(&mut self, d: usize, file: OpenFile)
         requires
             old(self).wf(),
             old(self).is_open(d as int),
@@ -844,7 +853,7 @@ impl Files {
     /// A copy of the running process's descriptors, for a child it forks:
     /// they refer to the same open files, which count the copy's references
     /// as other processes'.
-    pub fn fork(&mut self) -> (r: Fds)
+    pub(in crate::core) fn fork(&mut self) -> (r: Fds)
         requires
             old(self).wf(),
             forall|i: int|
@@ -920,7 +929,7 @@ impl Files {
     /// process runs, and returns the descriptors that were. Their open files
     /// count the references of the descriptors returned as other
     /// processes', and no longer those of `fds`.
-    pub fn switch(&mut self, fds: Fds) -> (r: Fds)
+    pub(in crate::core) fn switch(&mut self, fds: Fds) -> (r: Fds)
         requires
             old(self).wf(),
             fds.wf(),

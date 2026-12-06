@@ -259,7 +259,9 @@ pub proof fn lemma_shared_bound(s: Seq<Proc>, i: int)
 
 /// The first of `zombies` that is a child of `parent` and that `target`
 /// selects.
-pub fn find_zombie(zombies: &[Zombie], parent: u32, target: i32) -> (r: Option<usize>)
+pub(in crate::core) fn find_zombie(zombies: &[Zombie], parent: u32, target: i32) -> (r: Option<
+    usize,
+>)
     ensures
         match r {
             Some(k) => first_zombie(zombies@, parent, target, k as int),
@@ -286,7 +288,7 @@ pub fn find_zombie(zombies: &[Zombie], parent: u32, target: i32) -> (r: Option<u
 }
 
 /// Whether one of `procs` is a child of `parent` that `target` selects.
-pub fn has_proc(procs: &[Proc], parent: u32, target: i32) -> (r: bool)
+pub(in crate::core) fn has_proc(procs: &[Proc], parent: u32, target: i32) -> (r: bool)
     ensures
         r == proc_for(procs@, parent, target),
 {
@@ -310,7 +312,7 @@ pub fn has_proc(procs: &[Proc], parent: u32, target: i32) -> (r: bool)
 }
 
 /// The first of `procs` that may run.
-pub fn first_runnable(procs: &[Proc], zombies: &[Zombie]) -> (r: Option<usize>)
+pub(in crate::core) fn first_runnable(procs: &[Proc], zombies: &[Zombie]) -> (r: Option<usize>)
     ensures
         match r {
             Some(k) => chosen(procs@, zombies@, k as int),
@@ -338,7 +340,7 @@ pub fn first_runnable(procs: &[Proc], zombies: &[Zombie]) -> (r: Option<usize>)
 }
 
 /// `zombies` with the children of `pid` given to init.
-pub fn adopt_zombies_of(zombies: &[Zombie], pid: u32) -> (r: Vec<Zombie>)
+pub(in crate::core) fn adopt_zombies_of(zombies: &[Zombie], pid: u32) -> (r: Vec<Zombie>)
     ensures
         r@ == adopt_zombies(zombies@, pid),
 {
@@ -370,7 +372,7 @@ pub fn adopt_zombies_of(zombies: &[Zombie], pid: u32) -> (r: Vec<Zombie>)
 }
 
 /// Gives the children of `pid` among `procs` to init.
-pub fn adopt(procs: &mut Vec<Proc>, pid: u32)
+pub(in crate::core) fn adopt(procs: &mut Vec<Proc>, pid: u32)
     ensures
         final(procs)@ == adopt_procs(old(procs)@, pid),
 {

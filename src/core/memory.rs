@@ -329,7 +329,7 @@ impl Memory {
     }
 
     /// The page tables, for the HAL to write.
-    pub fn tables(&self) -> (r: &PageTables)
+    pub(in crate::core) fn tables(&self) -> (r: &PageTables)
         ensures
             self.wf() ==> r.wf(),
             forall|v: u64| #[trigger] r.translate(v) == self.translate(v),
@@ -341,7 +341,7 @@ impl Memory {
     /// table from `frames`. Every frame allocated in `frames` before is
     /// another's: this memory never touches it. On failure, `frames` is as
     /// it was.
-    pub fn new(frames: &mut FrameAllocator, brk_start: u64) -> (r: Option<Self>)
+    pub(in crate::core) fn new(frames: &mut FrameAllocator, brk_start: u64) -> (r: Option<Self>)
         requires
             old(frames).wf(),
             forall|f: u64| old(frames).frames().contains(f) ==> f < FRAME_LIMIT,
@@ -386,9 +386,12 @@ impl Memory {
     /// frame; or, if `vpn` is mapped or no frame is left, maps nothing and
     /// returns `None`. The frame was unallocated: it is no other page's, no
     /// table's, and not the kernel's.
-    pub fn map_page(&mut self, frames: &mut FrameAllocator, vpn: u64, flags: Flags) -> (r: Option<
-        u64,
-    >)
+    pub(in crate::core) fn map_page(
+        &mut self,
+        frames: &mut FrameAllocator,
+        vpn: u64,
+        flags: Flags,
+    ) -> (r: Option<u64>)
         requires
             old(self).wf(),
             old(self).fits(*old(frames)),
@@ -724,7 +727,12 @@ impl Memory {
     /// translation changes. Splitting a reservation in two adds a range: if
     /// that would pass [`MAX_RESERVATIONS`], it changes nothing and returns
     /// false, as Linux's `munmap` fails with ENOMEM past its map count.
-    pub fn munmap(&mut self, frames: &mut FrameAllocator, first: u64, count: u64) -> (r: bool)
+    pub(in crate::core) fn munmap(
+        &mut self,
+        frames: &mut FrameAllocator,
+        first: u64,
+        count: u64,
+    ) -> (r: bool)
         requires
             old(self).wf(),
             old(self).fits(*old(frames)),
@@ -863,7 +871,10 @@ impl Memory {
     /// heap's start, past the room for it, or no frame is left, changes
     /// nothing and returns the old break, as Linux does. Returns the frames
     /// it mapped, which the HAL must zero before user code runs.
-    pub fn brk(&mut self, frames: &mut FrameAllocator, addr: u64) -> (r: (u64, Vec<u64>))
+    pub(in crate::core) fn brk(&mut self, frames: &mut FrameAllocator, addr: u64) -> (r: (
+        u64,
+        Vec<u64>,
+    ))
         requires
             old(self).wf(),
             old(self).fits(*old(frames)),
@@ -929,8 +940,12 @@ impl Memory {
     /// freed addresses keeps a loop of `mmap` and `munmap` from growing the
     /// page tables. Returns the address and the frames to zero; or `None` if
     /// no room or frame is left, changing nothing.
-    pub fn mmap(&mut self, frames: &mut FrameAllocator, pages: u64, flags: Option<Flags>) -> (r:
-        Option<(u64, Vec<u64>)>)
+    pub(in crate::core) fn mmap(
+        &mut self,
+        frames: &mut FrameAllocator,
+        pages: u64,
+        flags: Option<Flags>,
+    ) -> (r: Option<(u64, Vec<u64>)>)
         requires
             old(self).wf(),
             old(self).fits(*old(frames)),
@@ -1131,7 +1146,7 @@ impl Memory {
 
     /// Frees every frame this memory owns: its pages' and its tables'.
     /// Afterwards the frames allocated are exactly the others'.
-    pub fn release(self, frames: &mut FrameAllocator)
+    pub(in crate::core) fn release(self, frames: &mut FrameAllocator)
         requires
             self.wf(),
             self.fits(*old(frames)),
@@ -1168,7 +1183,9 @@ impl Memory {
     /// copy's, for the HAL to copy. Every frame allocated before is the
     /// copy's others'. Without frames enough, `None`, with the frames
     /// allocated as they were.
-    pub fn copy(&self, frames: &mut FrameAllocator) -> (r: Option<(Memory, Vec<(u64, u64)>)>)
+    pub(in crate::core) fn copy(&self, frames: &mut FrameAllocator) -> (r: Option<
+        (Memory, Vec<(u64, u64)>),
+    >)
         requires
             self.wf(),
             self.fits(*old(frames)),

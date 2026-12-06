@@ -152,7 +152,7 @@ proof fn lemma_page_bits(frame: u64, attr: u64, ro: u64, user: u64, pxn: u64, ux
 }
 
 /// The page descriptor for `m`. Decoding it gives back `m`.
-pub fn encode_page(m: Mapping) -> (d: u64)
+pub(in crate::core) fn encode_page(m: Mapping) -> (d: u64)
     requires
         m.frame < FRAME_LIMIT,
     ensures
@@ -201,7 +201,7 @@ pub fn encode_page(m: Mapping) -> (d: u64)
 
 /// The table descriptor pointing to the table in frame `frame`. Decoding it
 /// gives back `frame`.
-pub fn encode_table(frame: u64) -> (d: u64)
+pub(in crate::core) fn encode_table(frame: u64) -> (d: u64)
     requires
         frame < FRAME_LIMIT,
     ensures
@@ -368,6 +368,9 @@ pub enum MapError {
     TooManyTables,
     /// The page is mapped already.
     AlreadyMapped,
+    /// The kernel's layout has regions that overlap, or that lie past what
+    /// the tables translate, or frames that do.
+    BadLayout,
 }
 
 /// The most tables a tree may have: 4 GiB of tables, far more than RAM can
@@ -768,7 +771,7 @@ impl PageTables {
     }
 
     /// Tables with one level-0 table, in `frame`, which maps nothing.
-    pub fn new(frame: u64) -> (r: Self)
+    pub(in crate::core) fn new(frame: u64) -> (r: Self)
         requires
             frame < FRAME_LIMIT,
         ensures
@@ -823,8 +826,36 @@ impl PageTables {
         self.frames.len()
     }
 
+    /// The frame of the level-0 table, which TTBR0 or TTBR1 points to.
+    pub fn root(&self) -> (r: u64)
+        requires
+            self.wf(),
+        ensures
+            r == self.frame(0),
+    {
+        self.frames[0]
+    }
+
+    /// The frame of table `t`, if there is one.
+    pub fn frame_of(&self, t: usize) -> (r: Option<u64>)
+        requires
+            self.wf(),
+        ensures
+            r == if t < self.len() {
+                Some(self.frame(t as int))
+            } else {
+                None
+            },
+    {
+        if t < self.frames.len() {
+            Some(self.frames[t])
+        } else {
+            None
+        }
+    }
+
     /// The frame of table `t`.
-    pub fn table_frame(&self, t: usize) -> (r: u64)
+    pub(in crate::core) fn table_frame(&self, t: usize) -> (r: u64)
         requires
             self.wf(),
             t < self.len(),
@@ -837,7 +868,7 @@ impl PageTables {
     /// Unmaps virtual page `vpn`, and returns what it mapped to, if
     /// anything. Afterwards `vpn` translates to nothing, and no other page's
     /// translation changes.
-    pub fn unmap(&mut self, vpn: u64) -> (r: Option<Mapping>)
+    pub(in crate::core) fn unmap(&mut self, vpn: u64) -> (r: Option<Mapping>)
         requires
             old(self).wf(),
             vpn < VPN_LIMIT,
@@ -919,7 +950,7 @@ impl PageTables {
     }
 
     /// Frees every table's frame, giving `frames` back what the tables took.
-    pub fn release(&self, frames: &mut FrameAllocator)
+    pub(in crate::core) fn release(&self, frames: &mut FrameAllocator)
         requires
             self.wf(),
             old(frames).wf(),
@@ -977,7 +1008,7 @@ impl PageTables {
     }
 
     /// What virtual page `vpn` translates to: [`PageTables::translate`], computed.
-    pub fn lookup(&self, vpn: u64) -> (r: Option<Mapping>)
+    pub(in crate::core) fn lookup(&self, vpn: u64) -> (r: Option<Mapping>)
         requires
             self.wf(),
             vpn < VPN_LIMIT,
@@ -1024,7 +1055,7 @@ impl PageTables {
     }
 
     /// Frees the frame of every page the tables map, and no other frame.
-    pub fn free_pages(&self, frames: &mut FrameAllocator)
+    pub(in crate::core) fn free_pages(&self, frames: &mut FrameAllocator)
         requires
             self.wf(),
             old(frames).wf(),
@@ -1182,7 +1213,7 @@ impl PageTables {
 
     /// Every page the tables map, with its mapping; a page may be listed
     /// more than once.
-    pub fn pages(&self) -> (r: Vec<(u64, Mapping)>)
+    pub(in crate::core) fn pages(&self) -> (r: Vec<(u64, Mapping)>)
         requires
             self.wf(),
         ensures
@@ -1303,7 +1334,21 @@ impl PageTables {
 
     /// The hardware descriptor for entry `k` of table `t`: what the HAL
     /// writes at offset `8 * k` of table `t`'s frame.
-    pub fn descriptor(&self, t: usize, k: usize) -> (d: u64)
+    /// The hardware descriptor for entry `k` of table `t`, if there is one.
+    pub fn descriptor_of(&self, t: usize, k: usize) -> (d: Option<u64>)
+        requires
+            self.wf(),
+        ensures
+            d is Some <==> t < self.len() && k < ENTRIES,
+    {
+        if t < self.frames.len() && k < ENTRIES {
+            Some(self.descriptor(t, k))
+        } else {
+            None
+        }
+    }
+
+    pub(in crate::core) fn descriptor(&self, t: usize, k: usize) -> (d: u64)
         requires
             self.wf(),
             t < self.len(),
@@ -1454,10 +1499,8 @@ impl PageTables {
     /// Maps virtual page `vpn` to `m`, taking frames for new tables from
     /// `frames`. On success, `vpn` translates to `m`, and no other page's
     /// translation changes. On failure, no translation changes.
-    pub fn map(&mut self, frames: &mut FrameAllocator, vpn: u64, m: Mapping) -> (r: Result<
-        (),
-        MapError,
-    >)
+    pub(in crate::core) fn map(&mut self, frames: &mut FrameAllocator, vpn: u64, m: Mapping) -> (r:
+        Result<(), MapError>)
         requires
             old(self).wf(),
             old(frames).wf(),
@@ -1681,12 +1724,42 @@ fn kernel_flags_of(layout: &KernelLayout, f: u64) -> (r: Flags)
     }
 }
 
+/// The kernel's page tables, as [`build_kernel_tables`] makes them, after
+/// checking `layout` and the frames: `BadLayout` if a region overlaps
+/// another, or lies past what the tables translate, or a frame does, which
+/// changes nothing.
+pub fn kernel_tables(frames: &mut FrameAllocator, layout: KernelLayout) -> (r: Result<
+    PageTables,
+    MapError,
+>)
+    requires
+        old(frames).wf(),
+    ensures
+        final(frames).wf(),
+        final(frames).frames() == old(frames).frames(),
+        r is Err ==> forall|f: u64| #[trigger]
+            final(frames).allocated().contains(f) <==> old(frames).allocated().contains(f),
+        r matches Ok(tables) ==> tables.wf(),
+{
+    let ok = frames.below(FRAME_LIMIT) && layout.ram_start <= layout.ram_end && layout.ram_end
+        <= VPN_LIMIT && layout.uart < VPN_LIMIT && !(layout.ram_start <= layout.uart && layout.uart
+        < layout.ram_end) && layout.gic_start <= layout.gic_end && layout.gic_end <= VPN_LIMIT && (
+    layout.gic_end <= layout.ram_start || layout.ram_end <= layout.gic_start) && !(layout.gic_start
+        <= layout.uart && layout.uart < layout.gic_end) && layout.rtc < VPN_LIMIT && !(
+    layout.ram_start <= layout.rtc && layout.rtc < layout.ram_end) && !(layout.gic_start
+        <= layout.rtc && layout.rtc < layout.gic_end) && layout.rtc != layout.uart;
+    if !ok {
+        return Err(MapError::BadLayout);
+    }
+    build_kernel_tables(frames, layout)
+}
+
 /// The kernel's page tables, with frames from `frames`: every frame of the
 /// RAM mapped to itself with [`kernel_flags`], and the frames of the UART,
 /// the real-time clock, and the interrupt controller mapped to themselves
 /// as device memory. On
 /// failure, the frames the tables took are freed.
-pub fn kernel_tables(frames: &mut FrameAllocator, layout: KernelLayout) -> (r: Result<
+fn build_kernel_tables(frames: &mut FrameAllocator, layout: KernelLayout) -> (r: Result<
     PageTables,
     MapError,
 >)
@@ -2011,5 +2084,27 @@ mod tests {
             .map(|vpn| (vpn, tables.lookup(vpn).unwrap()))
             .collect();
         assert_eq!(listed, expected);
+    }
+
+    #[test]
+    fn refuses_a_layout_whose_regions_overlap() {
+        let mut frames = FrameAllocator::new(0x40000, 600);
+        let layout = KernelLayout {
+            ram_start: 0x40000,
+            ram_end: 0x40000 + 600,
+            text_start: 0x40000,
+            text_end: 0x40000,
+            rodata_end: 0x40000,
+            // The UART inside the RAM.
+            uart: 0x40010,
+            rtc: 0x9010,
+            gic_start: 0x8000,
+            gic_end: 0x8002,
+        };
+        assert_eq!(
+            kernel_tables(&mut frames, layout).err(),
+            Some(MapError::BadLayout)
+        );
+        assert_eq!(frames.alloc(), Some(0x40000));
     }
 }
