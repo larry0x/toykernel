@@ -140,3 +140,7 @@ As of 2026-12-04:
 ## Plan
 
 The steps, each with its deliverables, proofs, and checks, and the progress so far, are in [`PLAN.md`](PLAN.md).
+
+## License
+
+(c) 2026 larry0x, licensed under the [Apache-2.0](LICENSE) license.
