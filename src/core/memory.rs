@@ -173,6 +173,17 @@ impl Memory {
     {
     }
 
+    /// An allocator a memory fits is well formed, its frames below
+    /// [`FRAME_LIMIT`].
+    pub proof fn lemma_fits_frames(&self, frames: FrameAllocator)
+        requires
+            self.fits(frames),
+        ensures
+            frames.wf(),
+            forall|f: u64| frames.frames().contains(f) ==> f < FRAME_LIMIT,
+    {
+    }
+
     /// A memory that fits an allocator owns only frames allocated there.
     pub proof fn lemma_owns_allocated(&self, frames: FrameAllocator, f: u64)
         requires
@@ -318,7 +329,11 @@ impl Memory {
     }
 
     /// The page tables, for the HAL to write.
-    pub fn tables(&self) -> &PageTables {
+    pub fn tables(&self) -> (r: &PageTables)
+        ensures
+            self.wf() ==> r.wf(),
+            forall|v: u64| #[trigger] r.translate(v) == self.translate(v),
+    {
         &self.tables
     }
 

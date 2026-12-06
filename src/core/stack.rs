@@ -156,6 +156,7 @@ pub fn initial_stack(
             &&& image.sp % 16 == 0
             &&& bottom <= image.sp
             &&& image.sp + 8 * image.words@.len() <= image.bytes_at
+            &&& image.words@.len() >= 2
             &&& image.bytes_at + image.bytes@.len() <= top
             &&& image.words@[0] == argc
             &&& forall|i: int|
