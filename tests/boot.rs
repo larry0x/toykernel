@@ -17,11 +17,12 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 /// What the kernel prints when something went wrong that it cannot carry on
 /// from. Each ends in a power-off as clean as a normal end, so only the
 /// output tells them apart.
-const FAILURES: [&str; 4] = [
+const FAILURES: [&str; 5] = [
     "toykernel: panic",
     "toykernel: kernel fault",
     "toykernel: unexpected exception",
-    "toykernel: init faulted",
+    "toykernel: user code faulted",
+    "toykernel: user code trapped",
 ];
 
 /// Boots the kernel with `cmdline` as its command line, and returns what it

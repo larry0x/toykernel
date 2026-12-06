@@ -58,7 +58,7 @@ extern "C" fn handle_user_trap(frame: &mut TrapFrame) {
             let address = far();
             writeln!(
                 Uart,
-                "toykernel: init faulted: {kind} at level {level} on {address:#x}, from {:#x}",
+                "toykernel: user code faulted: {kind} at level {level} on {address:#x}, from {:#x}",
                 frame.elr
             )
             .ok();
@@ -67,7 +67,7 @@ extern "C" fn handle_user_trap(frame: &mut TrapFrame) {
         class => {
             writeln!(
                 Uart,
-                "toykernel: init trapped: exception class {class:#x}, from {:#x}",
+                "toykernel: user code trapped: exception class {class:#x}, from {:#x}",
                 frame.elr
             )
             .ok();
