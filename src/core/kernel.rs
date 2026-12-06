@@ -7720,6 +7720,22 @@ proof fn lemma_total_split(segments: Seq<(u64, u64)>, from: int, to: int)
 {
 }
 
+/// Once segment `next` of a `writev` that had written `done` bytes is
+/// written, making `written`, what is left fits as it did.
+proof fn lemma_writev_next(segments: Seq<(u64, u64)>, next: int, done: u64, written: u64)
+    requires
+        writev_ok(segments, next, done),
+        next + 1 < segments.len(),
+        written as int == done as int + segments[next].1,
+    ensures
+        writev_ok(segments, next + 1, written),
+        0 < segments[next + 1].1,
+{
+    lemma_total_split(segments, next, segments.len() as int);
+    assert(user_range(segments[next + 1].0, segments[next + 1].1));
+    assert(done as int + total(segments, next, segments.len() as int) <= MAX_RW_COUNT);
+}
+
 /// A total is never negative.
 proof fn lemma_total_nonnegative(segments: Seq<(u64, u64)>, from: int, to: int)
     ensures
@@ -8521,20 +8537,8 @@ fn writev_done(state: &mut KernelState, bytes: &[u8], next: usize, off: u64, don
         let following = state.segments[next + 1];
         proof {
             // The segment is done: what is left fits as it did.
-            let segs = state.segments@;
-            let len = segs.len() as int;
-            assert(segment == segs[next as int]);
-            assert(off2 == segment.1);
-            assert(total as int == done as int + segs[next as int].1);
-            assert(next + 1 < len && len <= UIO_MAXIOV);
-            lemma_total_split(segs, next as int, len);
-            assert(done as int + self::total(segs, next as int, len) <= MAX_RW_COUNT);
-            assert(total as int + self::total(segs, next + 1, len) <= MAX_RW_COUNT);
-            assert(forall|i: int|
-                0 <= i < segs.len() ==> user_range(#[trigger] segs[i].0, segs[i].1) && segs[i].1
-                    > 0);
-            assert(writev_ok(segs, next + 1, total));
-            assert(0 < segs[next + 1].1);
+            assert(segment == state.segments@[next as int] && off2 == segment.1);
+            lemma_writev_next(state.segments@, next as int, done, total);
         }
         state.pending = Pending::WritevData { next: next + 1, off: 0, done: total };
         actions.push(
