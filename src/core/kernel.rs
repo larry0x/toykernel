@@ -1489,6 +1489,11 @@ impl KernelState {
         }
     }
 
+    /// This state, with `other`'s processes.
+    pub closed spec fn with_procs_of(self, other: KernelState) -> KernelState {
+        KernelState { procs: other.procs, ..self }
+    }
+
     /// This state, with `other`'s pipes.
     pub closed spec fn with_pipes_of(self, other: KernelState) -> KernelState {
         KernelState { pipes: other.pipes, ..self }
@@ -2608,20 +2613,47 @@ pub open spec fn pipe_view(a: KernelState) -> Seq<(nat, bool, bool)> {
     )
 }
 
-/// Whether `m2` is `m`, after an event from `a`, once the stored waits
-/// heard of what it did to the pipes: if bytes moved through one, or an
-/// end of one closed, as [`pipe_view`] shows, each wait on a pipe, or on a
-/// `ppoll`, wakes, as [`procs::stir`] says.
+/// Whether `m2` and `acts2` are `m` and `acts`, after an event from `a`,
+/// once the waits heard of what it did to the pipes: if bytes moved
+/// through one, or an end of one closed, as [`pipe_view`] shows, each
+/// stored wait on a pipe, or on a `ppoll`, wakes, as [`procs::stir`] says;
+/// and the running process, if it waits in the HAL, instead of waiting on,
+/// runs its call on a pipe again, or looks at its `ppoll`'s entries again,
+/// as [`poll_goes_on`] says, as when a signal it ignores ended the last
+/// writer while it waited.
 ///
 /// shortcut: every pipe's waits wake, where Linux wakes the waits on the
 /// pipe that changed; each looks again, and waits on, but one woken with a
 /// caught signal pending runs again after the handler, where Linux's would
 /// return `EINTR`; wake each pipe's own waits once that matters.
-pub open spec fn stirred_spec(a: KernelState, m: KernelState, m2: KernelState) -> bool {
-    if pipe_view(m) != pipe_view(a) {
-        m.but_procs(m2) && m2.procs() == procs::stir(m.procs())
+pub open spec fn stirred_spec(
+    a: KernelState,
+    m: KernelState,
+    m2: KernelState,
+    acts: Seq<Action>,
+    acts2: Seq<Action>,
+) -> bool {
+    // The actions but the wait they end with, if they do.
+    let head = if acts.len() > 0 && (acts.last() is Block || acts.last() is SleepUntil) {
+        acts.drop_last()
     } else {
-        m2 == m
+        acts
+    };
+    if pipe_view(m) != pipe_view(a) {
+        &&& m2.procs() == procs::stir(m.procs())
+        &&& match m.pending() {
+            Pending::PipeWait => {
+                &&& acts2 == head.push(Action::Restart)
+                &&& m2 == m.with_procs_of(m2).with_pending(Pending::Nothing)
+            },
+            Pending::Polling { fds, end } => {
+                &&& acts2.len() >= head.len() && acts2.take(head.len() as int) == head
+                &&& poll_goes_on(m, m2, fds, end, acts2.skip(head.len() as int))
+            },
+            _ => acts2 == acts && m.but_procs(m2),
+        }
+    } else {
+        m2 == m && acts2 == acts
     }
 }
 
@@ -7116,13 +7148,14 @@ pub fn step(state: &mut KernelState, event: Event) -> (actions: Vec<Action>)
             n2: KernelState,
             n3: KernelState,
             acts: Seq<Action>,
+            acts1: Seq<Action>,
             acts2: Seq<Action>,
             acts3: Seq<Action>,
             acts4: Seq<Action>,
         |
-            #![trigger stirred_spec(*old(state), m, m2), yield_spec(m2, n, acts, acts2), caught_spec(n, n2, acts2, acts3), halt_spec(n2, n3, acts3, acts4)]
-            event_spec(*old(state), m, event, acts) && stirred_spec(*old(state), m, m2)
-                && yield_spec(m2, n, acts, acts2) && caught_spec(n, n2, acts2, acts3) && halt_spec(
+            #![trigger stirred_spec(*old(state), m, m2, acts, acts1), yield_spec(m2, n, acts1, acts2), caught_spec(n, n2, acts2, acts3), halt_spec(n2, n3, acts3, acts4)]
+            event_spec(*old(state), m, event, acts) && stirred_spec(*old(state), m, m2, acts, acts1)
+                && yield_spec(m2, n, acts1, acts2) && caught_spec(n, n2, acts2, acts3) && halt_spec(
                 n2,
                 n3,
                 acts3,
@@ -7153,6 +7186,31 @@ pub fn step(state: &mut KernelState, event: Event) -> (actions: Vec<Action>)
     let after = pipe_view_of(state);
     if views_differ(before.as_slice(), after.as_slice()) {
         stir_waits(state);
+        let ghost s = *state;
+        let waits = matches!(actions.last(), Some(Action::Block) | Some(Action::SleepUntil(_)));
+        if let Pending::PipeWait = state.pending {
+            if waits {
+                actions.pop();
+            }
+            state.pending = Pending::Nothing;
+            actions.push(Action::Restart);
+            proof {
+                assert(*state == m.with_procs_of(*state).with_pending(Pending::Nothing));
+            }
+        } else if let Pending::Polling { fds, end } = state.pending {
+            if waits {
+                actions.pop();
+            }
+            let ghost head = actions@;
+            let mut more = poll_input(state, fds, end);
+            let ghost tail = more@;
+            actions.append(&mut more);
+            proof {
+                assert(actions@.take(head.len() as int) =~= head);
+                assert(actions@.skip(head.len() as int) =~= tail);
+                assert(s.pollfds() == m.pollfds() && s.pending() == m.pending());
+            }
+        }
     }
     proof {
         assert(before@ =~= after@ <==> pipe_view(*old(state)) =~= pipe_view(m)) by {
@@ -7172,6 +7230,7 @@ pub fn step(state: &mut KernelState, event: Event) -> (actions: Vec<Action>)
         }
     }
     let ghost m2 = *state;
+    let ghost acts1 = actions@;
     give_way(state, &mut actions);
     let ghost n = *state;
     let ghost acts2 = actions@;
@@ -7186,8 +7245,8 @@ pub fn step(state: &mut KernelState, event: Event) -> (actions: Vec<Action>)
     proof {
         assert(halt_spec(n2, n3, acts3, acts4));
         assert(event_spec(*old(state), m, event, acts));
-        assert(stirred_spec(*old(state), m, m2));
-        assert(yield_spec(m2, n, acts, acts2));
+        assert(stirred_spec(*old(state), m, m2, acts, acts1));
+        assert(yield_spec(m2, n, acts1, acts2));
         assert(caught_spec(n, n2, acts2, acts3));
         assert(!changes_cwd(*old(state), event) ==> m.cwd() == old(state).cwd());
         assert(!changes_files(*old(state), event) ==> m.files() == old(state).files());
@@ -23747,6 +23806,44 @@ mod tests {
                 .iter()
                 .any(|z| z.pid == child && z.ppid == 1 && z.status == 2)
         );
+    }
+
+    #[test]
+    fn a_reader_waiting_alone_wakes_once_a_typed_signal_ends_the_last_writer() {
+        // Init reads a pipe whose last write end its child holds; the child
+        // waits for a line, so init waits in the HAL.
+        let mut state = state();
+        let (rd, wr) = pipe(&mut state, 0);
+        let child = fork(&mut state);
+        syscall(&mut state, SYS_CLOSE, [wr, 0, 0, 0, 0, 0]);
+        state.procs[0].wait = Some(WaitFor {
+            want: procs::Want::Nothing,
+            status: 0,
+            rusage: 0,
+            restart: false,
+            saved: None,
+            on: procs::On::Console {
+                buf: 0x2000,
+                count: 16,
+                ready: false,
+            },
+            woke: false,
+        });
+        assert_eq!(
+            syscall(&mut state, SYS_READ, [rd, 0x2000, 10, 0, 0, 0]),
+            [Action::Block]
+        );
+        // Ctrl-C ends the child, which init's default ignores: init's read
+        // runs again, and finds the end of the file.
+        state.ctty = Some(Ctty {
+            sid: 1,
+            pgrp: state.job.pgid,
+        });
+        assert_eq!(
+            type_in(&mut state, &[3]),
+            [Action::Reap(child), intr_echo(), Action::Restart]
+        );
+        assert_eq!(read_all(&mut state, rd, 10), Err(vec![Action::Return(0)]));
     }
 
     #[test]
