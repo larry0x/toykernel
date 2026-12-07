@@ -201,6 +201,8 @@ pub const ESRCH: i64 = 3;
 
 pub const EINTR: i64 = 4;
 
+pub const EIO: i64 = 5;
+
 pub const SYS_GETTID: u64 = 178;
 
 pub const SYS_RT_SIGACTION: u64 = 134;
@@ -1802,11 +1804,14 @@ pub open spec fn block_spec(
     }
 }
 
-/// Whether `syscall` may run another process: exit, or a `wait4` that
-/// blocks.
-pub open spec fn switches(number: u64) -> bool {
+/// Whether `syscall` `number`, from the running process of `a`, may run
+/// another process: exit, a `wait4` that blocks, a signal that ends or
+/// stops the caller, or a use of the console from the background, as
+/// [`background`] says, whose signal may stop it.
+pub open spec fn switches(a: KernelState, number: u64) -> bool {
     number == SYS_EXIT || number == SYS_EXIT_GROUP || number == SYS_WAIT4 || number == SYS_KILL
-        || number == SYS_TKILL || number == SYS_TGKILL
+        || number == SYS_TKILL || number == SYS_TGKILL || ((number == SYS_READ || number
+        == SYS_WRITE || number == SYS_IOCTL) && background(a))
 }
 
 /// The size of the `struct sigaction` `rt_sigaction` reads and writes.
@@ -2211,24 +2216,35 @@ pub open spec fn console_read_spec(
     nonblock: bool,
     actions: Seq<Action>,
 ) -> bool {
-    let count = if count <= MAX_RW_COUNT {
-        count
+    // In the background, as Linux's `job_control`: SIGTTIN, or EIO if the
+    // process ignores it.
+    if background(a) {
+        if ignores(a, SIGTTIN) {
+            actions == seq![Action::Return((-EIO) as i64)] && b.pending() == a.pending() && b.tty()
+                == a.tty()
+        } else {
+            bg_spec(a, b, SIGTTIN, actions)
+        }
     } else {
-        MAX_RW_COUNT
-    };
-    if count == 0 {
-        actions == seq![Action::Return(0)] && b.pending() == a.pending() && b.tty() == a.tty()
-    } else if a.tty().lines().len() == 0 && polls(a.tty().settings()) {
-        // Non-canonical with VMIN 0: no wait, even without O_NONBLOCK.
-        actions == seq![Action::Return(0)] && b.pending() == a.pending() && b.tty() == a.tty()
-    } else if a.tty().lines().len() == 0 && nonblock {
-        actions == seq![Action::Return((-EAGAIN) as i64)] && b.pending() == a.pending() && b.tty()
-            == a.tty()
-    } else if a.tty().lines().len() == 0 {
-        actions == seq![Action::Block] && b.pending() == Pending::ConsoleRead { buf, count }
-            && b.tty() == a.tty()
-    } else {
-        offered(a, b, buf, count, actions)
+        let count = if count <= MAX_RW_COUNT {
+            count
+        } else {
+            MAX_RW_COUNT
+        };
+        if count == 0 {
+            actions == seq![Action::Return(0)] && b.pending() == a.pending() && b.tty() == a.tty()
+        } else if a.tty().lines().len() == 0 && polls(a.tty().settings()) {
+            // Non-canonical with VMIN 0: no wait, even without O_NONBLOCK.
+            actions == seq![Action::Return(0)] && b.pending() == a.pending() && b.tty() == a.tty()
+        } else if a.tty().lines().len() == 0 && nonblock {
+            actions == seq![Action::Return((-EAGAIN) as i64)] && b.pending() == a.pending()
+                && b.tty() == a.tty()
+        } else if a.tty().lines().len() == 0 {
+            actions == seq![Action::Block] && b.pending() == Pending::ConsoleRead { buf, count }
+                && b.tty() == a.tty()
+        } else {
+            offered(a, b, buf, count, actions)
+        }
     }
 }
 
@@ -3178,6 +3194,76 @@ pub open spec fn has_pid(a: KernelState, pid: u32, sid: Option<u32>) -> bool {
 /// session's.
 pub open spec fn controls(a: KernelState) -> bool {
     a.ctty() matches Some(c) && c.sid == a.job().sid
+}
+
+/// Whether the running process of `a` is in the background of the console:
+/// in the session the console controls, outside its foreground process
+/// group, as Linux's `__tty_check_change` checks.
+pub open spec fn background(a: KernelState) -> bool {
+    a.ctty() matches Some(c) && c.sid == a.job().sid && c.pgrp != a.job().pgid
+}
+
+/// Whether the running process of `a` blocks or ignores signal `sig`, as
+/// Linux's `is_ignored` says.
+pub open spec fn ignores(a: KernelState, sig: u64) -> bool {
+    a.blocked() & sig_bit(sig) != 0 || a.sigactions()[sig - 1].handler == SIG_IGN
+}
+
+/// What a call of the running process of `a`, in the background, that may
+/// not use the console does, as Linux's `__tty_check_change`: signal `sig`
+/// goes to its process group, as `kill_pgrp` sends it, the caller too;
+/// then the call runs again, as `ERESTARTSYS`: once the caller continues,
+/// if it stops; once its handler returns, if its action has `SA_RESTART`;
+/// otherwise it returns `EINTR` before the handler runs.
+/// shortcut: a process group is never orphaned, where Linux gives `EIO`
+/// to one.
+#[verifier::opaque]
+pub open spec fn bg_spec(a: KernelState, b: KernelState, sig: u64, actions: Seq<Action>) -> bool {
+    let init = a.pid() == INIT;
+    let (procs3, zombies3, ppid3, ctty3, signals3, ended) = kill_from(
+        a,
+        Who::Group(a.job().pgid),
+        sig,
+        a.procs(),
+        a.zombies(),
+        a.ppid(),
+        a.ctty(),
+        a.signals(),
+        0,
+        Seq::empty(),
+    );
+    let signals = sent(signals3, discards(a.blocked(), a.sigactions(), init, sig), sig);
+    let reaps = ended.map_values(|pid: u32| Action::Reap(pid));
+    let n = reaps.len() as int;
+    let (rest, fatal) = delivery(signals, a.blocked(), a.sigactions(), init, 1);
+    &&& actions.len() >= n && actions.take(n) == reaps
+    &&& match fatal {
+        Some(s) => exists|e: KernelState| #[trigger]
+            but_signals(a, e) && e.signals() == signals3 && e.procs() == procs3 && e.zombies()
+                == zombies3 && e.ppid() == ppid3 && e.ctty() == ctty3 && e.pending()
+                == Pending::Nothing && exit_spec(e, b, s as u16, actions.skip(n)),
+        None => match stop_of(rest, a.blocked(), a.sigactions(), init) {
+            Some(s) => {
+                &&& actions.len() > n && actions[n] == Action::Restart
+                &&& exists|e: KernelState| #[trigger]
+                    but_signals(a, e) && e.signals() == rest && e.procs() == procs3 && e.zombies()
+                        == zombies3 && e.ppid() == ppid3 && e.ctty() == ctty3 && e.pending()
+                        == Pending::Nothing && stop_spec(e, b, s, actions.skip(n + 1))
+            },
+            None => {
+                &&& actions.skip(n) == seq![
+                    if a.sigactions()[sig - 1].flags & SA_RESTART != 0 {
+                        Action::Restart
+                    } else {
+                        Action::Return((-EINTR) as i64)
+                    },
+                ]
+                &&& b.signals() == rest && b.procs() == procs3 && b.zombies() == zombies3
+                &&& b.ppid() == ppid3 && b.ctty() == ctty3 && but_signals(a, b)
+                &&& b.pending() == Pending::Nothing
+            },
+        },
+    }
 }
 
 /// The controlling terminal's `ioctl` requests.
@@ -5232,7 +5318,7 @@ pub open spec fn changes_files(a: KernelState, event: Event) -> bool {
         Event::Tick => true,
         Event::Syscall { number, .. } => number == SYS_CLOSE || number == SYS_DUP || number
             == SYS_DUP3 || number == SYS_FCNTL || number == SYS_LSEEK || number == SYS_CLONE
-            || switches(number),
+            || switches(a, number),
         Event::Copied { .. } => a.pending() is Read || a.pending() is Dents || a.pending() is Frame,
         Event::CopiedIn { .. } => a.pending() is OpenPath || a.pending() is ExecTable
             || a.pending() is SigmaskNew || a.pending() is SigactionNew || a.pending() is SigReturn
@@ -5269,7 +5355,7 @@ pub open spec fn changes_cwd(a: KernelState, event: Event) -> bool {
     ||| event is CopiedIn && (a.pending() is SigmaskNew || a.pending() is SigactionNew
         || a.pending() is ExecTable || a.pending() is SigReturn || a.pending() is SuspendMask || (
     a.pending() matches Pending::PathFor { call: PathCall::Chdir, .. }))
-    ||| event matches Event::Syscall { number, .. } && switches(number)
+    ||| event matches Event::Syscall { number, .. } && switches(a, number)
     ||| event is Tick
     ||| event is Copied && a.pending() is Frame
     ||| event matches Event::Input { bytes } && raises(a, bytes@)
@@ -5484,10 +5570,10 @@ fn syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> (actions: Ve
     ensures
         final(state).wf(),
         same_fs(*old(state), *final(state)),
-        !switches(number) ==> final(state).cwd() == old(state).cwd(),
+        !switches(*old(state), number) ==> final(state).cwd() == old(state).cwd(),
         number != SYS_READ ==> final(state).tty() == old(state).tty(),
         !(number == SYS_CLOSE || number == SYS_DUP || number == SYS_DUP3 || number == SYS_FCNTL
-            || number == SYS_LSEEK || number == SYS_CLONE || switches(number))
+            || number == SYS_LSEEK || number == SYS_CLONE || switches(*old(state), number))
             ==> final(state).files() == old(state).files(),
         syscall_spec(*old(state), *final(state), number, args, actions@),
 {
@@ -6560,6 +6646,116 @@ fn stop_running(state: &mut KernelState, s: u64) -> (actions: Vec<Action>)
         assert(stopped_to(a, *state, np, k as int, s));
     }
     actions
+}
+
+/// Sends `sig` to the running process's group, it too, and has its call
+/// run again, as [`bg_spec`] says.
+fn bg_signal(state: &mut KernelState, sig: u64) -> (actions: Vec<Action>)
+    requires
+        old(state).wf(),
+        1 <= sig <= NSIG,
+    ensures
+        final(state).wf(),
+        same_fs(*old(state), *final(state)),
+        final(state).tty() == old(state).tty(),
+        bg_spec(*old(state), *final(state), sig, actions@),
+{
+    reveal(bg_spec);
+    let ghost a = *state;
+    // A syscall has no copy pending.
+    state.pending = Pending::Nothing;
+    let mut ended: Vec<u32> = Vec::new();
+    let mut actions = Vec::new();
+    let g = state.job.pgid;
+    proof {
+        assert(but_signals(a, *state));
+    }
+    send_to(state, Ghost(a), Who::Group(g), sig, &mut ended, &mut actions);
+    proof {
+        assert(ended@.skip(0) =~= ended@);
+        assert(Seq::<Action>::empty() + ended@.map_values(|pid: u32| Action::Reap(pid))
+            =~= ended@.map_values(|pid: u32| Action::Reap(pid)));
+    }
+    let init = state.pid == INIT;
+    let drop = discards_of(state.blocked, &state.sigactions, init, sig);
+    let mine = sent_of(state.signals, drop, sig);
+    let (rest, fatal) = delivery_of(mine, state.blocked, &state.sigactions, init);
+    let ghost m = *state;
+    let ghost head = actions@;
+    if let Some(s) = fatal {
+        proof {
+            assert(but_signals(a, m));
+        }
+        let mut tail = exit_process(state, s as u16);
+        let ghost t = tail@;
+        actions.append(&mut tail);
+        proof {
+            assert(actions@.take(head.len() as int) =~= head);
+            assert(actions@.skip(head.len() as int) =~= t);
+        }
+        return actions;
+    }
+    state.signals = rest;
+    proof {
+        lemma_delivery_settles(mine, m.blocked, m.sigactions@, init, 1);
+        lemma_signals_running(
+            m.signals,
+            m.blocked,
+            m.sigactions@,
+            m.pid,
+            m.procs@,
+            rest,
+            m.blocked,
+            m.sigactions@,
+        );
+    }
+    if let Some(s) = stop_of_exec(rest, state.blocked, &state.sigactions, init) {
+        actions.push(Action::Restart);
+        let ghost e = *state;
+        let ghost h = actions@;
+        let mut tail = stop_running(state, s);
+        let ghost t = tail@;
+        actions.append(&mut tail);
+        proof {
+            assert(actions@.take(head.len() as int) =~= head);
+            assert(actions@.skip(h.len() as int) =~= t);
+            assert(but_signals(a, e));
+        }
+        return actions;
+    }
+    let r = if state.sigactions[(sig - 1) as usize].flags & SA_RESTART != 0 {
+        Action::Restart
+    } else {
+        Action::Return(-EINTR)
+    };
+    actions.push(r);
+    proof {
+        assert(actions@.take(head.len() as int) =~= head);
+        assert(actions@.skip(head.len() as int) =~= seq![r]);
+    }
+    actions
+}
+
+/// [`background`], computed.
+fn background_of(state: &KernelState) -> (r: bool)
+    ensures
+        r == background(*state),
+{
+    match state.ctty {
+        Some(c) => c.sid == state.job.sid && c.pgrp != state.job.pgid,
+        None => false,
+    }
+}
+
+/// [`ignores`], computed.
+fn ignores_of(state: &KernelState, sig: u64) -> (r: bool)
+    requires
+        1 <= sig <= NSIG,
+    ensures
+        r == ignores(*state, sig),
+{
+    state.blocked & (1u64 << (sig - 1)) != 0 || state.sigactions[(sig - 1) as usize].handler
+        == SIG_IGN
 }
 
 /// `kill(target, sig)`, as [`kill_spec`] says.
@@ -12467,10 +12663,19 @@ fn console_read(state: &mut KernelState, buf: u64, count: u64, nonblock: bool) -
         old(state).wf(),
     ensures
         final(state).wf(),
-        same_tree(*old(state), *final(state)),
-        final(state).files() == old(state).files(),
+        same_fs(*old(state), *final(state)),
+        !background(*old(state)) ==> final(state).cwd() == old(state).cwd() && final(state).files()
+            == old(state).files(),
         console_read_spec(*old(state), *final(state), buf, count, nonblock, actions@),
 {
+    if background_of(state) {
+        if ignores_of(state, SIGTTIN) {
+            let mut actions = Vec::new();
+            actions.push(Action::Return(-EIO));
+            return actions;
+        }
+        return bg_signal(state, SIGTTIN);
+    }
     let count = if count <= MAX_RW_COUNT {
         count
     } else {
@@ -17667,6 +17872,63 @@ mod tests {
             [Action::Console(b"^Z".to_vec()), Action::Block]
         );
         assert_eq!(state.signals, 1 << (SIGTSTP - 1));
+    }
+
+    #[test]
+    fn a_background_read_of_the_console_raises_sigttin() {
+        let read = [0, 0x2000, 16, 0, 0, 0];
+        // Init alone: in the foreground, or with the console another
+        // session's, it waits for a line.
+        let mut state = state();
+        state.ctty = Some(Ctty {
+            sid: state.job.sid,
+            pgrp: state.job.pgid,
+        });
+        assert_eq!(syscall(&mut state, SYS_READ, read), [Action::Block]);
+        let mut state = super::tests::state();
+        state.ctty = Some(Ctty { sid: 99, pgrp: 99 });
+        assert_eq!(syscall(&mut state, SYS_READ, read), [Action::Block]);
+        // In the background, blocking SIGTTIN: EIO.
+        let mut state = super::tests::state();
+        state.ctty = Some(Ctty {
+            sid: state.job.sid,
+            pgrp: 99,
+        });
+        state.blocked = 1 << (SIGTTIN - 1);
+        assert_eq!(syscall(&mut state, SYS_READ, read), [Action::Return(-EIO)]);
+        // Catching it: the read runs again after the handler with
+        // SA_RESTART, and returns EINTR without.
+        let deliver = Action::Deliver {
+            sig: SIGTTIN,
+            handler: 0x40_1000,
+            restorer: 0x40_5678,
+            mask: 0,
+            info: false,
+        };
+        for (flags, then) in [(SA_RESTART, Action::Restart), (0, Action::Return(-EINTR))] {
+            let mut state = super::tests::state();
+            state.ctty = Some(Ctty {
+                sid: state.job.sid,
+                pgrp: 99,
+            });
+            set_action(&mut state, SIGTTIN, 0x40_1000, flags, 0);
+            assert_eq!(syscall(&mut state, SYS_READ, read), [then, deliver.clone()]);
+        }
+        // With the default action, it stops the reader, whose read runs
+        // again once it continues; its parent, in its group, is init, which
+        // discards it.
+        let mut state = super::tests::state();
+        let child = run_stoppable_child(&mut state);
+        state.ctty = Some(Ctty {
+            sid: state.job.sid,
+            pgrp: 99,
+        });
+        let mut stops = vec![Action::Restart];
+        stops.extend(parent_told());
+        assert_eq!(syscall(&mut state, SYS_READ, read), stops);
+        assert_eq!(state.procs[0].pid, child);
+        assert_eq!(state.procs[0].stopped.unwrap().sig, SIGTTIN);
+        assert_eq!(state.signals, 0);
     }
 
     #[test]
