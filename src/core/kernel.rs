@@ -473,7 +473,7 @@ pub enum Pending {
     Write { address: u64, asked: u64, done: u64, pipe: Option<usize> },
     /// A `writev` that asked for its `count` segments' addresses and
     /// lengths, to pipe `pipe` if one, else to the console.
-    WritevSegments { count: u64, pipe: Option<usize> },
+    WritevSegments { count: u64, pipe: Option<usize>, nonblock: bool },
     /// A `writev` writing its segments, which the state keeps: segment
     /// `next` is being copied from offset `off`, and the segments before it
     /// were written, `done` bytes; to pipe `pipe` if one, else to the
@@ -568,7 +568,7 @@ pub enum Pending {
     Polling { fds: u64, end: Option<u64> },
     /// A `sendfile` of up to `count` bytes of descriptor `fd`, asking for
     /// its offset at `ptr`; `ttou` if its writes raise `SIGTTOU`.
-    SendOffset { fd: usize, ptr: u64, count: u64, ttou: bool, pipe: Option<usize> },
+    SendOffset { fd: usize, ptr: u64, count: u64, ttou: bool, pipe: Option<usize>, nonblock: bool },
     /// A `sendfile` of `asked` bytes of descriptor `fd`, whose file's data
     /// starts at `at` in the initramfs, from offset `pos`, `done` sent,
     /// which writes the offset after them at `ptr` unless 0.
@@ -604,6 +604,9 @@ pub enum Pending {
     /// signal arrives; then the mask `saved` comes back once its handler
     /// returns.
     Suspended { saved: u64 },
+    /// A `read`, `write`, `writev`, or `sendfile` of a pipe waiting, with
+    /// no other process to run, until it can go on; then it runs again.
+    PipeWait,
     /// A `ppoll` writing back the returned events of entry `entry` of those at
     /// `fds`, which the state keeps with them, after which it writes the
     /// next entry's, or returns `count`.
@@ -987,13 +990,15 @@ pub open spec fn epipe_spec(a: KernelState, b: KernelState, actions: Seq<Action>
 /// What a `write` of `len` bytes, more than none, from `address` to pipe
 /// `p`'s write end does, as Linux's `pipe_write`: at most `MAX_RW_COUNT`;
 /// with no read end open, as [`epipe_spec`] says; otherwise it copies in
-/// as many as fit, as [`pipe::fits`] says, or, with none, `EAGAIN`.
+/// as many as fit, as [`pipe::fits`] says, or, with none, waits, or gives
+/// `EAGAIN` if `nonblock`.
 pub open spec fn pipe_write_spec(
     a: KernelState,
     b: KernelState,
     p: int,
     address: u64,
     len: u64,
+    nonblock: bool,
     actions: Seq<Action>,
 ) -> bool {
     let n = if len <= MAX_RW_COUNT {
@@ -1004,10 +1009,11 @@ pub open spec fn pipe_write_spec(
     let k = pipe::fits(a.pipes()[p].bytes().len() as u64, n);
     if !pipe::has_end(a.files(), p, false) {
         epipe_spec(a, b, actions)
-    } else if k == 0 {
-        // FIXME: step 8d has a write that may wait, without `O_NONBLOCK`,
-        // wait.
+    } else if k == 0 && nonblock {
         refused(a, b, EAGAIN, actions)
+    } else if k == 0 {
+        // It waits, then runs again.
+        actions == seq![Action::Block] && b == a.with_pending(Pending::PipeWait)
     } else {
         &&& actions == seq![Action::CopyFromUser { address, len: chunk(k), to: Sink::Kernel }]
         &&& b == a.with_pending(
@@ -1121,6 +1127,7 @@ pub open spec fn writev_to(
     b: KernelState,
     segments: Seq<(u64, u64)>,
     pipe: Option<usize>,
+    nonblock: bool,
     actions: Seq<Action>,
 ) -> bool {
     match pipe {
@@ -1143,11 +1150,12 @@ pub open spec fn writev_to(
             let s = cut(segments, k as int);
             if !pipe::has_end(a.files(), p as int, false) {
                 epipe_spec(a.with_pending(Pending::Nothing), b, actions)
-            } else if k == 0 {
-                // FIXME: step 8d has a write that may wait, without
-                // `O_NONBLOCK`, wait.
+            } else if k == 0 && nonblock {
                 &&& actions == seq![Action::Return((-EAGAIN) as i64)]
                 &&& b.pending() == Pending::Nothing && b.blocked() == a.blocked()
+            } else if k == 0 {
+                &&& actions == seq![Action::Block]
+                &&& b.pending() == Pending::PipeWait && b.blocked() == a.blocked()
             } else {
                 &&& actions == seq![
                     Action::CopyFromUser { address: s[0].0, len: chunk(s[0].1), to: Sink::Kernel },
@@ -1240,6 +1248,7 @@ pub open spec fn writev_started(
     bytes: Seq<u8>,
     count: int,
     pipe: Option<usize>,
+    nonblock: bool,
     actions: Seq<Action>,
 ) -> bool {
     match writev_plan(bytes, count) {
@@ -1249,7 +1258,7 @@ pub open spec fn writev_started(
             actions == seq![Action::Return(0)] && b.pending() == Pending::Nothing && b.blocked()
                 == a.blocked()
         } else {
-            writev_to(a, b, segments, pipe, actions)
+            writev_to(a, b, segments, pipe, nonblock, actions)
         },
     }
 }
@@ -1971,6 +1980,20 @@ pub open spec fn resumed(
                         },
                     ]
                 },
+                // A call on a pipe runs again, to go on or to wait on, as
+                // Linux's `pipe_read` and `pipe_write` loop; a caught
+                // signal before the pipe woke it returns EINTR, as
+                // ERESTARTSYS, unless its action has SA_RESTART.
+                procs::On::Pipe { ready } => {
+                    &&& b.zombies() == zs && b.pending() == Pending::Nothing
+                    &&& actions == seq![
+                        match c {
+                            Some(s) if !ready && b.sigactions()[s - 1].flags & SA_RESTART
+                                == 0 => Action::Return((-EINTR) as i64),
+                            _ => Action::Restart,
+                        },
+                    ]
+                },
                 // A sleep ends once its end passed; a caught signal returns
                 // EINTR before; otherwise it sleeps on.
                 procs::On::Sleep { deadline, expired } => {
@@ -2356,7 +2379,7 @@ pub open spec fn stop_spec(a: KernelState, b: KernelState, s: u64, actions: Seq<
 /// signal pending; a sleep starts over, where Linux's goes on for the time
 /// left.
 pub open spec fn stoppable(p: Pending) -> bool {
-    p is Nothing || p is ConsoleRead || p is Sleeping || p is Polling
+    p is Nothing || p is ConsoleRead || p is Sleeping || p is Polling || p is PipeWait
 }
 
 /// What `wait4` reports for process `p`, which continued, as a zombie: its
@@ -2523,7 +2546,7 @@ pub open spec fn send_len(count: u64, pos: u64, len: u64) -> u64 {
 /// as Linux's `pipe_read`: at most `MAX_RW_COUNT`; 0 for none; with bytes
 /// in the pipe, it copies the first, as many as asked for and the pipe
 /// holds; empty, 0 at the end of the file, once no write end is open;
-/// otherwise `EAGAIN`.
+/// otherwise it waits, then runs again, or gives `EAGAIN` if `nonblock`.
 pub open spec fn pipe_read_spec(
     a: KernelState,
     b: KernelState,
@@ -2553,9 +2576,11 @@ pub open spec fn pipe_read_spec(
         &&& b == a.with_pending(Pending::PipeRead { slot: p as usize, asked: n as u64 })
     } else if !pipe::has_end(a.files(), p, true) {
         actions == seq![Action::Return(0)] && b == a
-    } else {
-        // FIXME: step 8d has a read that may wait, without `nonblock`, wait.
+    } else if nonblock {
         refused(a, b, EAGAIN, actions)
+    } else {
+        // It waits, then runs again.
+        actions == seq![Action::Block] && b == a.with_pending(Pending::PipeWait)
     }
 }
 
@@ -2566,6 +2591,151 @@ pub open spec fn consumed(a: KernelState, b: KernelState, p: int, n: int) -> boo
     &&& b.pipes()[p].uid == a.pipes()[p].uid && b.pipes()[p].gid == a.pipes()[p].gid
     &&& forall|q: int|
         0 <= q < a.pipes().len() && q != p ==> #[trigger] b.pipes()[q] == a.pipes()[q]
+}
+
+/// What `a` shows of its pipes, by which their waits know to look at them
+/// again: how many bytes each holds, and whether a read end and a write
+/// end of it are open.
+pub open spec fn pipe_view(a: KernelState) -> Seq<(nat, bool, bool)> {
+    Seq::new(
+        MAX_PIPES as nat,
+        |p: int|
+            (
+                a.pipes()[p].bytes().len(),
+                pipe::has_end(a.files(), p, false),
+                pipe::has_end(a.files(), p, true),
+            ),
+    )
+}
+
+/// Whether `m2` is `m`, after an event from `a`, once the stored waits
+/// heard of what it did to the pipes: if bytes moved through one, or an
+/// end of one closed, as [`pipe_view`] shows, each wait on a pipe, or on a
+/// `ppoll`, wakes, as [`procs::stir`] says.
+///
+/// shortcut: every pipe's waits wake, where Linux wakes the waits on the
+/// pipe that changed; each looks again, and waits on, but one woken with a
+/// caught signal pending runs again after the handler, where Linux's would
+/// return `EINTR`; wake each pipe's own waits once that matters.
+pub open spec fn stirred_spec(a: KernelState, m: KernelState, m2: KernelState) -> bool {
+    if pipe_view(m) != pipe_view(a) {
+        m.but_procs(m2) && m2.procs() == procs::stir(m.procs())
+    } else {
+        m2 == m
+    }
+}
+
+/// [`pipe_view`], computed.
+fn pipe_view_of(state: &KernelState) -> (r: Vec<(u64, bool, bool)>)
+    requires
+        state.wf(),
+    ensures
+        r@.len() == MAX_PIPES,
+        forall|p: int|
+            0 <= p < MAX_PIPES ==> ((#[trigger] r@[p]).0 as nat, r@[p].1, r@[p].2) == pipe_view(
+                *state,
+            )[p],
+{
+    let (readers, writers) = pipe::ends_of(&state.files);
+    let mut r: Vec<(u64, bool, bool)> = Vec::new();
+    while r.len() < MAX_PIPES
+        invariant
+            state.wf(),
+            r@.len() <= MAX_PIPES,
+            readers@.len() == MAX_PIPES && writers@.len() == MAX_PIPES,
+            forall|p: int|
+                0 <= p < MAX_PIPES ==> #[trigger] readers@[p] == pipe::has_end(
+                    state.files(),
+                    p,
+                    false,
+                ),
+            forall|p: int|
+                0 <= p < MAX_PIPES ==> #[trigger] writers@[p] == pipe::has_end(
+                    state.files(),
+                    p,
+                    true,
+                ),
+            forall|p: int|
+                0 <= p < r@.len() ==> ((#[trigger] r@[p]).0 as nat, r@[p].1, r@[p].2) == pipe_view(
+                    *state,
+                )[p],
+        decreases MAX_PIPES - r@.len(),
+    {
+        let p = r.len();
+        assert(state.pipes@[p as int].ok());
+        r.push((state.pipes[p].held(), readers[p], writers[p]));
+    }
+    r
+}
+
+/// Whether the views `a` and `b` give of the pipes differ.
+fn views_differ(a: &[(u64, bool, bool)], b: &[(u64, bool, bool)]) -> (r: bool)
+    requires
+        a@.len() == b@.len(),
+    ensures
+        r == (a@ != b@),
+{
+    let mut p = 0;
+    while p < a.len()
+        invariant
+            a@.len() == b@.len(),
+            p <= a@.len(),
+            forall|q: int| 0 <= q < p ==> a@[q] == b@[q],
+        decreases a@.len() - p,
+    {
+        if a[p] != b[p] {
+            return true;
+        }
+        p += 1;
+    }
+    assert(a@ =~= b@);
+    false
+}
+
+/// Wakes each stored wait on a pipe, or on a `ppoll`, as [`procs::stir`]
+/// says.
+fn stir_waits(state: &mut KernelState)
+    requires
+        old(state).wf(),
+    ensures
+        final(state).wf(),
+        old(state).but_procs(*final(state)),
+        final(state).procs() == procs::stir(old(state).procs()),
+{
+    let ghost a = *state;
+    let mut procs = Vec::new();
+    core::mem::swap(&mut procs, &mut state.procs);
+    let mut out: Vec<Proc> = Vec::new();
+    let ghost all = procs@;
+    proof {
+        assert(procs@.skip(0) =~= procs@);
+        assert(procs::stir(all).take(0) =~= Seq::<Proc>::empty());
+    }
+    while procs.len() > 0
+        invariant
+            all == a.procs@,
+            out@.len() + procs@.len() == all.len(),
+            procs@ == all.skip(out@.len() as int),
+            out@ == procs::stir(all).take(out@.len() as int),
+        decreases procs@.len(),
+    {
+        let ghost n = out@.len();
+        let p = procs.remove(0);
+        let q = procs::stirred_of(p);
+        out.push(q);
+        proof {
+            assert(procs@ =~= all.skip(n as int + 1));
+            assert(out@ =~= procs::stir(all).take(n as int + 1));
+        }
+    }
+    proof {
+        assert(out@ =~= procs::stir(all));
+    }
+    state.procs = out;
+    proof {
+        lemma_waits_only(a, state.procs@);
+        assert(a.but_procs(*state));
+    }
 }
 
 /// Whether `p` is the first pipe slot no open file of `files` uses.
@@ -2687,6 +2857,7 @@ pub open spec fn sendfile_spec(
                     count,
                     ttou: ttou_write(a, out),
                     pipe: file::open_file(a.files(), out).pipe,
+                    nonblock: file::open_file(a.files(), out).flags & O_NONBLOCK != 0,
                 },
             )
         }
@@ -2700,6 +2871,7 @@ pub open spec fn sendfile_spec(
             0,
             ttou_write(a, out),
             file::open_file(a.files(), out).pipe,
+            file::open_file(a.files(), out).flags & O_NONBLOCK != 0,
             actions,
         )
     }
@@ -2712,8 +2884,8 @@ pub open spec fn sendfile_spec(
 /// [`ttou_write`] says), it sends none, as a write does: `EIO` in an
 /// orphaned group, or the signal, as [`bg_spec`] says. To pipe `pipe`'s
 /// write end, as Linux's `splice_file_to_pipe`, whatever it sends: with no
-/// read end open, as [`epipe_spec`] says; full, `EAGAIN`; otherwise it
-/// sends no more than fit.
+/// read end open, as [`epipe_spec`] says; full, it waits, then runs again,
+/// or gives `EAGAIN` if `nonblock`; otherwise it sends no more than fit.
 #[allow(clippy::too_many_arguments, reason = "the sendfile's parts")]
 pub open spec fn send_start(
     a: KernelState,
@@ -2724,6 +2896,7 @@ pub open spec fn send_start(
     ptr: u64,
     ttou: bool,
     pipe: Option<usize>,
+    nonblock: bool,
     actions: Seq<Action>,
 ) -> bool {
     let n = a.fs().inode(file::open_file(a.files(), fd as u64).ino as int);
@@ -2733,10 +2906,10 @@ pub open spec fn send_start(
             let room = (PIPE_SIZE - a.pipes()[p as int].bytes().len()) as u64;
             if !pipe::has_end(a.files(), p as int, false) {
                 epipe_spec(a, b, actions)
-            } else if room == 0 {
-                // FIXME: step 8d has a sendfile that may wait, without
-                // `O_NONBLOCK`, wait.
+            } else if room == 0 && nonblock {
                 refused(a, b, EAGAIN, actions)
+            } else if room == 0 {
+                actions == seq![Action::Block] && b == a.with_pending(Pending::PipeWait)
             } else {
                 send_go(
                     a,
@@ -3365,8 +3538,8 @@ pub open spec fn raised_spec(
                         // handler returns, its saved mask comes back.
                         &&& acts.len() >= 1 && actions.skip(n) == seq![
                             acts[0],
-                            if m.pending() is ConsoleRead && m.sigactions()[s - 1].flags
-                                & SA_RESTART != 0 {
+                            if (m.pending() is ConsoleRead || m.pending() is PipeWait)
+                                && m.sigactions()[s - 1].flags & SA_RESTART != 0 {
                                 Action::Restart
                             } else {
                                 Action::Return((-EINTR) as i64)
@@ -3469,7 +3642,7 @@ pub open spec fn typed_spec(
             &&& b.pending() == a.pending()
             &&& b.tty().typing() == typed && b.tty().taken() == t.taken() + gone
         },
-        Pending::Suspended { .. } => {
+        Pending::Suspended { .. } | Pending::PipeWait => {
             // The wait goes on, unless a typed signal interrupts it, as
             // [`raised_spec`] says.
             &&& actions == seq![actions[0], Action::Block]
@@ -3775,14 +3948,55 @@ pub open spec fn pollfd_events(bytes: Seq<u8>, k: int) -> u16 {
 /// says: none for a negative descriptor; `POLLNVAL` for one not open;
 /// otherwise those it is ready for, of `events`, `POLLERR`, and `POLLHUP`.
 /// Every file has room to write, and input to read but the console, which
-/// has it if `readable`: the terminal has bytes for a `read`.
-pub open spec fn revents(files: Files, fs: Fs, readable: bool, fd: u32, events: u16) -> u16 {
+/// has it if `readable`: the terminal has bytes for a `read`; and a pipe's
+/// end, as Linux's `pipe_poll` says: a read end has input once the pipe
+/// holds bytes, and `POLLHUP` once no write end is open; a write end has
+/// room once a write of [`pipe::PIPE_BUF`] bytes fits, and `POLLERR` once
+/// no read end is open.
+pub open spec fn revents(
+    files: Files,
+    fs: Fs,
+    pipes: Seq<Pipe>,
+    readable: bool,
+    fd: u32,
+    events: u16,
+) -> u16 {
     if fd >= 0x8000_0000 {
         0
     } else if !file::is_open(files, fd as u64) {
         POLLNVAL
+    } else if file::open_file(files, fd as u64).pipe is Some {
+        let f = file::open_file(files, fd as u64);
+        let p = f.pipe.unwrap() as int;
+        let held = pipes[p].bytes().len();
+        let rd: u16 = if !file::readable(f.flags) {
+            0
+        } else {
+            (if held > 0 {
+                POLLIN | POLLRDNORM
+            } else {
+                0
+            }) | (if !pipe::has_end(files, p, true) {
+                POLLHUP
+            } else {
+                0
+            })
+        };
+        let wr: u16 = if !file::writable(f.flags) {
+            0
+        } else {
+            (if PIPE_SIZE - held >= pipe::PIPE_BUF {
+                POLLOUT | POLLWRNORM
+            } else {
+                0
+            }) | (if !pipe::has_end(files, p, false) {
+                POLLERR
+            } else {
+                0
+            })
+        };
+        (rd | wr) & (events | POLLERR | POLLHUP)
     } else {
-        // FIXME: step 8d has a pipe's end ready as its pipe says.
         let ready = if file::console(fs, file::open_file(files, fd as u64).ino as int)
             && !readable {
             POLLOUT | POLLWRNORM
@@ -3794,34 +4008,58 @@ pub open spec fn revents(files: Files, fs: Fs, readable: bool, fd: u32, events: 
 }
 
 /// [`revents`] of entry `k` of `bytes`.
-pub open spec fn revents_at(files: Files, fs: Fs, readable: bool, bytes: Seq<u8>, k: int) -> u16 {
-    revents(files, fs, readable, pollfd_fd(bytes, k), pollfd_events(bytes, k))
+pub open spec fn revents_at(
+    files: Files,
+    fs: Fs,
+    pipes: Seq<Pipe>,
+    readable: bool,
+    bytes: Seq<u8>,
+    k: int,
+) -> u16 {
+    revents(files, fs, pipes, readable, pollfd_fd(bytes, k), pollfd_events(bytes, k))
 }
 
 /// The first `n` entries of `bytes`, each with its returned events, the
 /// last two bytes, set to [`revents_at`].
-pub open spec fn poll_out(files: Files, fs: Fs, readable: bool, bytes: Seq<u8>, n: int) -> Seq<u8>
+pub open spec fn poll_out(
+    files: Files,
+    fs: Fs,
+    pipes: Seq<Pipe>,
+    readable: bool,
+    bytes: Seq<u8>,
+    n: int,
+) -> Seq<u8>
     decreases n,
 {
     if n <= 0 {
         Seq::empty()
     } else {
-        let r = revents_at(files, fs, readable, bytes, n - 1);
-        poll_out(files, fs, readable, bytes, n - 1) + bytes.subrange(8 * (n - 1), 8 * (n - 1) + 6)
-            + seq![(r & 0xff) as u8, (r >> 8u16) as u8]
+        let r = revents_at(files, fs, pipes, readable, bytes, n - 1);
+        poll_out(files, fs, pipes, readable, bytes, n - 1) + bytes.subrange(
+            8 * (n - 1),
+            8 * (n - 1) + 6,
+        ) + seq![(r & 0xff) as u8, (r >> 8u16) as u8]
     }
 }
 
 /// How many of the first `n` entries of `bytes` return events.
-pub open spec fn poll_count(files: Files, fs: Fs, readable: bool, bytes: Seq<u8>, n: int) -> int
+pub open spec fn poll_count(
+    files: Files,
+    fs: Fs,
+    pipes: Seq<Pipe>,
+    readable: bool,
+    bytes: Seq<u8>,
+    n: int,
+) -> int
     decreases n,
 {
     if n <= 0 {
         0
     } else {
-        poll_count(files, fs, readable, bytes, n - 1) + if revents_at(
+        poll_count(files, fs, pipes, readable, bytes, n - 1) + if revents_at(
             files,
             fs,
+            pipes,
             readable,
             bytes,
             n - 1,
@@ -3836,7 +4074,14 @@ pub open spec fn poll_count(files: Files, fs: Fs, readable: bool, bytes: Seq<u8>
 /// How many of `entries` return events, with `b`'s descriptors and
 /// terminal.
 pub open spec fn poll_ready(b: KernelState, entries: Seq<u8>) -> int {
-    poll_count(b.files(), b.fs(), b.tty().lines().len() > 0, entries, entries.len() as int / 8)
+    poll_count(
+        b.files(),
+        b.fs(),
+        b.pipes(),
+        b.tty().lines().len() > 0,
+        entries,
+        entries.len() as int / 8,
+    )
 }
 
 /// Whether the `ppoll` of `entries` at `fds` ends as `b` and `actions` say:
@@ -3854,6 +4099,7 @@ pub open spec fn poll_done(
     let out = poll_out(
         b.files(),
         b.fs(),
+        b.pipes(),
         b.tty().lines().len() > 0,
         entries,
         entries.len() as int / 8,
@@ -5339,6 +5585,7 @@ pub open spec fn syscall_spec(
                 file::open_file(a.files(), fd).pipe.unwrap() as int,
                 address,
                 len,
+                file::open_file(a.files(), fd).flags & O_NONBLOCK != 0,
                 actions,
             )
         } else if ttou_write(a, fd) && orphaned(a) {
@@ -5383,6 +5630,7 @@ pub open spec fn syscall_spec(
             &&& b.pending() == Pending::WritevSegments {
                 count,
                 pipe: file::open_file(a.files(), fd).pipe,
+                nonblock: file::open_file(a.files(), fd).flags & O_NONBLOCK != 0,
             }
         }
     } else if number == SYS_IOCTL && ctty_request(args[1] & 0xffff_ffff) {
@@ -6280,12 +6528,12 @@ pub open spec fn copied_in_spec(
     actions: Seq<Action>,
 ) -> bool {
     match a.pending() {
-        Pending::WritevSegments { count, pipe } => if bytes.len() < 16 * count {
+        Pending::WritevSegments { count, pipe, nonblock } => if bytes.len() < 16 * count {
             // The iovec array was not all readable.
             actions == seq![Action::Return((-EFAULT) as i64)] && b.pending() == Pending::Nothing
                 && b.blocked() == a.blocked()
         } else {
-            writev_started(a, b, bytes, count as int, pipe, actions)
+            writev_started(a, b, bytes, count as int, pipe, nonblock, actions)
         },
         Pending::SigactionNew { sig, oact } => if bytes.len() < SIGACTION_SIZE {
             actions == seq![Action::Return((-EFAULT) as i64)] && b.pending() == Pending::Nothing
@@ -6497,7 +6745,7 @@ pub open spec fn copied_in_spec(
         } else {
             polled(bytes.take(8 * nfds as int), b, fds, timeout, actions)
         },
-        Pending::SendOffset { fd, ptr, count, ttou, pipe } => if bytes.len() < 8 {
+        Pending::SendOffset { fd, ptr, count, ttou, pipe, nonblock } => if bytes.len() < 8 {
             actions == seq![Action::Return((-EFAULT) as i64)] && b == a.with_pending(
                 Pending::Nothing,
             )
@@ -6524,6 +6772,7 @@ pub open spec fn copied_in_spec(
                 ptr,
                 ttou,
                 pipe,
+                nonblock,
                 actions,
             )
         },
@@ -6770,6 +7019,7 @@ pub open spec fn wait_of(a: KernelState) -> Option<WaitFor> {
         Pending::Sleeping { deadline } => Some(
             io_wait(procs::On::Sleep { deadline, expired: false }),
         ),
+        Pending::PipeWait => Some(io_wait(procs::On::Pipe { ready: false })),
         Pending::Polling { fds, end } => Some(
             io_wait(
                 procs::On::Poll {
@@ -6861,6 +7111,7 @@ pub fn step(state: &mut KernelState, event: Event) -> (actions: Vec<Action>)
         // them, before giving way.
         exists|
             m: KernelState,
+            m2: KernelState,
             n: KernelState,
             n2: KernelState,
             n3: KernelState,
@@ -6869,16 +7120,20 @@ pub fn step(state: &mut KernelState, event: Event) -> (actions: Vec<Action>)
             acts3: Seq<Action>,
             acts4: Seq<Action>,
         |
-            #![trigger yield_spec(m, n, acts, acts2), caught_spec(n, n2, acts2, acts3), halt_spec(n2, n3, acts3, acts4)]
-            event_spec(*old(state), m, event, acts) && yield_spec(m, n, acts, acts2) && caught_spec(
-                n,
+            #![trigger stirred_spec(*old(state), m, m2), yield_spec(m2, n, acts, acts2), caught_spec(n, n2, acts2, acts3), halt_spec(n2, n3, acts3, acts4)]
+            event_spec(*old(state), m, event, acts) && stirred_spec(*old(state), m, m2)
+                && yield_spec(m2, n, acts, acts2) && caught_spec(n, n2, acts2, acts3) && halt_spec(
                 n2,
-                acts2,
+                n3,
                 acts3,
-            ) && halt_spec(n2, n3, acts3, acts4) && caught_spec(n3, *final(state), acts4, actions@)
-                && (!changes_cwd(*old(state), event) ==> m.cwd() == old(state).cwd()) && (
-            !changes_files(*old(state), event) ==> m.files() == old(state).files()),
+                acts4,
+            ) && caught_spec(n3, *final(state), acts4, actions@) && (!changes_cwd(
+                *old(state),
+                event,
+            ) ==> m.cwd() == old(state).cwd()) && (!changes_files(*old(state), event) ==> m.files()
+                == old(state).files()),
 {
+    let before = pipe_view_of(state);
     let mut actions = match event {
         Event::Syscall { number, args } => syscall(state, number, args),
         Event::Copied { len } => copied(state, len),
@@ -6895,6 +7150,28 @@ pub fn step(state: &mut KernelState, event: Event) -> (actions: Vec<Action>)
     };
     let ghost m = *state;
     let ghost acts = actions@;
+    let after = pipe_view_of(state);
+    if views_differ(before.as_slice(), after.as_slice()) {
+        stir_waits(state);
+    }
+    proof {
+        assert(before@ =~= after@ <==> pipe_view(*old(state)) =~= pipe_view(m)) by {
+            if before@ =~= after@ {
+                assert forall|p: int| 0 <= p < MAX_PIPES implies #[trigger] pipe_view(
+                    *old(state),
+                )[p] == pipe_view(m)[p] by {
+                    assert(before@[p] == after@[p]);
+                }
+            }
+            if pipe_view(*old(state)) =~= pipe_view(m) {
+                assert forall|p: int| 0 <= p < MAX_PIPES implies #[trigger] before@[p]
+                    == after@[p] by {
+                    assert(pipe_view(*old(state))[p] == pipe_view(m)[p]);
+                }
+            }
+        }
+    }
+    let ghost m2 = *state;
     give_way(state, &mut actions);
     let ghost n = *state;
     let ghost acts2 = actions@;
@@ -6909,7 +7186,8 @@ pub fn step(state: &mut KernelState, event: Event) -> (actions: Vec<Action>)
     proof {
         assert(halt_spec(n2, n3, acts3, acts4));
         assert(event_spec(*old(state), m, event, acts));
-        assert(yield_spec(m, n, acts, acts2));
+        assert(stirred_spec(*old(state), m, m2));
+        assert(yield_spec(m2, n, acts, acts2));
         assert(caught_spec(n, n2, acts2, acts3));
         assert(!changes_cwd(*old(state), event) ==> m.cwd() == old(state).cwd());
         assert(!changes_files(*old(state), event) ==> m.files() == old(state).files());
@@ -7212,6 +7490,7 @@ fn wait_of_exec(state: &KernelState) -> (r: Option<WaitFor>)
             io(procs::On::Console { buf, count, ready: false }),
         ),
         Pending::Sleeping { deadline } => Some(io(procs::On::Sleep { deadline, expired: false })),
+        Pending::PipeWait => Some(io(procs::On::Pipe { ready: false })),
         Pending::Polling { fds, end } => Some(
             io(
                 procs::On::Poll {
@@ -7465,7 +7744,8 @@ fn syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> (actions: Ve
         } else if len == 0 {
             actions.push(Action::Return(0));
         } else if let Some(p) = pipe_of(state, fd) {
-            return pipe_write(state, p, address, len);
+            let nonblock = state.files.get(fd).unwrap().flags & O_NONBLOCK != 0;
+            return pipe_write(state, p, address, len, nonblock);
         } else if ttou_write_of(state, fd) {
             if orphan_group_of(state, state.job.pgid) {
                 actions.push(Action::Return(-EIO));
@@ -7514,7 +7794,8 @@ fn syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> (actions: Ve
             }
             return bg_signal(state, SIGTTOU);
         } else {
-            state.pending = Pending::WritevSegments { count, pipe: pipe_of(state, fd) };
+            let nonblock = state.files.get(fd).unwrap().flags & O_NONBLOCK != 0;
+            state.pending = Pending::WritevSegments { count, pipe: pipe_of(state, fd), nonblock };
             actions.push(Action::CopyFromUser { address: iov, len: 16 * count, to: Sink::Kernel });
         }
     } else if number == SYS_IOCTL && (args[1] & 0xffff_ffff == TIOCSCTTY || args[1] & 0xffff_ffff
@@ -9532,7 +9813,13 @@ fn epipe(state: &mut KernelState) -> (actions: Vec<Action>)
 
 /// A `write` of `len` bytes from `address` to pipe `p`, as
 /// [`pipe_write_spec`] says.
-fn pipe_write(state: &mut KernelState, p: usize, address: u64, len: u64) -> (actions: Vec<Action>)
+fn pipe_write(
+    state: &mut KernelState,
+    p: usize,
+    address: u64,
+    len: u64,
+    nonblock: bool,
+) -> (actions: Vec<Action>)
     requires
         old(state).wf(),
         p < MAX_PIPES,
@@ -9541,7 +9828,7 @@ fn pipe_write(state: &mut KernelState, p: usize, address: u64, len: u64) -> (act
         final(state).wf(),
         same_fs(*old(state), *final(state)),
         final(state).tty() == old(state).tty(),
-        pipe_write_spec(*old(state), *final(state), p as int, address, len, actions@),
+        pipe_write_spec(*old(state), *final(state), p as int, address, len, nonblock, actions@),
 {
     let n = if len <= MAX_RW_COUNT {
         len
@@ -9554,7 +9841,12 @@ fn pipe_write(state: &mut KernelState, p: usize, address: u64, len: u64) -> (act
     let k = pipe::fits_of(state.pipes[p].held(), n);
     let mut actions = Vec::new();
     if k == 0 {
-        actions.push(Action::Return(-EAGAIN));
+        if nonblock {
+            actions.push(Action::Return(-EAGAIN));
+        } else {
+            state.pending = Pending::PipeWait;
+            actions.push(Action::Block);
+        }
         return actions;
     }
     state.pending = Pending::Write { address, asked: k, done: 0, pipe: Some(p) };
@@ -9629,8 +9921,12 @@ fn cut_of(segments: &[(u64, u64)], k: u64) -> (r: Vec<(u64, u64)>)
 
 /// What a `writev` does with its segments, kept, as [`writev_to`] says.
 #[verifier::spinoff_prover]
-fn writev_into(state: &mut KernelState, segments: Vec<(u64, u64)>, pipe: Option<usize>) -> (actions:
-    Vec<Action>)
+fn writev_into(
+    state: &mut KernelState,
+    segments: Vec<(u64, u64)>,
+    pipe: Option<usize>,
+    nonblock: bool,
+) -> (actions: Vec<Action>)
     requires
         old(state).wf(),
         old(state).pending() == Pending::Nothing,
@@ -9645,7 +9941,7 @@ fn writev_into(state: &mut KernelState, segments: Vec<(u64, u64)>, pipe: Option<
         pipe is None ==> final(state).files() == old(state).files() && final(state).cwd() == old(
             state,
         ).cwd(),
-        writev_to(*old(state), *final(state), segments@, pipe, actions@),
+        writev_to(*old(state), *final(state), segments@, pipe, nonblock, actions@),
 {
     let mut actions = Vec::new();
     let segs = match pipe {
@@ -9678,7 +9974,12 @@ fn writev_into(state: &mut KernelState, segments: Vec<(u64, u64)>, pipe: Option<
             }
             let k = pipe::fits_of(state.pipes[p].held(), sum);
             if k == 0 {
-                actions.push(Action::Return(-EAGAIN));
+                if nonblock {
+                    actions.push(Action::Return(-EAGAIN));
+                } else {
+                    state.pending = Pending::PipeWait;
+                    actions.push(Action::Block);
+                }
                 return actions;
             }
             let s = cut_of(segments.as_slice(), k);
@@ -11988,6 +12289,19 @@ fn resume(state: &mut KernelState, wait: Option<WaitFor>) -> (actions: Vec<Actio
             actions.push(r);
             return actions;
         },
+        procs::On::Pipe { ready } => {
+            let mut actions = Vec::new();
+            let r = match c {
+                Some(s) => if !ready && state.sigactions[(s - 1) as usize].flags & SA_RESTART == 0 {
+                    Action::Return(-EINTR)
+                } else {
+                    Action::Restart
+                },
+                None => Action::Restart,
+            };
+            actions.push(r);
+            return actions;
+        },
         procs::On::Sleep { deadline, expired } => {
             let mut actions = Vec::new();
             if expired {
@@ -12524,7 +12838,7 @@ pub open spec fn torn_down(a: KernelState, b: KernelState, k: int, status: u16) 
 /// `ppoll`, or `rt_sigsuspend`, or writing a read's or `ppoll`'s results.
 pub open spec fn sends_ok(p: Pending) -> bool {
     p is Nothing || p is ConsoleRead || p is ConsoleOut || p is Sleeping || p is Polling
-        || p is PollOut || p is Suspended
+        || p is PollOut || p is Suspended || p is PipeWait
 }
 
 /// Whether the running process, in pending state `p`, waits on what a
@@ -12533,7 +12847,7 @@ pub open spec fn sends_ok(p: Pending) -> bool {
 /// shortcut: an interrupted sleep does not write the time left, as Linux
 /// does to `nanosleep`'s `rem`.
 pub open spec fn interruptible(p: Pending) -> bool {
-    p is ConsoleRead || p is Sleeping || p is Polling || p is Suspended
+    p is ConsoleRead || p is Sleeping || p is Polling || p is Suspended || p is PipeWait
 }
 
 /// Whether `b` is `a` once process `k`, which is not running, ends with
@@ -14658,6 +14972,7 @@ fn tick(state: &mut KernelState) -> (actions: Vec<Action>)
     match state.pending {
         Pending::ConsoleRead { .. }
         | Pending::Suspended { .. }
+        | Pending::PipeWait
         | Pending::Polling { end: None, .. } => {
             let mut actions = Vec::new();
             actions.push(Action::Block);
@@ -15175,8 +15490,13 @@ fn add_segment(segments: &mut Vec<(u64, u64)>, base: u64, len: u64)
 /// EFAULT, and a later one ends the list; the total is cut to
 /// `MAX_RW_COUNT`; empty segments are skipped.
 #[verifier::spinoff_prover]
-fn start_writev(state: &mut KernelState, bytes: &[u8], count: u64, pipe: Option<usize>) -> (actions:
-    Vec<Action>)
+fn start_writev(
+    state: &mut KernelState,
+    bytes: &[u8],
+    count: u64,
+    pipe: Option<usize>,
+    nonblock: bool,
+) -> (actions: Vec<Action>)
     requires
         old(state).wf(),
         old(state).pending() == Pending::Nothing,
@@ -15190,7 +15510,7 @@ fn start_writev(state: &mut KernelState, bytes: &[u8], count: u64, pipe: Option<
         pipe is None ==> final(state).files() == old(state).files() && final(state).cwd() == old(
             state,
         ).cwd(),
-        writev_started(*old(state), *final(state), bytes@, count as int, pipe, actions@),
+        writev_started(*old(state), *final(state), bytes@, count as int, pipe, nonblock, actions@),
 {
     let mut actions = Vec::new();
     // Negative lengths first: Linux rejects them before anything else.
@@ -15307,7 +15627,7 @@ fn start_writev(state: &mut KernelState, bytes: &[u8], count: u64, pipe: Option<
         assert(segments_ok(segments@));
         assert(total(segments@, 0, segments@.len() as int) <= MAX_RW_COUNT);
     }
-    writev_into(state, segments, pipe)
+    writev_into(state, segments, pipe, nonblock)
 }
 
 fn copied(state: &mut KernelState, len: u64) -> (actions: Vec<Action>)
@@ -15916,8 +16236,8 @@ fn input(state: &mut KernelState, bytes: &[u8]) -> (actions: Vec<Action>)
     let ghost n = reaps@.len();
     if let Some(s) = next_caught_of(rest, state.blocked, &state.sigactions) {
         let r = match state.pending {
-            Pending::ConsoleRead { .. } => if state.sigactions[(s - 1) as usize].flags & SA_RESTART
-                != 0 {
+            Pending::ConsoleRead { .. } | Pending::PipeWait => if state.sigactions[(s
+                - 1) as usize].flags & SA_RESTART != 0 {
                 Some(Action::Restart)
             } else {
                 Some(Action::Return(-EINTR))
@@ -15946,7 +16266,8 @@ fn input(state: &mut KernelState, bytes: &[u8]) -> (actions: Vec<Action>)
             Pending::Nothing => Some(false),
             Pending::ConsoleRead { .. }
             | Pending::Sleeping { .. }
-            | Pending::Polling { .. } => Some(true),
+            | Pending::Polling { .. }
+            | Pending::PipeWait => Some(true),
             _ => None,
         };
         if let Some(restart) = restart {
@@ -16000,7 +16321,7 @@ fn sends_ok_of(p: &Pending) -> (r: bool)
         p,
         Pending::Nothing | Pending::ConsoleRead { .. } | Pending::ConsoleOut { .. }
             | Pending::Sleeping { .. } | Pending::Polling { .. } | Pending::PollOut { .. }
-            | Pending::Suspended { .. }
+            | Pending::Suspended { .. } | Pending::PipeWait
     )
 }
 
@@ -16040,7 +16361,8 @@ fn typed(state: &mut KernelState, bytes: &[u8]) -> (r: (Vec<Action>, Vec<u64>))
         proof {
             assert(actions@ =~= seq![actions@[0], Action::SleepUntil(deadline)]);
         }
-    } else if let Pending::Suspended { .. } = state.pending {
+    } else if let Pending::Suspended { .. }
+    | Pending::PipeWait = state.pending {
         actions.push(Action::Block);
         proof {
             assert(actions@ =~= seq![actions@[0], Action::Block]);
@@ -16068,13 +16390,16 @@ fn typed(state: &mut KernelState, bytes: &[u8]) -> (r: (Vec<Action>, Vec<u64>))
 }
 
 /// [`revents`], computed.
-fn revents_of(files: &Files, fs: &Fs, readable: bool, fd: u32, events: u16) -> (r: u16)
+fn revents_of(files: &Files, fs: &Fs, pipes: &[Pipe], readable: bool, fd: u32, events: u16) -> (r:
+    u16)
     requires
         files.wf(),
         fs.wf(),
         file::files_ok(*fs, *files),
+        pipes@.len() == MAX_PIPES,
+        forall|p: int| 0 <= p < MAX_PIPES ==> #[trigger] pipes@[p].ok(),
     ensures
-        r == revents(*files, *fs, readable, fd, events),
+        r == revents(*files, *fs, pipes@, readable, fd, events),
 {
     if fd >= 0x8000_0000 {
         return 0;
@@ -16084,6 +16409,37 @@ fn revents_of(files: &Files, fs: &Fs, readable: bool, fd: u32, events: u16) -> (
         Some(f) => {
             proof {
                 assert(files.file(files.fd(fd as int).unwrap().file as int) is Some);
+            }
+            if let Some(p) = f.pipe {
+                let held = pipes[p].held();
+                let access = f.flags & 3;
+                let rd: u16 = if !(access == 0 || access == 2) {
+                    0
+                } else {
+                    (if held > 0 {
+                        POLLIN | POLLRDNORM
+                    } else {
+                        0
+                    }) | (if !pipe::end_of(files, p, true) {
+                        POLLHUP
+                    } else {
+                        0
+                    })
+                };
+                let wr: u16 = if !(access == 1 || access == 2) {
+                    0
+                } else {
+                    (if PIPE_SIZE - held >= pipe::PIPE_BUF {
+                        POLLOUT | POLLWRNORM
+                    } else {
+                        0
+                    }) | (if !pipe::end_of(files, p, false) {
+                        POLLERR
+                    } else {
+                        0
+                    })
+                };
+                return (rd | wr) & (events | POLLERR | POLLHUP);
             }
             let ready = if is_console(fs, f.ino) && !readable {
                 POLLOUT | POLLWRNORM
@@ -16096,14 +16452,19 @@ fn revents_of(files: &Files, fs: &Fs, readable: bool, fd: u32, events: u16) -> (
 }
 
 /// [`poll_out`] and [`poll_count`] of every entry of `bytes`, computed.
-fn poll_scan(files: &Files, fs: &Fs, readable: bool, bytes: &[u8]) -> (r: (Vec<u8>, u64))
+fn poll_scan(files: &Files, fs: &Fs, pipes: &[Pipe], readable: bool, bytes: &[u8]) -> (r: (
+    Vec<u8>,
+    u64,
+))
     requires
         files.wf(),
         fs.wf(),
         file::files_ok(*fs, *files),
+        pipes@.len() == MAX_PIPES,
+        forall|p: int| 0 <= p < MAX_PIPES ==> #[trigger] pipes@[p].ok(),
     ensures
-        r.0@ == poll_out(*files, *fs, readable, bytes@, bytes@.len() as int / 8),
-        r.1 as int == poll_count(*files, *fs, readable, bytes@, bytes@.len() as int / 8),
+        r.0@ == poll_out(*files, *fs, pipes@, readable, bytes@, bytes@.len() as int / 8),
+        r.1 as int == poll_count(*files, *fs, pipes@, readable, bytes@, bytes@.len() as int / 8),
         r.0@.len() <= bytes@.len(),
         bytes@.len() >= 8 ==> r.0@.len() >= 8,
 {
@@ -16119,16 +16480,18 @@ fn poll_scan(files: &Files, fs: &Fs, readable: bool, bytes: &[u8]) -> (r: (Vec<u
             files.wf(),
             fs.wf(),
             file::files_ok(*fs, *files),
-            out@ == poll_out(*files, *fs, readable, bytes@, k as int),
+            pipes@.len() == MAX_PIPES,
+            forall|p: int| 0 <= p < MAX_PIPES ==> #[trigger] pipes@[p].ok(),
+            out@ == poll_out(*files, *fs, pipes@, readable, bytes@, k as int),
             out@.len() == 8 * k,
-            count as int == poll_count(*files, *fs, readable, bytes@, k as int),
+            count as int == poll_count(*files, *fs, pipes@, readable, bytes@, k as int),
         decreases n - k,
     {
         let i = 8 * k;
         let fd = (bytes[i] as u32) | ((bytes[i + 1] as u32) << 8u32) | ((bytes[i + 2] as u32)
             << 16u32) | ((bytes[i + 3] as u32) << 24u32);
         let events = (bytes[i + 4] as u16) | ((bytes[i + 5] as u16) << 8u16);
-        let r = revents_of(files, fs, readable, fd, events);
+        let r = revents_of(files, fs, pipes, readable, fd, events);
         let ghost before = out@;
         let mut j = i;
         while j < i + 6
@@ -16149,7 +16512,7 @@ fn poll_scan(files: &Files, fs: &Fs, readable: bool, bytes: &[u8]) -> (r: (Vec<u
             count += 1;
         }
         k += 1;
-        assert(out@ =~= poll_out(*files, *fs, readable, bytes@, k as int));
+        assert(out@ =~= poll_out(*files, *fs, pipes@, readable, bytes@, k as int));
     }
     (out, count)
 }
@@ -16162,13 +16525,20 @@ fn poll_finish(state: &mut KernelState, fds: u64) -> (actions: Vec<Action>)
         old(state).pollfds().len() == 0 || user_range(fds, old(state).pollfds().len() as u64),
     ensures
         final(state).procs() == old(state).procs(),
+        final(state).pipes() == old(state).pipes(),
         final(state).wf(),
         same_tree(*old(state), *final(state)),
         final(state).files() == old(state).files(),
         final(state).tty() == old(state).tty(),
         poll_done(old(state).pollfds(), *final(state), fds, actions@),
 {
-    let (out, count) = poll_scan(&state.files, &state.fs, state.tty.has_line(), &state.pollfds);
+    let (out, count) = poll_scan(
+        &state.files,
+        &state.fs,
+        state.pipes.as_slice(),
+        state.tty.has_line(),
+        &state.pollfds,
+    );
     let mut actions = Vec::new();
     if state.pollfds.len() < 8 {
         state.pollfds = out;
@@ -16210,7 +16580,13 @@ fn poll_input(state: &mut KernelState, fds: u64, end: Option<u64>) -> (actions: 
         final(state).tty() == old(state).tty(),
         poll_goes_on(*old(state), *final(state), fds, end, actions@),
 {
-    let (_, count) = poll_scan(&state.files, &state.fs, state.tty.has_line(), &state.pollfds);
+    let (_, count) = poll_scan(
+        &state.files,
+        &state.fs,
+        state.pipes.as_slice(),
+        state.tty.has_line(),
+        &state.pollfds,
+    );
     if count > 0 {
         return poll_finish(state, fds);
     }
@@ -16241,7 +16617,13 @@ fn poll_again(state: &mut KernelState, fds: u64, end: Option<u64>, expired: bool
         final(state).tty() == old(state).tty(),
         repolled(old(state).pollfds(), *final(state), fds, end, expired, actions@),
 {
-    let (_, count) = poll_scan(&state.files, &state.fs, state.tty.has_line(), &state.pollfds);
+    let (_, count) = poll_scan(
+        &state.files,
+        &state.fs,
+        state.pipes.as_slice(),
+        state.tty.has_line(),
+        &state.pollfds,
+    );
     if count > 0 || expired {
         return poll_finish(state, fds);
     }
@@ -16272,7 +16654,13 @@ fn poll_wait(state: &mut KernelState, fds: u64, timeout: Option<u64>) -> (action
         final(state).tty() == old(state).tty(),
         polled(old(state).pollfds(), *final(state), fds, timeout, actions@),
 {
-    let (_, count) = poll_scan(&state.files, &state.fs, state.tty.has_line(), &state.pollfds);
+    let (_, count) = poll_scan(
+        &state.files,
+        &state.fs,
+        state.pipes.as_slice(),
+        state.tty.has_line(),
+        &state.pollfds,
+    );
     if count > 0 || matches!(timeout, Some(0)) {
         return poll_finish(state, fds);
     }
@@ -16345,7 +16733,6 @@ fn send(state: &mut KernelState, bytes: &[u8], got: usize) -> (r: Action)
 }
 
 /// A `read` of pipe `p`, as [`pipe_read_spec`] says.
-#[allow(unused_variables, reason = "FIXME: step 8d's read waits unless `nonblock`")]
 fn pipe_read(state: &mut KernelState, p: usize, buf: u64, count: u64, nonblock: bool) -> (actions:
     Vec<Action>)
     requires
@@ -16377,7 +16764,12 @@ fn pipe_read(state: &mut KernelState, p: usize, buf: u64, count: u64, nonblock: 
         state.pending = Pending::PipeRead { slot: p, asked: n };
         actions.push(Action::CopyToUser { address: buf, bytes });
     } else if pipe::end_of(&state.files, p, true) {
-        actions.push(Action::Return(-EAGAIN));
+        if nonblock {
+            actions.push(Action::Return(-EAGAIN));
+        } else {
+            state.pending = Pending::PipeWait;
+            actions.push(Action::Block);
+        }
     } else {
         actions.push(Action::Return(0));
     }
@@ -16646,14 +17038,16 @@ fn sendfile(state: &mut KernelState, args: [u64; 6]) -> (actions: Vec<Action>)
         }
         let ttou = ttou_write_of(state, out);
         let pipe = pipe_of(state, out);
-        state.pending = Pending::SendOffset { fd: fd as usize, ptr, count, ttou, pipe };
+        let nonblock = state.files.get(out).unwrap().flags & O_NONBLOCK != 0;
+        state.pending = Pending::SendOffset { fd: fd as usize, ptr, count, ttou, pipe, nonblock };
         actions.push(Action::CopyFromUser { address: ptr, len: 8, to: Sink::Kernel });
         return actions;
     }
     let offset = state.files.get(fd).unwrap().offset;
     let ttou = ttou_write_of(state, out);
     let pipe = pipe_of(state, out);
-    send_start_exec(state, fd as usize, offset, count, 0, ttou, pipe)
+    let nonblock = state.files.get(out).unwrap().flags & O_NONBLOCK != 0;
+    send_start_exec(state, fd as usize, offset, count, 0, ttou, pipe, nonblock)
 }
 
 /// [`send_len`], computed.
@@ -16685,6 +17079,7 @@ fn send_start_exec(
     ptr: u64,
     ttou: bool,
     pipe: Option<usize>,
+    nonblock: bool,
 ) -> (actions: Vec<Action>)
     requires
         old(state).wf(),
@@ -16698,7 +17093,7 @@ fn send_start_exec(
         !ttou && pipe is None ==> final(state).files() == old(state).files() && final(state).cwd()
             == old(state).cwd(),
         final(state).tty() == old(state).tty(),
-        send_start(*old(state), *final(state), fd, pos, count, ptr, ttou, pipe, actions@),
+        send_start(*old(state), *final(state), fd, pos, count, ptr, ttou, pipe, nonblock, actions@),
 {
     let ino = state.files.get(fd as u64).unwrap().ino;
     proof {
@@ -16714,7 +17109,12 @@ fn send_start_exec(
         let room = PIPE_SIZE - state.pipes[p].held();
         if room == 0 {
             let mut actions = Vec::new();
-            actions.push(Action::Return(-EAGAIN));
+            if nonblock {
+                actions.push(Action::Return(-EAGAIN));
+            } else {
+                state.pending = Pending::PipeWait;
+                actions.push(Action::Block);
+            }
             return actions;
         }
         if asked > room {
@@ -16806,10 +17206,11 @@ fn send_offset(
     count: u64,
     ttou: bool,
     pipe: Option<usize>,
+    nonblock: bool,
 ) -> (actions: Vec<Action>)
     requires
         old(state).wf(),
-        old(state).pending() == (Pending::SendOffset { fd, ptr, count, ttou, pipe }),
+        old(state).pending() == (Pending::SendOffset { fd, ptr, count, ttou, pipe, nonblock }),
     ensures
         final(state).wf(),
         same_fs(*old(state), *final(state)),
@@ -16843,7 +17244,7 @@ fn send_offset(
         actions.push(Action::Return(-EBADF));
         return actions;
     }
-    send_start_exec(state, fd, pos, count, ptr, ttou, pipe)
+    send_start_exec(state, fd, pos, count, ptr, ttou, pipe, nonblock)
 }
 
 /// A `sendfile`'s next bytes, read from the initramfs as `bytes`, as
@@ -17907,8 +18308,8 @@ fn copied_in(state: &mut KernelState, bytes: &[u8]) -> (actions: Vec<Action>)
     if let Pending::Write { address, asked, done, pipe } = state.pending {
         return write_done(state, bytes, address, asked, done, pipe);
     }
-    if let Pending::SendOffset { fd, ptr, count, ttou, pipe } = state.pending {
-        return send_offset(state, bytes, fd, ptr, count, ttou, pipe);
+    if let Pending::SendOffset { fd, ptr, count, ttou, pipe, nonblock } = state.pending {
+        return send_offset(state, bytes, fd, ptr, count, ttou, pipe, nonblock);
     }
     if let Pending::SendData { fd, start: at, pos, asked, done, ptr, pipe } = state.pending {
         return send_data(state, bytes, fd, at, pos, asked, done, ptr, pipe);
@@ -18117,13 +18518,13 @@ fn copied_in(state: &mut KernelState, bytes: &[u8]) -> (actions: Vec<Action>)
         }
         return actions;
     }
-    if let Pending::WritevSegments { count, pipe } = state.pending {
+    if let Pending::WritevSegments { count, pipe, nonblock } = state.pending {
         state.pending = Pending::Nothing;
         if (bytes.len() as u64) < 16 * count {
             actions.push(Action::Return(-EFAULT));
             return actions;
         }
-        return start_writev(state, bytes, count, pipe);
+        return start_writev(state, bytes, count, pipe, nonblock);
     }
     if let Pending::SigactionNew { sig, oact } = state.pending {
         return sigaction_new(state, sig, oact, bytes);
@@ -19390,11 +19791,11 @@ mod tests {
         assert_eq!(read_all(&mut state, rd, 10), Ok(b"bc".to_vec()));
         // Nothing to read for none.
         assert_eq!(read_all(&mut state, rd, 0), Err(vec![Action::Return(0)]));
-        // Empty, with a write end open: EAGAIN, for now.
-        assert_eq!(
-            read_all(&mut state, rd, 10),
-            Err(vec![Action::Return(-EAGAIN)])
-        );
+        // Empty, with a write end open, it waits, with no other process to
+        // run, in the HAL.
+        assert_eq!(read_all(&mut state, rd, 10), Err(vec![Action::Block]));
+        assert_eq!(state.pending, Pending::PipeWait);
+        state.pending = Pending::Nothing;
         // With none, the end of the file.
         syscall(&mut state, SYS_CLOSE, [wr, 0, 0, 0, 0, 0]);
         assert_eq!(read_all(&mut state, rd, 10), Err(vec![Action::Return(0)]));
@@ -19439,8 +19840,13 @@ mod tests {
 
     #[test]
     fn a_pipe_holds_64_kib_and_writes_up_to_pipe_buf_go_whole() {
+        // With O_NONBLOCK, a write that would wait gives EAGAIN.
         let mut state = state();
-        let (rd, wr) = pipe(&mut state, 0);
+        let (rd, wr) = pipe(&mut state, file::O_NONBLOCK);
+        assert_eq!(
+            read_all(&mut state, rd, 1),
+            Err(vec![Action::Return(-EAGAIN)])
+        );
         let full = vec![b'x'; 65536];
         assert_eq!(write_all(&mut state, wr, &full), [Action::Return(65536)]);
         assert_eq!(write_all(&mut state, wr, b"y"), [Action::Return(-EAGAIN)]);
@@ -19495,6 +19901,110 @@ mod tests {
         );
         syscall(&mut state, SYS_CLOSE, [ends[3].1, 0, 0, 0, 0, 0]);
         assert_eq!(pipe(&mut state, 0), ends[3]);
+    }
+
+    #[test]
+    fn a_reader_waits_for_the_writer_as_a_stored_wait() {
+        let mut state = state();
+        let (rd, wr) = pipe(&mut state, 0);
+        let child = fork(&mut state);
+        // The parent's read waits, and the child runs in its place.
+        assert_eq!(
+            syscall(&mut state, SYS_READ, [rd, 0x2000, 10, 0, 0, 0]),
+            [Action::Switch {
+                pid: child,
+                save: true
+            }]
+        );
+        assert_eq!(
+            state.procs[0].wait.unwrap().on,
+            procs::On::Pipe { ready: false }
+        );
+        // The child's write wakes it.
+        assert_eq!(write_all(&mut state, wr, b"hi"), [Action::Return(2)]);
+        assert_eq!(
+            state.procs[0].wait.unwrap().on,
+            procs::On::Pipe { ready: true }
+        );
+        // Once the child ends, the parent's read runs again, and takes
+        // the bytes.
+        assert_eq!(
+            syscall(&mut state, SYS_EXIT_GROUP, [0, 0, 0, 0, 0, 0]),
+            [
+                Action::Switch {
+                    pid: 1,
+                    save: false
+                },
+                Action::Restart
+            ]
+        );
+        assert_eq!(read_all(&mut state, rd, 10), Ok(b"hi".to_vec()));
+    }
+
+    #[test]
+    fn a_reader_wakes_at_the_end_of_the_file_once_the_last_writer_closes() {
+        let mut state = state();
+        let (rd, wr) = pipe(&mut state, 0);
+        let child = fork(&mut state);
+        syscall(&mut state, SYS_CLOSE, [wr, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            syscall(&mut state, SYS_READ, [rd, 0x2000, 10, 0, 0, 0]),
+            [Action::Switch {
+                pid: child,
+                save: true
+            }]
+        );
+        // A close that leaves both ends open wakes nothing.
+        syscall(&mut state, SYS_CLOSE, [rd, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            state.procs[0].wait.unwrap().on,
+            procs::On::Pipe { ready: false }
+        );
+        // The child's exit closes the last write end.
+        assert_eq!(
+            syscall(&mut state, SYS_EXIT_GROUP, [0, 0, 0, 0, 0, 0]),
+            [
+                Action::Switch {
+                    pid: 1,
+                    save: false
+                },
+                Action::Restart
+            ]
+        );
+        assert_eq!(read_all(&mut state, rd, 10), Err(vec![Action::Return(0)]));
+    }
+
+    #[test]
+    fn a_writer_waits_for_room_and_wakes_once_the_reader_reads() {
+        let mut state = state();
+        let (rd, wr) = pipe(&mut state, 0);
+        let child = fork(&mut state);
+        assert_eq!(
+            write_all(&mut state, wr, &[b'x'; 65536]),
+            [Action::Return(65536)]
+        );
+        assert_eq!(
+            syscall(&mut state, SYS_WRITE, [wr, 0x1000, 1, 0, 0, 0]),
+            [Action::Switch {
+                pid: child,
+                save: true
+            }]
+        );
+        assert_eq!(read_all(&mut state, rd, 1), Ok(vec![b'x']));
+        assert_eq!(
+            state.procs[0].wait.unwrap().on,
+            procs::On::Pipe { ready: true }
+        );
+        // An event that moves nothing through a pipe wakes nothing.
+        state.procs[0].wait = Some(WaitFor {
+            on: procs::On::Pipe { ready: false },
+            ..state.procs[0].wait.unwrap()
+        });
+        syscall(&mut state, SYS_GETPID, [0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            state.procs[0].wait.unwrap().on,
+            procs::On::Pipe { ready: false }
+        );
     }
 
     #[test]
@@ -21853,6 +22363,87 @@ mod tests {
                 }
             ),
             [Action::Return(0)]
+        );
+    }
+
+    /// The events a `ppoll` with no timeout returns for `entries`, each a
+    /// descriptor and the events it asks for, if it returns at once.
+    fn poll_now(state: &mut KernelState, entries: &[(i32, u16)]) -> Vec<u16> {
+        let n = entries.len() as u64;
+        syscall(state, SYS_PPOLL, [0x2000, n, 0, 0, 0, 0]);
+        let asked: Vec<(i32, u16, u16)> = entries.iter().map(|&(fd, e)| (fd, e, 0)).collect();
+        let mut actions = copied_in(state, &pollfds(&asked));
+        let mut out = Vec::new();
+        for k in 0..n {
+            let [Action::CopyToUser { address, ref bytes }] = actions[..] else {
+                panic!("{actions:?}")
+            };
+            assert_eq!(address, 0x2000 + 8 * k + 6);
+            out.push(u16::from_le_bytes([bytes[0], bytes[1]]));
+            actions = step(state, Event::Copied { len: 2 });
+        }
+        let ready = out.iter().filter(|&&r| r != 0).count() as i64;
+        assert_eq!(actions, [Action::Return(ready)]);
+        out
+    }
+
+    #[test]
+    fn ppoll_reports_a_pipes_ends_as_linuxs_pipe_poll() {
+        let mut state = state();
+        let (rd, wr) = pipe(&mut state, 0);
+        let (rd, wr) = (rd as i32, wr as i32);
+        let all = POLLIN | POLLOUT;
+        // Empty: the write end has room, the read end no input.
+        assert_eq!(poll_now(&mut state, &[(rd, all), (wr, all)]), [0, POLLOUT]);
+        write_all(&mut state, wr as u64, b"x");
+        assert_eq!(poll_now(&mut state, &[(rd, all)]), [POLLIN]);
+        // Room for less than PIPE_BUF bytes is no room.
+        write_all(&mut state, wr as u64, &[b'y'; 65536 - 4096]);
+        assert_eq!(poll_now(&mut state, &[(rd, all), (wr, all)]), [POLLIN, 0]);
+        // With no write end, POLLHUP, asked for or not.
+        syscall(&mut state, SYS_CLOSE, [wr as u64, 0, 0, 0, 0, 0]);
+        assert_eq!(poll_now(&mut state, &[(rd, 0)]), [POLLHUP]);
+        // With no read end, POLLERR.
+        let (rd, wr) = pipe(&mut state, 0);
+        syscall(&mut state, SYS_CLOSE, [rd, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            poll_now(&mut state, &[(wr as i32, POLLOUT)]),
+            [POLLOUT | POLLERR]
+        );
+    }
+
+    #[test]
+    fn ppoll_on_a_pipe_wakes_once_bytes_go_in() {
+        let mut state = state();
+        let (rd, wr) = pipe(&mut state, 0);
+        let child = fork(&mut state);
+        syscall(&mut state, SYS_PPOLL, [0x2000, 1, 0, 0, 0, 0]);
+        assert_eq!(
+            copied_in(&mut state, &pollfds(&[(rd as i32, POLLIN, 0)])),
+            [Action::Switch {
+                pid: child,
+                save: true
+            }]
+        );
+        write_all(&mut state, wr, b"x");
+        assert!(matches!(
+            state.procs[0].wait.unwrap().on,
+            procs::On::Poll { ready: true, .. }
+        ));
+        // Once the child ends, the parent's ppoll reads its entries again,
+        // and looks at them.
+        let actions = syscall(&mut state, SYS_EXIT_GROUP, [0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            actions.last(),
+            Some(&Action::CopyFromUser {
+                address: 0x2000,
+                len: 8,
+                to: Sink::Kernel
+            })
+        );
+        assert_eq!(
+            copied_in(&mut state, &pollfds(&[(rd as i32, POLLIN, 0)])),
+            [revents_out(0, POLLIN)]
         );
     }
 
