@@ -557,8 +557,8 @@ pub enum Pending {
     /// since boot reaches `end` nanoseconds, or with no end if `None`.
     Polling { fds: u64, end: Option<u64> },
     /// A `sendfile` of up to `count` bytes of descriptor `fd`, asking for
-    /// its offset at `ptr`.
-    SendOffset { fd: usize, ptr: u64, count: u64 },
+    /// its offset at `ptr`; `ttou` if its writes raise `SIGTTOU`.
+    SendOffset { fd: usize, ptr: u64, count: u64, ttou: bool },
     /// A `sendfile` of `asked` bytes of descriptor `fd`, whose file's data
     /// starts at `at` in the initramfs, from offset `pos`, `done` sent,
     /// which writes the offset after them at `ptr` unless 0.
@@ -2116,7 +2116,8 @@ pub open spec fn block_spec(
 pub open spec fn switches(a: KernelState, number: u64) -> bool {
     number == SYS_EXIT || number == SYS_EXIT_GROUP || number == SYS_WAIT4 || number == SYS_KILL
         || number == SYS_TKILL || number == SYS_TGKILL || ((number == SYS_READ || number
-        == SYS_WRITE || number == SYS_WRITEV || number == SYS_IOCTL) && background(a))
+        == SYS_WRITE || number == SYS_WRITEV || number == SYS_SENDFILE || number == SYS_IOCTL)
+        && background(a))
 }
 
 /// The size of the `struct sigaction` `rt_sigaction` reads and writes.
@@ -2248,17 +2249,30 @@ pub open spec fn sendfile_spec(
             refused(a, b, EFAULT, actions)
         } else {
             &&& actions == seq![Action::CopyFromUser { address: ptr, len: 8, to: Sink::Kernel }]
-            &&& b == a.with_pending(Pending::SendOffset { fd: fd as usize, ptr, count })
+            &&& b == a.with_pending(
+                Pending::SendOffset { fd: fd as usize, ptr, count, ttou: ttou_write(a, out) },
+            )
         }
     } else {
-        send_start(a, b, fd as usize, file::open_file(a.files(), fd).offset, count, 0, actions)
+        send_start(
+            a,
+            b,
+            fd as usize,
+            file::open_file(a.files(), fd).offset,
+            count,
+            0,
+            ttou_write(a, out),
+            actions,
+        )
     }
 }
 
 /// What a `sendfile` from descriptor `fd`, a regular file, at offset `pos`,
 /// of up to `count` bytes, does: it asks for the first bytes it sends, as
 /// [`send_len`] says, up to [`CHUNK`] of them, or, with none, ends, as
-/// [`send_end`] says.
+/// [`send_end`] says. If its writes raise `SIGTTOU` (`ttou`, as
+/// [`ttou_write`] says), it sends none, as a write does: `EIO` in an
+/// orphaned group, or the signal, as [`bg_spec`] says.
 pub open spec fn send_start(
     a: KernelState,
     b: KernelState,
@@ -2266,12 +2280,17 @@ pub open spec fn send_start(
     pos: u64,
     count: u64,
     ptr: u64,
+    ttou: bool,
     actions: Seq<Action>,
 ) -> bool {
     let n = a.fs().inode(file::open_file(a.files(), fd as u64).ino as int);
     let asked = send_len(count, pos, n.data_len as u64);
     if asked == 0 {
         send_end(a, b, fd, pos, 0, ptr, actions)
+    } else if ttou && orphaned(a) {
+        refused(a, b, EIO, actions)
+    } else if ttou {
+        bg_spec(a, b, SIGTTOU, actions)
     } else {
         &&& actions == seq![Action::ReadFile { at: (n.data_at + pos) as usize, len: chunk(asked) }]
         &&& b == a.with_pending(
@@ -5882,7 +5901,7 @@ pub open spec fn copied_in_spec(
         } else {
             polled(bytes.take(8 * nfds as int), b, fds, timeout, actions)
         },
-        Pending::SendOffset { fd, ptr, count } => if bytes.len() < 8 {
+        Pending::SendOffset { fd, ptr, count, ttou } => if bytes.len() < 8 {
             actions == seq![Action::Return((-EFAULT) as i64)] && b == a.with_pending(
                 Pending::Nothing,
             )
@@ -5907,6 +5926,7 @@ pub open spec fn copied_in_spec(
                 le_value(bytes),
                 count,
                 ptr,
+                ttou,
                 actions,
             )
         },
@@ -6067,7 +6087,7 @@ pub open spec fn changes_files(a: KernelState, event: Event) -> bool {
         Event::Copied { .. } => a.pending() is Read || a.pending() is Dents || a.pending() is Frame,
         Event::CopiedIn { .. } => a.pending() is OpenPath || a.pending() is ExecTable
             || a.pending() is SigmaskNew || a.pending() is SigactionNew || a.pending() is SigReturn
-            || a.pending() is SuspendMask || a.pending() is SendData,
+            || a.pending() is SuspendMask || a.pending() is SendOffset || a.pending() is SendData,
     }
 }
 
@@ -6098,8 +6118,11 @@ pub open spec fn changes_tty(a: KernelState, event: Event) -> bool {
 /// directory: a `chdir` whose path arrives, or a switch to another process.
 pub open spec fn changes_cwd(a: KernelState, event: Event) -> bool {
     ||| event is CopiedIn && (a.pending() is SigmaskNew || a.pending() is SigactionNew
-        || a.pending() is ExecTable || a.pending() is SigReturn || a.pending() is SuspendMask || (
-    a.pending() matches Pending::PathFor { call: PathCall::Chdir, .. }))
+        || a.pending() is ExecTable || a.pending() is SigReturn || a.pending() is SuspendMask
+        || a.pending() is SendOffset || (a.pending() matches Pending::PathFor {
+        call: PathCall::Chdir,
+        ..
+    }))
     ||| event matches Event::Syscall { number, .. } && switches(a, number)
     ||| event is Tick
     ||| event is Copied && a.pending() is Frame
@@ -15436,8 +15459,9 @@ fn sendfile(state: &mut KernelState, args: [u64; 6]) -> (actions: Vec<Action>)
         old(state).wf(),
     ensures
         final(state).wf(),
-        same_tree(*old(state), *final(state)),
-        final(state).files() == old(state).files(),
+        same_fs(*old(state), *final(state)),
+        !background(*old(state)) ==> final(state).files() == old(state).files()
+            && final(state).cwd() == old(state).cwd(),
         final(state).tty() == old(state).tty(),
         sendfile_spec(*old(state), *final(state), args, actions@),
 {
@@ -15476,12 +15500,14 @@ fn sendfile(state: &mut KernelState, args: [u64; 6]) -> (actions: Vec<Action>)
             actions.push(Action::Return(-EFAULT));
             return actions;
         }
-        state.pending = Pending::SendOffset { fd: fd as usize, ptr, count };
+        let ttou = ttou_write_of(state, out);
+        state.pending = Pending::SendOffset { fd: fd as usize, ptr, count, ttou };
         actions.push(Action::CopyFromUser { address: ptr, len: 8, to: Sink::Kernel });
         return actions;
     }
     let offset = state.files.get(fd).unwrap().offset;
-    send_start_exec(state, fd as usize, offset, count, 0)
+    let ttou = ttou_write_of(state, out);
+    send_start_exec(state, fd as usize, offset, count, 0, ttou)
 }
 
 /// [`send_len`], computed.
@@ -15504,8 +15530,14 @@ fn send_len_of(count: u64, pos: u64, len: u64) -> (r: u64)
 
 /// Starts a `sendfile` from descriptor `fd`, a regular file, at `pos`, as
 /// [`send_start`] says.
-fn send_start_exec(state: &mut KernelState, fd: usize, pos: u64, count: u64, ptr: u64) -> (actions:
-    Vec<Action>)
+fn send_start_exec(
+    state: &mut KernelState,
+    fd: usize,
+    pos: u64,
+    count: u64,
+    ptr: u64,
+    ttou: bool,
+) -> (actions: Vec<Action>)
     requires
         old(state).wf(),
         file::is_open(old(state).files(), fd as u64),
@@ -15513,10 +15545,12 @@ fn send_start_exec(state: &mut KernelState, fd: usize, pos: u64, count: u64, ptr
             == Kind::Regular,
     ensures
         final(state).wf(),
-        same_tree(*old(state), *final(state)),
-        final(state).files() == old(state).files(),
+        same_fs(*old(state), *final(state)),
+        !ttou ==> final(state).files() == old(state).files() && final(state).cwd() == old(
+            state,
+        ).cwd(),
         final(state).tty() == old(state).tty(),
-        send_start(*old(state), *final(state), fd, pos, count, ptr, actions@),
+        send_start(*old(state), *final(state), fd, pos, count, ptr, ttou, actions@),
 {
     let ino = state.files.get(fd as u64).unwrap().ino;
     proof {
@@ -15527,6 +15561,14 @@ fn send_start_exec(state: &mut KernelState, fd: usize, pos: u64, count: u64, ptr
     let asked = send_len_of(count, pos, data_len as u64);
     if asked == 0 {
         return send_end_exec(state, fd, pos, 0, ptr);
+    }
+    if ttou {
+        if orphan_group_of(state, state.job.pgid) {
+            let mut actions = Vec::new();
+            actions.push(Action::Return(-EIO));
+            return actions;
+        }
+        return bg_signal(state, SIGTTOU);
     }
     proof {
         state.fs.lemma_file_in(state.initramfs_len as int, ino as int);
@@ -15594,15 +15636,20 @@ fn send_end_exec(state: &mut KernelState, fd: usize, pos: u64, total: u64, ptr: 
 }
 
 /// A `sendfile`'s offset, copied in as `bytes`, as [`copied_in_spec`] says.
-fn send_offset(state: &mut KernelState, bytes: &[u8], fd: usize, ptr: u64, count: u64) -> (actions:
-    Vec<Action>)
+fn send_offset(
+    state: &mut KernelState,
+    bytes: &[u8],
+    fd: usize,
+    ptr: u64,
+    count: u64,
+    ttou: bool,
+) -> (actions: Vec<Action>)
     requires
         old(state).wf(),
-        old(state).pending() == (Pending::SendOffset { fd, ptr, count }),
+        old(state).pending() == (Pending::SendOffset { fd, ptr, count, ttou }),
     ensures
         final(state).wf(),
-        same_tree(*old(state), *final(state)),
-        final(state).files() == old(state).files(),
+        same_fs(*old(state), *final(state)),
         final(state).tty() == old(state).tty(),
         copied_in_spec(*old(state), *final(state), bytes@, actions@),
 {
@@ -15633,7 +15680,7 @@ fn send_offset(state: &mut KernelState, bytes: &[u8], fd: usize, ptr: u64, count
         actions.push(Action::Return(-EBADF));
         return actions;
     }
-    send_start_exec(state, fd, pos, count, ptr)
+    send_start_exec(state, fd, pos, count, ptr, ttou)
 }
 
 /// A `sendfile`'s next bytes, read from the initramfs as `bytes`, as
@@ -16603,14 +16650,16 @@ fn copied_in(state: &mut KernelState, bytes: &[u8]) -> (actions: Vec<Action>)
             state,
         ).pending() is ExecTable || old(state).pending() is SigReturn || old(
             state,
-        ).pending() is SuspendMask) ==> final(state).cwd() == old(state).cwd(),
+        ).pending() is SuspendMask || old(state).pending() is SendOffset) ==> final(state).cwd()
+            == old(state).cwd(),
         !(old(state).pending() is OpenPath || old(state).pending() is ExecTable || old(
             state,
         ).pending() is SigmaskNew || old(state).pending() is SigactionNew || old(
             state,
         ).pending() is SigReturn || old(state).pending() is SuspendMask || old(
             state,
-        ).pending() is SendData) ==> final(state).files() == old(state).files(),
+        ).pending() is SendOffset || old(state).pending() is SendData) ==> final(state).files()
+            == old(state).files(),
         !(old(state).pending() is TermiosIn || old(state).pending() is WinsizeIn || old(
             state,
         ).pending() is Write || old(state).pending() is WritevData || old(
@@ -16635,8 +16684,8 @@ fn copied_in(state: &mut KernelState, bytes: &[u8]) -> (actions: Vec<Action>)
     if let Pending::Write { address, asked, done } = state.pending {
         return write_done(state, bytes, address, asked, done);
     }
-    if let Pending::SendOffset { fd, ptr, count } = state.pending {
-        return send_offset(state, bytes, fd, ptr, count);
+    if let Pending::SendOffset { fd, ptr, count, ttou } = state.pending {
+        return send_offset(state, bytes, fd, ptr, count, ttou);
     }
     if let Pending::SendData { fd, start: at, pos, asked, done, ptr } = state.pending {
         return send_data(state, bytes, fd, at, pos, asked, done, ptr);
@@ -21350,6 +21399,69 @@ mod tests {
             pgrp: state.job.pgid,
         });
         assert!(copies(syscall(&mut state, SYS_WRITE, write)));
+    }
+
+    #[test]
+    fn a_background_sendfile_with_tostop_raises_sigttou() {
+        // Init, in an orphaned group, gets EIO, but for nothing to send.
+        let mut state = state();
+        let fd = open(&mut state, b"/etc/passwd", file::O_RDONLY) as u64;
+        state.ctty = Some(Ctty {
+            sid: state.job.sid,
+            pgrp: 99,
+        });
+        let mut t = state.tty.get_termios();
+        t.lflag |= tty::TOSTOP;
+        state.tty.set_termios(t);
+        assert_eq!(
+            syscall(&mut state, SYS_SENDFILE, [1, fd, 0, 10, 0, 0]),
+            [Action::Return(-EIO)]
+        );
+        assert_eq!(
+            syscall(&mut state, SYS_SENDFILE, [1, fd, 0, 0, 0, 0]),
+            [Action::Return(0)]
+        );
+        // With an offset pointer, once the offset arrives.
+        syscall(&mut state, SYS_SENDFILE, [1, fd, 0x3000, 10, 0, 0]);
+        assert_eq!(
+            copied_in(&mut state, &0u64.to_le_bytes()),
+            [Action::Return(-EIO)]
+        );
+        assert_eq!(offset(&mut state, fd), [Action::Return(0)]);
+        // A job, whose parent is in another group of its session, gets
+        // SIGTTOU, and its call runs again.
+        let mut state = super::tests::state();
+        run_job(&mut state, false);
+        let fd = open(&mut state, b"/etc/passwd", file::O_RDONLY) as u64;
+        state.ctty = Some(Ctty {
+            sid: state.job.sid,
+            pgrp: 99,
+        });
+        set_action(&mut state, SIGTTOU, 0x40_1000, SA_RESTART | SA_NODEFER, 0);
+        let raised = [
+            Action::Restart,
+            Action::Deliver {
+                sig: SIGTTOU,
+                handler: 0x40_1000,
+                restorer: 0x40_5678,
+                mask: 0,
+                info: false,
+            },
+        ];
+        // Without TOSTOP, it sends.
+        assert!(matches!(
+            syscall(&mut state, SYS_SENDFILE, [1, fd, 0, 10, 0, 0])[..],
+            [Action::ReadFile { .. }]
+        ));
+        state.pending = Pending::Nothing;
+        let mut t = state.tty.get_termios();
+        t.lflag |= tty::TOSTOP;
+        state.tty.set_termios(t);
+        assert_eq!(
+            syscall(&mut state, SYS_SENDFILE, [1, fd, 0, 10, 0, 0]),
+            raised
+        );
+        assert_eq!(offset(&mut state, fd), [Action::Return(0)]);
     }
 
     #[test]
