@@ -83,10 +83,10 @@ pub enum On {
     Poll { fds: u64, nfds: u64, end: Option<u64>, ready: bool, expired: bool },
 }
 
-/// Whether input or the time woke a wait on `on`.
-pub open spec fn woken(on: On) -> bool {
+/// Whether input or the time woke a wait on `on`, or, for children, `woke`.
+pub open spec fn woken(on: On, woke: bool) -> bool {
     match on {
-        On::Children => false,
+        On::Children => woke,
         On::Console { ready, .. } => ready,
         On::Sleep { expired, .. } => expired,
         On::Poll { ready, expired, .. } => ready || expired,
@@ -94,12 +94,12 @@ pub open spec fn woken(on: On) -> bool {
 }
 
 /// [`woken`], computed.
-pub(in crate::core) fn woken_of(on: On) -> (r: bool)
+pub(in crate::core) fn woken_of(on: On, woke: bool) -> (r: bool)
     ensures
-        r == woken(on),
+        r == woken(on, woke),
 {
     match on {
-        On::Children => false,
+        On::Children => woke,
         On::Console { ready, .. } => ready,
         On::Sleep { expired, .. } => expired,
         On::Poll { ready, expired, .. } => ready || expired,
@@ -187,6 +187,9 @@ pub struct WaitFor {
     pub restart: bool,
     pub saved: Option<u64>,
     pub on: On,
+    /// For children: a child stopped or continued, which Linux wakes the
+    /// waiting parent for, to look at its children again.
+    pub woke: bool,
 }
 
 /// A signal's action, as `rt_sigaction` reads and writes it: the handler,
@@ -327,7 +330,7 @@ pub open spec fn proc_for(procs: Seq<Proc>, parent: u32, want: Want) -> bool {
 pub open spec fn runnable(p: Proc, zombies: Seq<Zombie>) -> bool {
     p.stopped is None && match p.wait {
         None => true,
-        Some(w) => (w.on is Children && zombie_for(zombies, p.pid, w.want)) || woken(w.on)
+        Some(w) => (w.on is Children && zombie_for(zombies, p.pid, w.want)) || woken(w.on, w.woke)
             || caught(p),
     }
 }
@@ -834,7 +837,7 @@ pub(in crate::core) fn first_runnable(procs: &[Proc], zombies: &[Zombie]) -> (r:
                 zombies,
                 procs[k].pid,
                 w.want,
-            ).is_some()) || woken_of(w.on) || super::kernel::next_caught_of(
+            ).is_some()) || woken_of(w.on, w.woke) || super::kernel::next_caught_of(
                 procs[k].signals,
                 procs[k].blocked,
                 &procs[k].sigactions,

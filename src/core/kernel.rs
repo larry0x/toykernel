@@ -1611,6 +1611,11 @@ pub open spec fn resumed(
                     exists|j: int| #[trigger]
                         procs::first_zombie(zs, pid, w.want, j) && b.zombies() == zs.remove(j)
                             && collected(zs[j], w.status, w.rusage, b.pending(), actions)
+                } else if c is None {
+                    // A child stopped or continued, which woke it: its wait4
+                    // runs again, to look at its children, as do_wait does.
+                    &&& b.zombies() == zs && b.pending() == Pending::Nothing && b.saved() == w.saved
+                    &&& actions == seq![Action::Restart]
                 } else {
                     // A caught signal interrupted the wait, as Linux's
                     // ERESTARTSYS: the call runs again once the handler returns if
@@ -1946,6 +1951,7 @@ pub open spec fn wait4_spec(
                     restart: true,
                     saved: None,
                     on: procs::On::Children,
+                    woke: false,
                 },
             ),
             actions,
@@ -5582,6 +5588,7 @@ pub open spec fn copied_in_spec(
                                 restart: false,
                                 saved: Some(a.blocked()),
                                 on: procs::On::Children,
+                                woke: false,
                             },
                         ),
                         actions,
@@ -5823,7 +5830,15 @@ pub open spec fn expired(a: KernelState, m: KernelState, now: u64) -> bool {
 
 /// A stored wait on `on`, for nothing else.
 pub open spec fn io_wait(on: procs::On) -> WaitFor {
-    WaitFor { want: procs::Want::Nothing, status: 0, rusage: 0, restart: false, saved: None, on }
+    WaitFor {
+        want: procs::Want::Nothing,
+        status: 0,
+        rusage: 0,
+        restart: false,
+        saved: None,
+        on,
+        woke: false,
+    }
 }
 
 /// What the running process of `a` waits on, as a stored wait, if it waits
@@ -5857,6 +5872,7 @@ pub open spec fn wait_of(a: KernelState) -> Option<WaitFor> {
                 restart: false,
                 saved: Some(saved),
                 on: procs::On::Children,
+                woke: false,
             },
         ),
         _ => None,
@@ -6271,6 +6287,7 @@ fn wait_of_exec(state: &KernelState) -> (r: Option<WaitFor>)
                 restart: false,
                 saved: None,
                 on,
+                woke: false,
             }
         };
     match state.pending {
@@ -6297,6 +6314,7 @@ fn wait_of_exec(state: &KernelState) -> (r: Option<WaitFor>)
                 restart: false,
                 saved: Some(saved),
                 on: procs::On::Children,
+                woke: false,
             },
         ),
         _ => None,
@@ -7342,6 +7360,7 @@ fn who_allows_of(state: &KernelState, who: Who, uid: u32, euid: u32) -> (r: bool
 /// not running `who` selects and allows, as [`kill_from`] says, after those
 /// in `ended`: a process it ends ends, its ID appended to `ended`, and an
 /// [`Action::Reap`] for it to `actions`.
+#[verifier::spinoff_prover]
 fn send_to(
     state: &mut KernelState,
     Ghost(a): Ghost<KernelState>,
@@ -10607,7 +10626,7 @@ fn resume(state: &mut KernelState, wait: Option<WaitFor>) -> (actions: Vec<Actio
             old(state).blocked(),
             old(state).sigactions(),
             1,
-        ) is Some),
+        ) is Some || w.woke),
     ensures
         final(state).wf(),
         same_fs(*old(state), *final(state)),
@@ -10691,12 +10710,15 @@ fn resume(state: &mut KernelState, wait: Option<WaitFor>) -> (actions: Vec<Actio
             None => {
                 let mut actions = Vec::new();
                 state.saved = w.saved;
-                if let Some(s) = next_caught_of(state.signals, state.blocked, &state.sigactions) {
-                    if w.restart && state.sigactions[(s - 1) as usize].flags & SA_RESTART != 0 {
-                        actions.push(Action::Restart);
-                    } else {
-                        actions.push(Action::Return(-EINTR));
-                    }
+                match next_caught_of(state.signals, state.blocked, &state.sigactions) {
+                    Some(s) => {
+                        if w.restart && state.sigactions[(s - 1) as usize].flags & SA_RESTART != 0 {
+                            actions.push(Action::Restart);
+                        } else {
+                            actions.push(Action::Return(-EINTR));
+                        }
+                    },
+                    None => actions.push(Action::Restart),
                 }
                 actions
             },
@@ -10919,7 +10941,17 @@ fn wait4(state: &mut KernelState, args: [u64; 6]) -> (actions: Vec<Action>)
     }
     block(
         state,
-        Some(WaitFor { want, status, rusage, restart: true, saved: None, on: procs::On::Children }),
+        Some(
+            WaitFor {
+                want,
+                status,
+                rusage,
+                restart: true,
+                saved: None,
+                on: procs::On::Children,
+                woke: false,
+            },
+        ),
     )
 }
 
@@ -10954,7 +10986,29 @@ pub open spec fn cld(
 
 /// Process `p`, once a child of it ends, or, if `stop`, stops or continues.
 pub open spec fn notified(p: Proc, stop: bool) -> Proc {
-    Proc { signals: cld(p.signals, p.blocked, p.sigactions@, p.pid == INIT, stop), ..p }
+    Proc {
+        signals: cld(p.signals, p.blocked, p.sigactions@, p.pid == INIT, stop),
+        wait: if stop {
+            woke_wait(p.wait)
+        } else {
+            p.wait
+        },
+        ..p
+    }
+}
+
+/// Wait `wait`, once a child stopped or continued: a `wait4`'s wakes, as
+/// Linux's `do_notify_parent_cldstop` wakes the parent, to look at its
+/// children again; not `rt_sigsuspend`'s, which waits for no child.
+pub open spec fn woke_wait(wait: Option<WaitFor>) -> Option<WaitFor> {
+    match wait {
+        Some(w) => if w.on is Children && !(w.want is Nothing) {
+            Some(WaitFor { woke: true, ..w })
+        } else {
+            wait
+        },
+        None => wait,
+    }
 }
 
 /// `procs`, once a child of process `ppid` ends, or, if `stop`, stops or
@@ -11058,6 +11112,14 @@ fn notify_parent(state: &mut KernelState, ppid: u32, stop: bool)
             let drop = discards_of(q.blocked, &q.sigactions, q.pid == INIT, SIGCHLD);
             if !(stop && q.sigactions[(SIGCHLD - 1) as usize].flags & SA_NOCLDSTOP != 0) {
                 q.signals = sent_of(q.signals, drop, SIGCHLD);
+            }
+            if stop {
+                if let Some(w) = q.wait {
+                    if matches!(w.on, procs::On::Children)
+                        && !matches!(w.want, procs::Want::Nothing) {
+                        q.wait = Some(WaitFor { woke: true, ..w });
+                    }
+                }
             }
             let ghost r = q;
             state.procs.insert(j, q);
@@ -15554,6 +15616,7 @@ fn suspend_mask(state: &mut KernelState, bytes: &[u8]) -> (actions: Vec<Action>)
                 restart: false,
                 saved: Some(old_mask),
                 on: procs::On::Children,
+                woke: false,
             },
         ),
     )
@@ -18459,6 +18522,7 @@ mod tests {
             restart: false,
             saved: None,
             on,
+            woke: false,
         });
         child
     }
@@ -18620,7 +18684,8 @@ mod tests {
         type_in(&mut state, b"hi");
         assert_eq!(state.procs[0].wait.unwrap().on, on);
         type_in(&mut state, b"\r");
-        let woke = |state: &KernelState, k: usize| procs::woken_of(state.procs[k].wait.unwrap().on);
+        let woke =
+            |state: &KernelState, k: usize| procs::woken_of(state.procs[k].wait.unwrap().on, false);
         assert!(woke(&state, 0) && woke(&state, 1) && !woke(&state, 2));
         assert_eq!(state.procs[2].pid, idle);
         assert_eq!(state.procs[1].pid, poller);
@@ -18881,6 +18946,37 @@ mod tests {
         state.signals = tstp;
         assert_eq!(unblock(&mut state), [Action::Return(0)]);
         assert_eq!(state.signals, 0);
+    }
+
+    #[test]
+    fn a_child_that_stops_wakes_its_parent_s_wait4() {
+        // Init waits for its child with WUNTRACED, catching no SIGCHLD; the
+        // child stops itself: init's wait4 runs again, and reports it.
+        let mut state = state();
+        let child = fork(&mut state);
+        let wait = [child as u64, 0x7f00, WUNTRACED, 0, 0, 0];
+        assert_eq!(
+            syscall(&mut state, SYS_WAIT4, wait),
+            [Action::Switch {
+                pid: child,
+                save: true
+            }]
+        );
+        assert_eq!(
+            syscall(&mut state, SYS_KILL, [child as u64, SIGSTOP, 0, 0, 0, 0]),
+            [
+                Action::Return(0),
+                Action::Switch { pid: 1, save: true },
+                Action::Restart
+            ]
+        );
+        assert_eq!(
+            syscall(&mut state, SYS_WAIT4, wait),
+            [Action::CopyToUser {
+                address: 0x7f00,
+                bytes: vec![0x7f, SIGSTOP as u8, 0, 0]
+            }]
+        );
     }
 
     #[test]
