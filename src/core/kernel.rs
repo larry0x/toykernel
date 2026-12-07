@@ -5680,8 +5680,8 @@ pub open spec fn rewait(a: KernelState) -> Action {
     }
 }
 
-/// What `m`, with `acts`, does once the event is done: if the running
-/// process waits in the HAL, as [`wait_of`] says, and another may run, it
+/// What `m`, with `acts`, does once the event is done, before any handler
+/// runs: if the running process waits in the HAL, as [`wait_of`] says, and another may run, it
 /// waits as a stored process, and the next runs, as [`block_spec`] says,
 /// in place of the wait.
 pub open spec fn yield_spec(
@@ -5729,15 +5729,16 @@ pub fn step(state: &mut KernelState, event: Event) -> (actions: Vec<Action>)
         final(state).wf(),
         same_fs(*old(state), *final(state)),
         !changes_tty(*old(state), event) ==> final(state).tty() == old(state).tty(),
-        // The event, then the handler on the way back to user code, then,
-        // if it waits, giving way; the current directory and the descriptors
-        // change only as the event may change them, before giving way.
+        // The event, then, if it waits, giving way, then the handler of the
+        // process that runs, on the way back to user code; the current
+        // directory and the descriptors change only as the event may change
+        // them, before giving way.
         exists|m: KernelState, n: KernelState, acts: Seq<Action>, acts2: Seq<Action>|
-            event_spec(*old(state), m, event, acts) && #[trigger] caught_spec(m, n, acts, acts2)
-                && yield_spec(n, *final(state), acts2, actions@) && (!changes_cwd(
+            event_spec(*old(state), m, event, acts) && #[trigger] yield_spec(m, n, acts, acts2)
+                && caught_spec(n, *final(state), acts2, actions@) && (!changes_cwd(
                 *old(state),
                 event,
-            ) ==> n.cwd() == old(state).cwd()) && (!changes_files(*old(state), event) ==> n.files()
+            ) ==> m.cwd() == old(state).cwd()) && (!changes_files(*old(state), event) ==> m.files()
                 == old(state).files()),
 {
     let mut actions = match event {
@@ -5756,15 +5757,15 @@ pub fn step(state: &mut KernelState, event: Event) -> (actions: Vec<Action>)
     };
     let ghost m = *state;
     let ghost acts = actions@;
-    deliver_caught(state, &mut actions);
+    give_way(state, &mut actions);
     let ghost n = *state;
     let ghost acts2 = actions@;
-    give_way(state, &mut actions);
+    deliver_caught(state, &mut actions);
     proof {
         assert(event_spec(*old(state), m, event, acts));
-        assert(caught_spec(m, n, acts, acts2));
-        assert(!changes_cwd(*old(state), event) ==> n.cwd() == old(state).cwd());
-        assert(!changes_files(*old(state), event) ==> n.files() == old(state).files());
+        assert(yield_spec(m, n, acts, acts2));
+        assert(!changes_cwd(*old(state), event) ==> m.cwd() == old(state).cwd());
+        assert(!changes_files(*old(state), event) ==> m.files() == old(state).files());
     }
     actions
 }
