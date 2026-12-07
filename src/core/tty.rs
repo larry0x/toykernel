@@ -84,6 +84,8 @@ pub const ECHOK: u32 = 0o40;
 
 pub const ECHONL: u32 = 0o100;
 
+pub const NOFLSH: u32 = 0o200;
+
 pub const ECHOCTL: u32 = 0o1000;
 
 pub const ECHOKE: u32 = 0o4000;
@@ -93,6 +95,10 @@ pub const IEXTEN: u32 = 0o100000;
 /// The control characters, and the positions of those the line discipline
 /// uses.
 pub const NCCS: usize = 19;
+
+pub const VINTR: usize = 0;
+
+pub const VQUIT: usize = 1;
 
 pub const VERASE: usize = 2;
 
@@ -108,6 +114,8 @@ pub const VEOF: usize = 4;
 pub const VTIME: usize = 5;
 
 pub const VMIN: usize = 6;
+
+pub const VSUSP: usize = 10;
 
 pub const VEOL: usize = 11;
 
@@ -469,6 +477,23 @@ proof fn lemma_flat_push(lines: Seq<Seq<u8>>, line: Seq<u8>)
     }
 }
 
+/// Whether terminal `u` is `t` with new settings: if they turn `ICANON` on
+/// or off, the line being edited, unless empty, joins the completed lines,
+/// as Linux's `n_tty_set_termios` makes every unread byte readable;
+/// shortcut: with `MAX_LINES` lines already, it stays being edited, until a
+/// read makes room. Nothing else changes.
+pub open spec fn retuned(t: Tty, u: Tty) -> bool {
+    &&& u.window() == t.window() && u.taken() == t.taken()
+    &&& if (t.settings().lflag ^ u.settings().lflag) & ICANON != 0 && t.line().len() > 0
+        && t.lines().len() < MAX_LINES {
+        &&& u.line().len() == 0
+        &&& u.lines() == t.lines().push(t.line())
+        &&& u.cooked() == t.cooked() + t.line()
+    } else {
+        u.line() == t.line() && u.lines() == t.lines() && u.cooked() == t.cooked()
+    }
+}
+
 /// What typed byte `c0` does, in canonical mode, to the line being edited,
 /// `line`, which began at column `canon`, and the completed lines,
 /// `lines`: the new line, the new lines, the echo before output
@@ -490,24 +515,7 @@ proof fn lemma_flat_push(lines: Seq<Seq<u8>>, line: Seq<u8>)
 ///   after the line before it, is ready to read at once, as a line of its
 ///   own.
 ///
-/// shortcut: `ISIG`'s characters are ordinary; step 7d brings signals.
-/// Whether terminal `u` is `t` with new settings: if they turn `ICANON` on
-/// or off, the line being edited, unless empty, joins the completed lines,
-/// as Linux's `n_tty_set_termios` makes every unread byte readable;
-/// shortcut: with `MAX_LINES` lines already, it stays being edited, until a
-/// read makes room. Nothing else changes.
-pub open spec fn retuned(t: Tty, u: Tty) -> bool {
-    &&& u.window() == t.window() && u.taken() == t.taken()
-    &&& if (t.settings().lflag ^ u.settings().lflag) & ICANON != 0 && t.line().len() > 0
-        && t.lines().len() < MAX_LINES {
-        &&& u.line().len() == 0
-        &&& u.lines() == t.lines().push(t.line())
-        &&& u.cooked() == t.cooked() + t.line()
-    } else {
-        u.line() == t.line() && u.lines() == t.lines() && u.cooked() == t.cooked()
-    }
-}
-
+/// `ISIG`'s characters come before any of this: [`signal_of`].
 pub open spec fn cook(t: Termios, canon: u32, line: Seq<u8>, lines: Seq<Seq<u8>>, c0: u8) -> (
     Seq<u8>,
     Seq<Seq<u8>>,
@@ -876,9 +884,51 @@ pub(in crate::core) fn winsize_from_bytes(b: &[u8]) -> (r: (u16, u16, u16, u16))
 /// lines.
 pub type Typing = (u32, u32, Seq<u8>, Seq<Seq<u8>>);
 
+/// The signal typed byte `c` raises with settings `t`, as Linux's
+/// `n_tty_receive_char_special` checks before anything else: with `ISIG`,
+/// `SIGINT` for the interrupt character, `SIGQUIT` for the quit one,
+/// `SIGTSTP` for the suspend one; a character set to 0 is none.
+pub open spec fn signal_of(t: Termios, c: u8) -> Option<u64> {
+    if t.lflag & ISIG == 0 {
+        None
+    } else if is_cc(t, VINTR as int, c) {
+        Some(2)
+    } else if is_cc(t, VQUIT as int, c) {
+        Some(3)
+    } else if is_cc(t, VSUSP as int, c) {
+        Some(20)
+    } else {
+        None
+    }
+}
+
 /// What typing byte `c` does to `s`, with settings `t`, and the bytes it
-/// echoes: [`cook`], then [`out`] of the echo.
+/// echoes: a signal character, as [`signal_of`] says, is echoed, after
+/// discarding every byte typed but not read, unless `NOFLSH`, as Linux's
+/// `isig` does; any other byte, as [`cook`] says; then [`out`] of the
+/// echo.
 pub open spec fn type_byte(t: Termios, s: Typing, c: u8) -> (Typing, Seq<u8>) {
+    let (col, canon, line, lines) = s;
+    if signal_of(t, c) is Some {
+        let (line2, lines2) = if t.lflag & NOFLSH != 0 {
+            (line, lines)
+        } else {
+            (Seq::empty(), Seq::<Seq<u8>>::empty())
+        };
+        let e = if t.lflag & ECHO != 0 {
+            echo_char(t, c)
+        } else {
+            Seq::empty()
+        };
+        let (sent, col2, canon2) = out(t, col, canon, e);
+        ((col2, canon2, line2, lines2), sent)
+    } else {
+        cooked_byte(t, s, c)
+    }
+}
+
+/// What typing byte `c`, not a signal character, does, as [`cook`] says.
+pub open spec fn cooked_byte(t: Termios, s: Typing, c: u8) -> (Typing, Seq<u8>) {
     let (col, canon, line, lines) = s;
     let (line2, lines2, e, start) = cook(t, canon, line, lines, c);
     let canon1 = if start {
@@ -888,6 +938,37 @@ pub open spec fn type_byte(t: Termios, s: Typing, c: u8) -> (Typing, Seq<u8>) {
     };
     let (sent, col2, canon2) = out(t, col, canon1, e);
     ((col2, canon2, line2, lines2), sent)
+}
+
+/// The signals typing `bytes` raises, in order.
+pub open spec fn type_signals(t: Termios, bytes: Seq<u8>) -> Seq<u64>
+    decreases bytes.len(),
+{
+    if bytes.len() == 0 {
+        Seq::empty()
+    } else {
+        type_signals(t, bytes.drop_last()) + match signal_of(t, bytes.last()) {
+            Some(sig) => seq![sig],
+            None => Seq::empty(),
+        }
+    }
+}
+
+/// The completed lines' bytes typing `bytes` from `s` discards.
+pub open spec fn type_discards(t: Termios, s: Typing, bytes: Seq<u8>) -> Seq<u8>
+    decreases bytes.len(),
+{
+    if bytes.len() == 0 {
+        Seq::empty()
+    } else {
+        let before = type_bytes(t, s, bytes.drop_last()).0;
+        type_discards(t, s, bytes.drop_last()) + if signal_of(t, bytes.last()) is Some && t.lflag
+            & NOFLSH == 0 {
+            flat(before.3)
+        } else {
+            Seq::empty()
+        }
+    }
 }
 
 /// What typing `bytes`, one after another, does to `s`, and everything it
@@ -1225,24 +1306,105 @@ impl Tty {
         sent
     }
 
-    /// Takes typed `bytes`, one after another, as [`type_bytes`] says, and
-    /// returns everything they echo.
-    pub(in crate::core) fn feed(&mut self, bytes: &[u8]) -> (echo: Vec<u8>)
+    /// Takes typed byte `c`, as [`type_byte`] says; returns the bytes to
+    /// echo, and the signal it raises, as [`signal_of`] says.
+    pub(in crate::core) fn type_one(&mut self, c: u8) -> (r: (Vec<u8>, Option<u64>))
         requires
             old(self).wf(),
         ensures
             final(self).wf(),
-            (final(self).typing(), echo@) == type_bytes(
+            (final(self).typing(), r.0@) == type_byte(old(self).settings(), old(self).typing(), c),
+            r.1 == signal_of(old(self).settings(), c),
+            final(self).settings() == old(self).settings(),
+            final(self).window() == old(self).window(),
+            final(self).taken() == old(self).taken() + if r.1 is Some && old(self).settings().lflag
+                & NOFLSH == 0 {
+                flat(old(self).lines())
+            } else {
+                Seq::empty()
+            },
+    {
+        let t = self.termios;
+        let sig = if t.lflag & ISIG == 0 {
+            None
+        } else if t.cc[VINTR] != 0 && t.cc[VINTR] == c {
+            Some(2)
+        } else if t.cc[VQUIT] != 0 && t.cc[VQUIT] == c {
+            Some(3)
+        } else if t.cc[VSUSP] != 0 && t.cc[VSUSP] == c {
+            Some(20)
+        } else {
+            None
+        };
+        match sig {
+            None => {
+                let echo = self.input(c);
+                proof {
+                    assert(old(self).taken() + Seq::<u8>::empty() =~= old(self).taken());
+                }
+                (echo, None)
+            },
+            Some(_) => {
+                let ghost before = *self;
+                if t.lflag & NOFLSH == 0 {
+                    self.flush();
+                    proof {
+                        assert(self.line() =~= Seq::<u8>::empty());
+                        assert(self.lines() =~= Seq::<Seq<u8>>::empty());
+                    }
+                } else {
+                    proof {
+                        assert(before.taken() + Seq::<u8>::empty() =~= before.taken());
+                    }
+                }
+                let mut out: Vec<u8> = Vec::new();
+                if t.lflag & ECHO != 0 {
+                    push_echo(&mut out, t, c);
+                }
+                proof {
+                    assert(out@ =~= if t.lflag & ECHO != 0 {
+                        echo_char(t, c)
+                    } else {
+                        Seq::empty()
+                    });
+                }
+                let (sent, col, canon) = process(t, self.column, self.canon_column, out.as_slice());
+                self.column = col;
+                self.canon_column = canon;
+                (sent, sig)
+            },
+        }
+    }
+
+    /// Takes typed `bytes`, one after another, as [`type_bytes`] says; returns
+    /// everything they echo, and the signals they raise, as
+    /// [`type_signals`] says. A signal character discards the completed
+    /// lines' bytes, unless `NOFLSH`, as [`type_discards`] says.
+    pub(in crate::core) fn feed(&mut self, bytes: &[u8]) -> (r: (Vec<u8>, Vec<u64>))
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            (final(self).typing(), r.0@) == type_bytes(
                 old(self).settings(),
                 old(self).typing(),
                 bytes@,
             ),
+            r.1@ == type_signals(old(self).settings(), bytes@),
             final(self).settings() == old(self).settings(),
             final(self).window() == old(self).window(),
-            final(self).taken() == old(self).taken(),
+            final(self).taken() == old(self).taken() + type_discards(
+                old(self).settings(),
+                old(self).typing(),
+                bytes@,
+            ),
     {
         let mut echo = Vec::new();
+        let mut raised: Vec<u64> = Vec::new();
         let mut i: usize = 0;
+        proof {
+            assert(old(self).taken() + Seq::<u8>::empty() =~= old(self).taken());
+        }
         while i < bytes.len()
             invariant
                 self.wf(),
@@ -1252,23 +1414,43 @@ impl Tty {
                     old(self).typing(),
                     bytes@.take(i as int),
                 ),
+                raised@ == type_signals(old(self).settings(), bytes@.take(i as int)),
                 self.settings() == old(self).settings(),
                 self.window() == old(self).window(),
-                self.taken() == old(self).taken(),
+                self.taken() == old(self).taken() + type_discards(
+                    old(self).settings(),
+                    old(self).typing(),
+                    bytes@.take(i as int),
+                ),
             decreases bytes@.len() - i,
         {
             proof {
                 assert(bytes@.take(i + 1).drop_last() =~= bytes@.take(i as int));
                 assert(bytes@.take(i + 1).last() == bytes@[i as int]);
             }
-            let mut more = self.input(bytes[i]);
+            let ghost before = *self;
+            let (mut more, sig) = self.type_one(bytes[i]);
             echo.append(&mut more);
+            if let Some(x) = sig {
+                raised.push(x);
+            }
+            proof {
+                let t = old(self).settings();
+                let taken = bytes@.take(i + 1);
+                assert(raised@ =~= type_signals(t, taken));
+                assert(before.lines() == type_bytes(t, old(self).typing(), taken.drop_last()).0.3);
+                assert(self.taken() =~= old(self).taken() + type_discards(
+                    t,
+                    old(self).typing(),
+                    taken,
+                ));
+            }
             i += 1;
         }
         proof {
             assert(bytes@.take(i as int) =~= bytes@);
         }
-        echo
+        (echo, raised)
     }
 
     /// The start of the oldest completed line, up to `count` bytes, which
@@ -1513,6 +1695,8 @@ impl Tty {
             final(self).window() == old(self).window(),
             final(self).cooked() == old(self).cooked(),
             final(self).taken() == old(self).taken() + flat(old(self).lines()),
+            final(self).column() == old(self).column(),
+            final(self).canon() == old(self).canon(),
     {
         let ghost discarded = flat(self.lines());
         self.line = Vec::new();
@@ -2017,9 +2201,43 @@ mod tests {
         tty.set_termios(t);
         // Enter is a carriage return, which ICRNL makes a newline; ONLCR
         // sends it as a carriage return and a newline.
-        assert_eq!(tty.feed(b"\r"), b"\r\n");
-        assert_eq!(tty.feed(b"\n"), b"^J");
+        assert_eq!(tty.feed(b"\r").0, b"\r\n");
+        assert_eq!(tty.feed(b"\n").0, b"^J");
         assert_eq!(tty.read(10), Some(b"\n".to_vec()));
         assert_eq!(tty.read(10), Some(b"\n".to_vec()));
+    }
+
+    #[test]
+    fn a_signal_character_raises_its_signal_and_discards_what_was_typed() {
+        let mut tty = Tty::new();
+        // A completed line and one being edited, then Ctrl-C: echoed as ^C,
+        // SIGINT raised, and both discarded.
+        assert_eq!(
+            tty.feed(b"ab\rcd\x03ef"),
+            (b"ab\r\ncd^Cef".to_vec(), vec![2])
+        );
+        assert_eq!(tty.line, b"ef");
+        assert!(!tty.has_line());
+        // Ctrl-\ and Ctrl-Z raise SIGQUIT and SIGTSTP.
+        assert_eq!(tty.feed(b"\x1c\x1a").1, vec![3, 20]);
+        // With NOFLSH, nothing is discarded.
+        let mut t = tty.get_termios();
+        t.lflag |= NOFLSH;
+        tty.set_termios(t);
+        tty.feed(b"gh\r\x03");
+        assert_eq!(tty.read(10), Some(b"gh\n".to_vec()));
+        // Without ISIG, or with the character set to 0, the byte is
+        // ordinary; non-canonical mode keeps ISIG.
+        t.lflag &= !ISIG;
+        tty.set_termios(t);
+        assert_eq!(tty.feed(b"\x03"), (b"^C".to_vec(), vec![]));
+        t.lflag |= ISIG;
+        t.cc[VINTR] = 0;
+        tty.set_termios(t);
+        assert_eq!(tty.feed(b"\x03").1, vec![]);
+        t.cc[VINTR] = 3;
+        t.lflag &= !ICANON;
+        tty.set_termios(t);
+        assert_eq!(tty.feed(b"\x03").1, vec![2]);
     }
 }

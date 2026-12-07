@@ -2145,6 +2145,8 @@ pub open spec fn input_spec(
     let t = a.tty();
     let (typed, echo) = tty::type_bytes(t.settings(), t.typing(), bytes);
     let (col, canon, line, lines) = typed;
+    // What a signal character discarded, unread.
+    let gone = tty::type_discards(t.settings(), t.typing(), bytes);
     &&& actions.len() >= 1
     &&& actions[0] matches Action::Console(sent) && sent@ == echo
     &&& b.tty().settings() == t.settings() && b.tty().window() == t.window()
@@ -2152,7 +2154,7 @@ pub open spec fn input_spec(
         Pending::ConsoleRead { buf, count } => if lines.len() == 0 {
             &&& actions == seq![actions[0], Action::Block]
             &&& b.pending() == a.pending()
-            &&& b.tty().typing() == typed && b.tty().taken() == t.taken()
+            &&& b.tty().typing() == typed && b.tty().taken() == t.taken() + gone
         } else {
             let first = lines[0];
             let out = if count >= first.len() {
@@ -2164,12 +2166,12 @@ pub open spec fn input_spec(
             &&& if out.len() == 0 {
                 // An end of file: taken, and 0 returned.
                 &&& b.tty().lines() == lines.drop_first()
-                &&& b.tty().taken() == t.taken()
+                &&& b.tty().taken() == t.taken() + gone
                 &&& actions.drop_first() == seq![Action::Return(0)]
                 &&& b.pending() == Pending::Nothing
             } else {
                 &&& b.tty().lines() == lines
-                &&& b.tty().taken() == t.taken()
+                &&& b.tty().taken() == t.taken() + gone
                 &&& actions.len() == 2
                 &&& actions[1] matches Action::CopyToUser { address, bytes } && address == buf
                     && bytes@ == out
@@ -2180,24 +2182,24 @@ pub open spec fn input_spec(
             // The sleep goes on.
             &&& actions == seq![actions[0], Action::SleepUntil(deadline)]
             &&& b.pending() == a.pending()
-            &&& b.tty().typing() == typed && b.tty().taken() == t.taken()
+            &&& b.tty().typing() == typed && b.tty().taken() == t.taken() + gone
         },
         Pending::Suspended { .. } => {
             // The wait goes on: no typed byte signals yet.
             &&& actions == seq![actions[0], Action::Block]
             &&& b.pending() == a.pending()
-            &&& b.tty().typing() == typed && b.tty().taken() == t.taken()
+            &&& b.tty().typing() == typed && b.tty().taken() == t.taken() + gone
         },
         Pending::Polling { fds, end } => {
             // A `ppoll` is done once an entry returns events; otherwise it
             // goes on.
-            &&& b.tty().typing() == typed && b.tty().taken() == t.taken()
+            &&& b.tty().typing() == typed && b.tty().taken() == t.taken() + gone
             &&& poll_goes_on(a, b, fds, end, actions.drop_first())
         },
         _ => {
             &&& actions == seq![actions[0]]
             &&& b.pending() == a.pending()
-            &&& b.tty().typing() == typed && b.tty().taken() == t.taken()
+            &&& b.tty().typing() == typed && b.tty().taken() == t.taken() + gone
         },
     }
 }
@@ -11615,7 +11617,8 @@ fn input(state: &mut KernelState, bytes: &[u8]) -> (actions: Vec<Action>)
         final(state).files() == old(state).files(),
         input_spec(*old(state), *final(state), bytes@, actions@),
 {
-    let echo = state.tty.feed(bytes);
+    let (echo, raised) = state.tty.feed(bytes);
+    let _ = raised;
     let mut actions = Vec::new();
     actions.push(Action::Console(echo));
     if let Pending::ConsoleRead { buf, count } = state.pending {
