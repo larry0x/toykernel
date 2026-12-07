@@ -56,5 +56,6 @@ pub mod paging;
 pub mod perm;
 pub mod process;
 pub mod procs;
+pub mod sigframe;
 pub mod stack;
 pub mod tty;
