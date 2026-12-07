@@ -86,6 +86,9 @@ pub const ECHONL: u32 = 0o100;
 
 pub const NOFLSH: u32 = 0o200;
 
+/// `c_lflag`'s flag that has a background process's writes raise `SIGTTOU`.
+pub const TOSTOP: u32 = 0o400;
+
 pub const ECHOCTL: u32 = 0o1000;
 
 pub const ECHOKE: u32 = 0o4000;
