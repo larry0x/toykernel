@@ -13,8 +13,9 @@ kernel_image := "target/" + kernel_target + "/release/toykernel"
 
 # Like `enter` in base.just, but for the `kernel` dev shell, which adds Verus
 # and QEMU. The base recipes' check of IN_NIX_SHELL cannot tell the two shells
-# apart, so this checks the variable only the `kernel` shell sets.
-enter_kernel := '[ -n "${TOYKERNEL_SHELL:-}" ] || exec nix develop .#kernel --command bash -euo pipefail "$0" "$@"'
+# apart, so this checks the variable only the `kernel` shell sets. Like
+# `enter`, it defines `step`.
+enter_kernel := step + '[ -n "${TOYKERNEL_SHELL:-}" ] || exec nix develop .#kernel --command bash -euo pipefail "$0" "$@"'
 
 # The sources verusfmt formats: every Rust file.
 rust := "$(" + ls-files + " '*.rs' | " + on-disk + ")"
@@ -30,7 +31,7 @@ ci: install-js-deps fmt-check lint test kernel-lint verify kernel-boot-test
 [script]
 kernel-build:
   {{ enter_kernel }}
-  cargo build --release --target {{ kernel_target }}
+  step 'cargo build' cargo build --release --target {{ kernel_target }}
 
 # `lint-rust` checks the crate as built for the host, which leaves out the HAL;
 # this checks it as built for the bare-metal target.
@@ -40,7 +41,7 @@ kernel-build:
 [script]
 kernel-lint:
   {{ enter_kernel }}
-  cargo clippy --release --target {{ kernel_target }} -- -D warnings
+  step 'cargo clippy' cargo clippy --release --target {{ kernel_target }} -- -D warnings
 
 # The arguments become the kernel's command line. On an Apple Silicon Mac,
 # Apple's hypervisor runs the guest natively; elsewhere, QEMU emulates a
@@ -61,7 +62,7 @@ kernel-run *args: kernel-build
   if [ $# -gt 0 ]; then
     cmdline=(-append "$*")
   fi
-  qemu-system-aarch64 -machine virt,gic-version=3 -m 256M -smp 1 -nographic -no-reboot \
+  step qemu-system-aarch64 qemu-system-aarch64 -machine virt,gic-version=3 -m 256M -smp 1 -nographic -no-reboot \
     "${cpu[@]}" -kernel {{ kernel_image }} "${cmdline[@]}"
 
 # Run the boot tests: boot the kernel in QEMU, and check its output
@@ -69,14 +70,14 @@ kernel-run *args: kernel-build
 [script]
 kernel-boot-test: kernel-build
   {{ enter_kernel }}
-  TOYKERNEL_KERNEL={{ kernel_image }} RUST_BACKTRACE=1 cargo test --test boot -- --ignored
+  step 'cargo test --test boot' env TOYKERNEL_KERNEL={{ kernel_image }} RUST_BACKTRACE=1 cargo test --test boot -- --ignored
 
 # Prove the core with Verus
 [group('kernel')]
 [script]
 verify:
   {{ enter_kernel }}
-  cargo verus verify
+  step 'cargo verus verify' cargo verus verify
 
 # rustfmt leaves the inside of verus! blocks alone, and verusfmt, with
 # --verus-only, formats only their inside, so the two run one after the
@@ -89,8 +90,8 @@ verify:
 fmt-rust:
   [ -f Cargo.toml ] || exit 0
   {{ enter }}
-  cargo fmt --all
-  verusfmt --verus-only {{ rust }}
+  step 'cargo fmt' cargo fmt --all
+  step verusfmt verusfmt --verus-only {{ rust }}
 
 # Report Rust formatting drift, verus! blocks included, changing nothing
 [group('rust')]
@@ -98,5 +99,5 @@ fmt-rust:
 fmt-check-rust:
   [ -f Cargo.toml ] || exit 0
   {{ enter }}
-  cargo fmt --all --check
-  verusfmt --verus-only --check {{ rust }}
+  step 'cargo fmt --check' cargo fmt --all --check
+  step 'verusfmt --check' verusfmt --verus-only --check {{ rust }}

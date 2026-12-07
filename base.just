@@ -28,7 +28,31 @@ set script-interpreter := ['bash', '-euo', 'pipefail']
 # and a repository's own recipes can prefix their lines with it.
 dev := "nix develop --command"
 
-enter := '[ -n "${IN_NIX_SHELL:-}" ] || exec ' + dev + ' bash -euo pipefail "$0" "$@"'
+# `step LABEL COMMAND...` runs COMMAND between two banner lines, so in the
+# output of a recipe that runs several tools, or of one such as `ci` that
+# runs several recipes, each tool's lines sit between its own banners. The
+# first banner says the step commences; the second says it succeeded, or
+# that it failed and with which exit code. It returns COMMAND's exit code,
+# so a failure stops the script as before. The banners go to stderr, so
+# `x=$(step ...)` captures only COMMAND's stdout. COMMAND may be a shell
+# function, for a step that is a loop. `enter` defines `step` too; a recipe
+# that does not enter the dev shell defines it with the line `{{ step }}`.
+step := '''
+  step() {
+    local label=$1 s=0
+    shift
+    printf "\n\033[1;36m🚀 commencing: %s\033[0m\n" "$label" >&2
+    "$@" || s=$?
+    if [ $s -eq 0 ]; then
+      printf "\033[1;32m✅ succeeded: %s (exit 0)\033[0m\n" "$label" >&2
+    else
+      printf "\033[1;31m❌ failed: %s (exit %d)\033[0m\n" "$label" "$s" >&2
+    fi
+    return $s
+  }
+'''
+
+enter := step + '[ -n "${IN_NIX_SHELL:-}" ] || exec ' + dev + ' bash -euo pipefail "$0" "$@"'
 
 # The sources of one language: tracked files plus new ones git does not
 # ignore, minus tracked files deleted from disk but not yet staged. So a new
@@ -95,9 +119,11 @@ test: test-nix test-rust test-lean test-python test-js
 [group('tools')]
 [script]
 bump-tools: && sync-tools
-  nix flake update
+  {{ step }}
+  step 'nix flake update' nix flake update
   if [ -f lean-toolchain ]; then
-    echo "leanprover/lean4:v$(nix eval --raw --inputs-from . nixpkgs#lean4.version)" > lean-toolchain
+    version=$(step 'read the Lean version' nix eval --raw --inputs-from . nixpkgs#lean4.version)
+    echo "leanprover/lean4:v$version" > lean-toolchain
   fi
 
 # A repository that takes files from the monorepo repository has the flake app
@@ -112,9 +138,10 @@ bump-tools: && sync-tools
 [group('tools')]
 [script]
 sync-tools:
-  has_sync=$(nix eval --impure --expr 'let flake = builtins.getFlake (toString ./.); in builtins.any (system: system ? "sync-tools") (builtins.attrValues (flake.apps or { }))')
+  {{ step }}
+  has_sync=$(step 'look for the sync-tools app' nix eval --impure --expr 'let flake = builtins.getFlake (toString ./.); in builtins.any (system: system ? "sync-tools") (builtins.attrValues (flake.apps or { }))')
   [ "$has_sync" = true ] || exit 0
-  nix run .#sync-tools
+  step 'nix run .#sync-tools' nix run .#sync-tools
 
 # ------------------------------------ Nix -------------------------------------
 
@@ -125,7 +152,7 @@ fmt-nix:
   files={{ nix }}
   [ -n "$files" ] || exit 0
   {{ enter }}
-  nixfmt $files
+  step nixfmt nixfmt $files
 
 # Report Nix formatting drift, changing nothing
 [group('nix')]
@@ -134,7 +161,7 @@ fmt-check-nix:
   files={{ nix }}
   [ -n "$files" ] || exit 0
   {{ enter }}
-  nixfmt --check $files
+  step 'nixfmt --check' nixfmt --check $files
 
 # statix takes one path per run and does not honor every ignore source, such
 # as .git/info/exclude, so it runs in a loop.
@@ -155,19 +182,29 @@ lint-nix:
   files={{ nix }}
   [ -n "$files" ] || exit 0
   {{ enter }}
+  statix_each() {
+    local f s=0
+    for f in $files; do
+      statix check "$f" || s=1
+    done
+    return $s
+  }
+  nixf_tidy_each() {
+    local f out s=0
+    for f in $files; do
+      out=$(nixf-tidy --variable-lookup < "$f") || s=1
+      if [ "$out" != "[]" ]; then
+        s=1
+        printf '%s\n' "$out" | jq -r --arg f "$f" \
+          '.[] | "\($f):\(.range.lCur.line + 1):\(.range.lCur.column + 1): \(reduce .args[] as $a (.message; sub("\\{\\}"; $a))) (\(.sname))"'
+      fi
+    done
+    return $s
+  }
   s=0
-  for f in $files; do
-    statix check "$f" || s=1
-  done
-  deadnix --fail $files || s=1
-  for f in $files; do
-    out=$(nixf-tidy --variable-lookup < "$f") || s=1
-    if [ "$out" != "[]" ]; then
-      s=1
-      printf '%s\n' "$out" | jq -r --arg f "$f" \
-        '.[] | "\($f):\(.range.lCur.line + 1):\(.range.lCur.column + 1): \(reduce .args[] as $a (.message; sub("\\{\\}"; $a))) (\(.sname))"'
-    fi
-  done
+  step statix statix_each || s=1
+  step deadnix deadnix --fail $files || s=1
+  step nixf-tidy nixf_tidy_each || s=1
   exit $s
 
 # nix itself is not a tool out of the dev shell, so this recipe does not
@@ -181,7 +218,8 @@ lint-nix:
 [script]
 test-nix:
   [ -f flake.nix ] || exit 0
-  nix flake check --all-systems
+  {{ step }}
+  step 'nix flake check' nix flake check --all-systems
 
 # ------------------------------------ Rust ------------------------------------
 
@@ -191,7 +229,7 @@ test-nix:
 bump-rust-deps:
   [ -f Cargo.toml ] || exit 0
   {{ enter }}
-  cargo update
+  step 'cargo update' cargo update
 
 # Format the Rust sources
 [group('rust')]
@@ -199,7 +237,7 @@ bump-rust-deps:
 fmt-rust:
   [ -f Cargo.toml ] || exit 0
   {{ enter }}
-  cargo fmt --all
+  step 'cargo fmt' cargo fmt --all
 
 # Report Rust formatting drift, changing nothing
 [group('rust')]
@@ -207,7 +245,7 @@ fmt-rust:
 fmt-check-rust:
   [ -f Cargo.toml ] || exit 0
   {{ enter }}
-  cargo fmt --all --check
+  step 'cargo fmt --check' cargo fmt --all --check
 
 # Cargo features are additive, so the two ends of the range cover the code:
 # no feature at all, and every feature at once. Lint checks both ends. A test
@@ -221,8 +259,8 @@ fmt-check-rust:
 lint-rust:
   [ -f Cargo.toml ] || exit 0
   {{ enter }}
-  cargo clippy --workspace --all-targets --no-default-features -- -D warnings
-  cargo clippy --workspace --all-targets --all-features -- -D warnings
+  step 'cargo clippy --no-default-features' cargo clippy --workspace --all-targets --no-default-features -- -D warnings
+  step 'cargo clippy --all-features' cargo clippy --workspace --all-targets --all-features -- -D warnings
 
 # Run the Rust tests, doc-tests included
 [group('rust')]
@@ -230,7 +268,7 @@ lint-rust:
 test-rust:
   [ -f Cargo.toml ] || exit 0
   {{ enter }}
-  RUST_BACKTRACE=1 cargo test --workspace --all-features -- --nocapture
+  step 'cargo test' env RUST_BACKTRACE=1 cargo test --workspace --all-features -- --nocapture
 
 # ------------------------------------ Lean ------------------------------------
 
@@ -245,7 +283,7 @@ test-rust:
 lint-lean:
   [ -f lakefile.toml ] || [ -f lakefile.lean ] || exit 0
   {{ enter }}
-  lake build --wfail
+  step 'lake build --wfail' lake build --wfail
 
 # Run the `#guard` and `#guard_msgs` checks in the Lean files
 [group('lean')]
@@ -253,7 +291,7 @@ lint-lean:
 test-lean:
   [ -f lakefile.toml ] || [ -f lakefile.lean ] || exit 0
   {{ enter }}
-  lake test
+  step 'lake test' lake test
 
 # ----------------------------------- Python -----------------------------------
 
@@ -265,7 +303,7 @@ test-lean:
 bump-python-deps:
   [ -f uv.lock ] || exit 0
   {{ enter }}
-  uv lock --upgrade
+  step 'uv lock --upgrade' uv lock --upgrade
 
 # Format the Python sources
 [group('python')]
@@ -273,8 +311,8 @@ bump-python-deps:
 fmt-python:
   [ -f pyproject.toml ] || exit 0
   {{ enter }}
-  ruff check --select I --fix .
-  ruff format .
+  step 'ruff check --select I --fix' ruff check --select I --fix .
+  step 'ruff format' ruff format .
 
 # Report Python formatting drift, changing nothing
 [group('python')]
@@ -282,8 +320,8 @@ fmt-python:
 fmt-check-python:
   [ -f pyproject.toml ] || exit 0
   {{ enter }}
-  ruff check --select I .
-  ruff format --check .
+  step 'ruff check --select I' ruff check --select I .
+  step 'ruff format --check' ruff format --check .
 
 # Lint the Python sources
 [group('python')]
@@ -291,8 +329,8 @@ fmt-check-python:
 lint-python:
   [ -f pyproject.toml ] || exit 0
   {{ enter }}
-  ruff check .
-  mypy
+  step 'ruff check' ruff check .
+  step mypy mypy
 
 # Run the Python tests
 [group('python')]
@@ -300,7 +338,7 @@ lint-python:
 test-python:
   [ -f pyproject.toml ] || exit 0
   {{ enter }}
-  python3 -m unittest discover
+  step unittest python3 -m unittest discover
 
 # ----------------------------------- LaTeX ------------------------------------
 
@@ -316,9 +354,13 @@ fmt-latex:
   files={{ tex }}
   [ -n "$files" ] || exit 0
   {{ enter }}
-  for f in $files; do
-    latexindent -s -g /dev/null -l=.latexindent.yaml -o="$f" "$f"
-  done
+  latexindent_each() {
+    local f
+    for f in $files; do
+      latexindent -s -g /dev/null -l=.latexindent.yaml -o="$f" "$f" || return
+    done
+  }
+  step latexindent latexindent_each
 
 # Report LaTeX formatting drift as a diff, changing nothing
 [group('latex')]
@@ -327,11 +369,14 @@ fmt-check-latex:
   files={{ tex }}
   [ -n "$files" ] || exit 0
   {{ enter }}
-  s=0
-  for f in $files; do
-    latexindent -s -g /dev/null -l=.latexindent.yaml -kv "$f" || s=1
-  done
-  exit $s
+  latexindent_each() {
+    local f s=0
+    for f in $files; do
+      latexindent -s -g /dev/null -l=.latexindent.yaml -kv "$f" || s=1
+    done
+    return $s
+  }
+  step 'latexindent -kv' latexindent_each
 
 # Lint the LaTeX files
 [group('latex')]
@@ -340,11 +385,14 @@ lint-latex:
   files={{ tex }}
   [ -n "$files" ] || exit 0
   {{ enter }}
-  s=0
-  for f in $files; do
-    chktex -q "$f" || s=1
-  done
-  exit $s
+  chktex_each() {
+    local f s=0
+    for f in $files; do
+      chktex -q "$f" || s=1
+    done
+    return $s
+  }
+  step chktex chktex_each
 
 # --------------------------------- JavaScript ---------------------------------
 
@@ -359,7 +407,7 @@ lint-latex:
 install-js-deps:
   [ -f package.json ] || exit 0
   {{ enter }}
-  npm ci
+  step 'npm ci' npm ci
 
 # --peer keeps each package within the versions its peers accept.
 #
@@ -369,8 +417,8 @@ install-js-deps:
 bump-js-deps:
   [ -f package.json ] || exit 0
   {{ enter }}
-  npm-check-updates -u --peer
-  npm install
+  step npm-check-updates npm-check-updates -u --peer
+  step 'npm install' npm install
 
 # Format the JavaScript, TypeScript, CSS, JSON, and Svelte sources
 [group('js')]
@@ -378,7 +426,7 @@ bump-js-deps:
 fmt-js:
   [ -f biome.json ] || exit 0
   {{ enter }}
-  biome format --write .
+  step 'biome format --write' biome format --write .
 
 # Report JavaScript formatting drift, changing nothing
 [group('js')]
@@ -386,7 +434,7 @@ fmt-js:
 fmt-check-js:
   [ -f biome.json ] || exit 0
   {{ enter }}
-  biome format .
+  step 'biome format' biome format .
 
 # A warning fails the lint, as clippy's `-D warnings` does for Rust. The
 # package's `check` script, where there is one, runs the type checker, such
@@ -398,8 +446,8 @@ fmt-check-js:
 lint-js:
   [ -f biome.json ] || [ -f package.json ] || exit 0
   {{ enter }}
-  if [ -f biome.json ]; then biome lint --error-on-warnings .; fi
-  if [ -f package.json ]; then npm run --if-present check; fi
+  if [ -f biome.json ]; then step 'biome lint' biome lint --error-on-warnings .; fi
+  if [ -f package.json ]; then step 'npm run check' npm run --if-present check; fi
 
 # Run the JavaScript tests
 [group('js')]
@@ -407,7 +455,7 @@ lint-js:
 test-js:
   [ -f package.json ] || exit 0
   {{ enter }}
-  npm run --if-present test
+  step 'npm run test' npm run --if-present test
 
 # ------------------------------------ TOML ------------------------------------
 
@@ -421,7 +469,7 @@ fmt-toml:
   files={{ toml }}
   [ -n "$files" ] || exit 0
   {{ enter }}
-  tombi format --quiet $files
+  step 'tombi format' tombi format --quiet $files
 
 # Report TOML formatting drift, changing nothing
 [group('toml')]
@@ -430,7 +478,7 @@ fmt-check-toml:
   files={{ toml }}
   [ -n "$files" ] || exit 0
   {{ enter }}
-  tombi format --check --diff --quiet $files
+  step 'tombi format --check' tombi format --check --diff --quiet $files
 
 # Lint the TOML files
 [group('toml')]
@@ -439,7 +487,7 @@ lint-toml:
   files={{ toml }}
   [ -n "$files" ] || exit 0
   {{ enter }}
-  tombi lint --error-on-warnings --quiet $files
+  step 'tombi lint' tombi lint --error-on-warnings --quiet $files
 
 # ------------------------------------ YAML ------------------------------------
 
@@ -455,7 +503,7 @@ fmt-yaml:
   files={{ yaml }}
   [ -n "$files" ] || exit 0
   {{ enter }}
-  yamlfmt
+  step yamlfmt yamlfmt
 
 # Report YAML formatting drift, changing nothing
 [group('yaml')]
@@ -464,7 +512,7 @@ fmt-check-yaml:
   files={{ yaml }}
   [ -n "$files" ] || exit 0
   {{ enter }}
-  yamlfmt -lint
+  step 'yamlfmt -lint' yamlfmt -lint
 
 # actionlint finds the workflows in .github/workflows/ by itself, but not
 # those in .forgejo/workflows/, which it is handed by path. It checks them
@@ -480,10 +528,10 @@ lint-yaml:
   files={{ yaml }}
   [ -n "$files" ] || exit 0
   {{ enter }}
-  yamllint --strict .
-  if [ -d .github/workflows ]; then actionlint; fi
+  step yamllint yamllint --strict .
+  if [ -d .github/workflows ]; then step 'actionlint .github' actionlint; fi
   if [ -d .forgejo/workflows ]; then
-    actionlint \
+    step 'actionlint .forgejo' actionlint \
       -ignore 'label "native" is unknown' \
       -ignore '"runs-on" is not available' \
       .forgejo/workflows/*.y*ml
@@ -501,7 +549,7 @@ fmt-markdown:
   files={{ markdown }}
   [ -n "$files" ] || exit 0
   {{ enter }}
-  markdownlint-cli2 --fix
+  step 'markdownlint-cli2 --fix' markdownlint-cli2 --fix
 
 # Lint the Markdown files
 [group('markdown')]
@@ -510,4 +558,4 @@ lint-markdown:
   files={{ markdown }}
   [ -n "$files" ] || exit 0
   {{ enter }}
-  markdownlint-cli2
+  step markdownlint-cli2 markdownlint-cli2

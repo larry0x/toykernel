@@ -22,19 +22,19 @@ permissions:
 
 jobs:
   nix:
-    uses: larry0x/monorepo/.github/workflows/nix.yml@ad9b665316b10c109f40f7b0e8949a5d83f1624a
+    uses: larry0x/monorepo/.github/workflows/nix.yml@0209ca18bfa806c07e056efa0971204fb9c0ccf3
 
   rust:
-    uses: larry0x/monorepo/.github/workflows/rust.yml@ad9b665316b10c109f40f7b0e8949a5d83f1624a
+    uses: larry0x/monorepo/.github/workflows/rust.yml@0209ca18bfa806c07e056efa0971204fb9c0ccf3
 
   toml:
-    uses: larry0x/monorepo/.github/workflows/toml.yml@ad9b665316b10c109f40f7b0e8949a5d83f1624a
+    uses: larry0x/monorepo/.github/workflows/toml.yml@0209ca18bfa806c07e056efa0971204fb9c0ccf3
 
   yaml:
-    uses: larry0x/monorepo/.github/workflows/yaml.yml@ad9b665316b10c109f40f7b0e8949a5d83f1624a
+    uses: larry0x/monorepo/.github/workflows/yaml.yml@0209ca18bfa806c07e056efa0971204fb9c0ccf3
 
   markdown:
-    uses: larry0x/monorepo/.github/workflows/markdown.yml@ad9b665316b10c109f40f7b0e8949a5d83f1624a
+    uses: larry0x/monorepo/.github/workflows/markdown.yml@0209ca18bfa806c07e056efa0971204fb9c0ccf3
 
   # The kernel's own checks, which no shared workflow knows: the lint of the
   # bare-metal build, the Verus proofs, and the boot tests in QEMU. They run
