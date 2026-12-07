@@ -376,6 +376,18 @@ fn carry_out(mut actions: Vec<Action>, mut frame: Option<&mut arch::TrapFrame>) 
                     let len = arch::push_signal_frame(frame, sig, handler, restorer, mask, info);
                     next = Some(Event::Copied { len: len as u64 });
                 },
+                Action::SigReturn => {
+                    let frame = frame
+                        .as_deref_mut()
+                        .expect("only a syscall returns from a handler");
+                    // The mask the frame saved, or nothing for a frame that
+                    // is unreadable or invalid.
+                    let bytes = match arch::pop_signal_frame(frame) {
+                        Some(mask) => mask.to_le_bytes().to_vec(),
+                        None => Vec::new(),
+                    };
+                    next = Some(Event::CopiedIn { bytes });
+                },
                 Action::ReadFile { at, len } => {
                     next = Some(Event::CopiedIn {
                         bytes: INITRAMFS[at..at + len as usize].to_vec(),

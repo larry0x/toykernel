@@ -4,7 +4,7 @@
 //! registers user code returns to, the floating-point ones in an
 //! `fpsimd_context` record.
 
-use super::{FpRegisters, TrapFrame, save_fp, write_user};
+use super::{FpRegisters, TrapFrame, load_fp, read_user, save_fp, write_user};
 use alloc::vec;
 
 /// The size of `struct rt_sigframe`, and of the frame record after it.
@@ -33,12 +33,27 @@ const FPSIMD_SIZE: usize = 528;
 /// The stack's flags with no alternate signal stack.
 const SS_DISABLE: u32 = 2;
 
+/// The bits of a saved pstate user code may set, NZCV, and the mode bits,
+/// which must say AArch64 EL0; and the bits EL0 runs with, as
+/// `fresh_context` sets them.
+const NZCV: u64 = 0xf000_0000;
+const MODE: u64 = 0x1f;
+const EL0_PSTATE: u64 = 0x340;
+
 fn put32(bytes: &mut [u8], at: usize, v: u32) {
     bytes[at..at + 4].copy_from_slice(&v.to_le_bytes());
 }
 
 fn put64(bytes: &mut [u8], at: usize, v: u64) {
     bytes[at..at + 8].copy_from_slice(&v.to_le_bytes());
+}
+
+fn get32(bytes: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes"))
+}
+
+fn get64(bytes: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(bytes[at..at + 8].try_into().expect("8 bytes"))
 }
 
 /// Writes a signal frame for signal `sig` below the stack pointer of
@@ -98,4 +113,46 @@ pub fn push_signal_frame(
         frame.elr = handler;
     }
     written
+}
+
+/// Restores into `frame`, and the floating-point registers, the registers
+/// the signal frame at its stack pointer saved, for `rt_sigreturn`, and
+/// returns the mask it saved; `None`, changing nothing, if the frame is
+/// misaligned or unreadable, or its pstate is not AArch64 EL0's, or it
+/// lacks its `fpsimd_context`.
+pub fn pop_signal_frame(frame: &mut TrapFrame) -> Option<u64> {
+    let base = frame.sp;
+    if base & 15 != 0 {
+        return None;
+    }
+    let mut bytes = vec![0u8; RESERVED + FPSIMD_SIZE];
+    if read_user(&mut bytes, base) < bytes.len() {
+        return None;
+    }
+    let pstate = get64(&bytes, PSTATE);
+    if pstate & MODE != 0
+        || get32(&bytes, RESERVED) != FPSIMD_MAGIC
+        || get32(&bytes, RESERVED + 4) as usize != FPSIMD_SIZE
+    {
+        return None;
+    }
+    for (i, x) in frame.x.iter_mut().enumerate() {
+        *x = get64(&bytes, REGS + 8 * i);
+    }
+    frame.sp = get64(&bytes, SP);
+    frame.elr = get64(&bytes, PC);
+    frame.spsr = (pstate & NZCV) | EL0_PSTATE;
+    let mut fp = FpRegisters {
+        q: [0; 32],
+        fpcr: get32(&bytes, RESERVED + 12) as u64,
+        fpsr: get32(&bytes, RESERVED + 8) as u64,
+    };
+    for (i, q) in fp.q.iter_mut().enumerate() {
+        let at = RESERVED + 16 + 16 * i;
+        *q = u128::from_le_bytes(bytes[at..at + 16].try_into().expect("16 bytes"));
+    }
+    // SAFETY: `fp` has the layout load_fp reads, and the kernel never uses
+    // the registers it loads.
+    unsafe { load_fp(&fp) };
+    Some(get64(&bytes, UC_SIGMASK))
 }

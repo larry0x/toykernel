@@ -138,6 +138,8 @@ pub const SYS_TKILL: u64 = 130;
 
 pub const SYS_TGKILL: u64 = 131;
 
+pub const SYS_RT_SIGRETURN: u64 = 139;
+
 /// Signals the kernel treats apart, and the highest signal.
 pub const SIGKILL: u64 = 9;
 
@@ -415,6 +417,11 @@ pub enum Action {
     /// stack pointer at the frame, and `restorer` in x30; report how many
     /// bytes of the frame were written with [`Event::Copied`].
     Deliver { sig: u64, handler: u64, restorer: u64, mask: u64, info: bool },
+    /// Return from a handler: restore every register, and the
+    /// floating-point ones, from the signal frame at the stack pointer;
+    /// report the mask it saved with [`Event::CopiedIn`], or no bytes if
+    /// the frame is unreadable or invalid.
+    SigReturn,
     /// The running process starts a new program: every register 0, but the
     /// stack pointer `sp`, and the program counter `entry`; load the page
     /// tables the state's [`KernelState::tables`] gives.
@@ -525,6 +532,8 @@ pub enum Pending {
     PgrpIn,
     /// A signal frame being written, for a handler to run.
     Frame,
+    /// An `rt_sigreturn` restoring the registers of a signal frame.
+    SigReturn,
     /// A `ppoll` writing back the returned events of entry `entry` of those at
     /// `fds`, which the state keeps with them, after which it writes the
     /// next entry's, or returns `count`.
@@ -1248,6 +1257,11 @@ impl KernelState {
     /// `blocked`, with `signals` pending.
     pub closed spec fn with_mask(self, blocked: u64, signals: u64) -> KernelState {
         KernelState { blocked, signals, pending: Pending::Nothing, ..self }
+    }
+
+    /// This state, with `pending` pending.
+    pub closed spec fn with_pending(self, pending: Pending) -> KernelState {
+        KernelState { pending, ..self }
     }
 
     /// This state, with the console controlling `ctty`.
@@ -3548,7 +3562,9 @@ pub open spec fn signal_spec(
     args: [u64; 6],
     actions: Seq<Action>,
 ) -> bool {
-    if number == SYS_KILL {
+    if number == SYS_RT_SIGRETURN {
+        actions == seq![Action::SigReturn] && b == a.with_pending(Pending::SigReturn)
+    } else if number == SYS_KILL {
         kill_spec(a, b, args[0] as i32, args[1] & 0xffff_ffff, actions)
     } else if number == SYS_TKILL {
         if args[0] as i32 <= 0 {
@@ -3693,7 +3709,8 @@ pub open spec fn syscall_spec(
     } else if number == SYS_SETPGID || number == SYS_SETSID || number == SYS_GETPGID || number
         == SYS_GETSID {
         job_spec(a, b, number, args, actions)
-    } else if number == SYS_KILL || number == SYS_TKILL || number == SYS_TGKILL {
+    } else if number == SYS_KILL || number == SYS_TKILL || number == SYS_TGKILL || number
+        == SYS_RT_SIGRETURN {
         signal_spec(a, b, number, args, actions)
     } else if number == SYS_CLOCK_GETTIME || number == SYS_GETTIMEOFDAY || number == SYS_NANOSLEEP
         || number == SYS_CLOCK_NANOSLEEP || number == SYS_PPOLL {
@@ -4505,6 +4522,28 @@ pub open spec fn copied_in_spec(
             }
         },
         Pending::PgrpIn => pgrp_in_spec(a, b, bytes, actions),
+        Pending::SigReturn => if bytes.len() < 8 {
+            // The frame was unreadable or invalid: SIGSEGV ends the process,
+            // as Linux's badframe does; init too, which stops the kernel.
+            if a.pid() == INIT {
+                actions == seq![Action::Exit((128 + SIGSEGV) as u8)] && b == a
+            } else {
+                exit_spec(a.with_mask(a.blocked(), a.signals()), b, SIGSEGV as u16, actions)
+            }
+        } else {
+            // The mask the frame saved, but SIGKILL and SIGSTOP, comes back;
+            // the registers came back with the frame, x0 among them.
+            let mask = le_value(bytes) & !UNBLOCKABLE;
+            match delivery(a.signals(), mask, a.sigactions(), a.pid() == INIT, 1) {
+                (_, Some(s)) => exit_spec(
+                    a.with_mask(a.blocked(), a.signals()),
+                    b,
+                    s as u16,
+                    actions,
+                ),
+                (rest, None) => actions == Seq::<Action>::empty() && b == a.with_mask(mask, rest),
+            }
+        },
         Pending::PollTimeout { fds, nfds, bad } => if bytes.len() < 16 {
             actions == seq![Action::Return((-EFAULT) as i64)] && b.pending() == Pending::Nothing
         } else {
@@ -4658,7 +4697,7 @@ pub open spec fn changes_files(a: KernelState, event: Event) -> bool {
             || switches(number),
         Event::Copied { .. } => a.pending() is Read || a.pending() is Dents || a.pending() is Frame,
         Event::CopiedIn { .. } => a.pending() is OpenPath || a.pending() is ExecTable
-            || a.pending() is SigmaskNew || a.pending() is SigactionNew,
+            || a.pending() is SigmaskNew || a.pending() is SigactionNew || a.pending() is SigReturn,
     }
 }
 
@@ -4689,10 +4728,8 @@ pub open spec fn changes_tty(a: KernelState, event: Event) -> bool {
 /// directory: a `chdir` whose path arrives, or a switch to another process.
 pub open spec fn changes_cwd(a: KernelState, event: Event) -> bool {
     ||| event is CopiedIn && (a.pending() is SigmaskNew || a.pending() is SigactionNew
-        || a.pending() is ExecTable || (a.pending() matches Pending::PathFor {
-        call: PathCall::Chdir,
-        ..
-    }))
+        || a.pending() is ExecTable || a.pending() is SigReturn || (
+    a.pending() matches Pending::PathFor { call: PathCall::Chdir, .. }))
     ||| event matches Event::Syscall { number, .. } && switches(number)
     ||| event is Tick
     ||| event is Copied && a.pending() is Frame
@@ -5039,7 +5076,8 @@ fn syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> (actions: Ve
         actions.push(Action::Return(state.pid as i64));
     } else if number == SYS_GETPPID {
         actions.push(Action::Return(state.ppid as i64));
-    } else if number == SYS_KILL || number == SYS_TKILL || number == SYS_TGKILL {
+    } else if number == SYS_KILL || number == SYS_TKILL || number == SYS_TGKILL || number
+        == SYS_RT_SIGRETURN {
         return signal_syscall(state, number, args);
     } else if number == SYS_SETPGID || number == SYS_SETSID || number == SYS_GETPGID || number
         == SYS_GETSID {
@@ -5504,15 +5542,23 @@ fn kill_selects_of(state: &KernelState, target: i32, pid: u32, pgid: u32) -> (r:
 fn signal_syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> (actions: Vec<Action>)
     requires
         old(state).wf(),
-        number == SYS_KILL || number == SYS_TKILL || number == SYS_TGKILL,
+        number == SYS_KILL || number == SYS_TKILL || number == SYS_TGKILL || number
+            == SYS_RT_SIGRETURN,
     ensures
         final(state).wf(),
         same_fs(*old(state), *final(state)),
         final(state).tty() == old(state).tty(),
+        number == SYS_RT_SIGRETURN ==> final(state).cwd() == old(state).cwd()
+            && final(state).files() == old(state).files(),
         signal_spec(*old(state), *final(state), number, args, actions@),
 {
     reveal(signal_spec);
     let mut actions = Vec::new();
+    if number == SYS_RT_SIGRETURN {
+        state.pending = Pending::SigReturn;
+        actions.push(Action::SigReturn);
+        return actions;
+    }
     if number == SYS_KILL {
         return kill(state, args[0] as i32, args[1] & 0xffff_ffff);
     } else if number == SYS_TKILL {
@@ -12048,6 +12094,53 @@ fn timespec_of(bytes: &[u8]) -> (r: Option<u64>)
     Some(ns)
 }
 
+/// The mask a signal frame saved, in `bytes`, for `rt_sigreturn`, as
+/// [`copied_in_spec`] says.
+fn sig_return(state: &mut KernelState, bytes: &[u8]) -> (actions: Vec<Action>)
+    requires
+        old(state).wf(),
+        old(state).pending() == Pending::SigReturn,
+    ensures
+        final(state).wf(),
+        same_fs(*old(state), *final(state)),
+        final(state).tty() == old(state).tty(),
+        copied_in_spec(*old(state), *final(state), bytes@, actions@),
+{
+    let ghost a = *old(state);
+    state.pending = Pending::Nothing;
+    let mut actions = Vec::new();
+    if bytes.len() < 8 {
+        if state.pid == INIT {
+            state.pending = Pending::SigReturn;
+            actions.push(Action::Exit((128 + SIGSEGV) as u8));
+            return actions;
+        }
+        return exit_process(state, SIGSEGV as u16);
+    }
+    let mask = read_u64(bytes, 0) & !UNBLOCKABLE;
+    let (rest, fatal) = delivery_of(state.signals, mask, &state.sigactions, state.pid == INIT);
+    if let Some(s) = fatal {
+        return exit_process(state, s as u16);
+    }
+    let ghost m = *state;
+    state.blocked = mask;
+    state.signals = rest;
+    proof {
+        lemma_delivery_settles(m.signals, mask, m.sigactions@, m.pid == INIT, 1);
+        lemma_signals_running(
+            m.signals,
+            m.blocked,
+            m.sigactions@,
+            m.pid,
+            m.procs@,
+            rest,
+            mask,
+            m.sigactions@,
+        );
+    }
+    actions
+}
+
 /// `rt_sigaction`'s new action, in `bytes`, for signal `sig`, writing the
 /// old one to `oact` unless null, as [`copied_in_spec`] says.
 fn sigaction_new(state: &mut KernelState, sig: u64, oact: u64, bytes: &[u8]) -> (actions: Vec<
@@ -12202,11 +12295,13 @@ fn copied_in(state: &mut KernelState, bytes: &[u8]) -> (actions: Vec<Action>)
             state,
         ).pending() is SigmaskNew || old(state).pending() is SigactionNew || old(
             state,
-        ).pending() is ExecTable) ==> final(state).cwd() == old(state).cwd(),
+        ).pending() is ExecTable || old(state).pending() is SigReturn) ==> final(state).cwd()
+            == old(state).cwd(),
         !(old(state).pending() is OpenPath || old(state).pending() is ExecTable || old(
             state,
-        ).pending() is SigmaskNew || old(state).pending() is SigactionNew) ==> final(state).files()
-            == old(state).files(),
+        ).pending() is SigmaskNew || old(state).pending() is SigactionNew || old(
+            state,
+        ).pending() is SigReturn) ==> final(state).files() == old(state).files(),
         !(old(state).pending() is TermiosIn || old(state).pending() is WinsizeIn || old(
             state,
         ).pending() is Write || old(state).pending() is WritevData) ==> final(state).tty() == old(
@@ -12236,6 +12331,9 @@ fn copied_in(state: &mut KernelState, bytes: &[u8]) -> (actions: Vec<Action>)
     }
     if let Pending::PgrpIn = state.pending {
         return pgrp_in(state, bytes);
+    }
+    if let Pending::SigReturn = state.pending {
+        return sig_return(state, bytes);
     }
     if let Pending::PollTimeout { fds, nfds, bad } = state.pending {
         state.pending = Pending::Nothing;
@@ -15991,5 +16089,42 @@ mod tests {
             step(&mut state, Event::Copied { len: 100 }),
             collected(SIGSEGV as u16)
         );
+    }
+
+    #[test]
+    fn rt_sigreturn_restores_the_mask_the_frame_saved() {
+        let mut state = state();
+        run_child(&mut state);
+        set_action(&mut state, SIGUSR1, 0x40_1234, 0, 1 << (SIGUSR2 - 1));
+        set_action(&mut state, SIGUSR2, 0x40_2000, 0, 0);
+        syscall(&mut state, SYS_KILL, [0, SIGUSR1, 0, 0, 0, 0]);
+        step(&mut state, Event::Copied { len: SIGFRAME_SIZE });
+        // SIGUSR2 arrives while the handler runs, which blocks it.
+        assert_eq!(
+            syscall(&mut state, SYS_KILL, [0, SIGUSR2, 0, 0, 0, 0]),
+            [Action::Return(0)]
+        );
+        // rt_sigreturn: the registers come back with the frame, then the
+        // mask it saved, but SIGKILL; SIGUSR2's handler then runs.
+        assert_eq!(
+            syscall(&mut state, SYS_RT_SIGRETURN, [0; 6]),
+            [Action::SigReturn]
+        );
+        let saved = 1u64 << (SIGKILL - 1);
+        assert_eq!(
+            copied_in(&mut state, &saved.to_le_bytes()),
+            [Action::Deliver {
+                sig: SIGUSR2,
+                handler: 0x40_2000,
+                restorer: 0x40_5678,
+                mask: 0,
+                info: false
+            }]
+        );
+        assert_eq!(state.blocked, 1 << (SIGUSR2 - 1));
+        step(&mut state, Event::Copied { len: SIGFRAME_SIZE });
+        // A frame the HAL cannot read back ends the process by SIGSEGV.
+        syscall(&mut state, SYS_RT_SIGRETURN, [0; 6]);
+        assert_eq!(copied_in(&mut state, &[]), collected(SIGSEGV as u16));
     }
 }

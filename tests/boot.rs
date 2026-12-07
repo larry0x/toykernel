@@ -561,3 +561,16 @@ fn a_signal_ends_a_process() {
     assert!(!output.contains("\nnever\n"), "{output}");
     assert!(!output.contains("unimplemented syscall"), "{output}");
 }
+
+#[test]
+#[ignore = "needs the kernel image; run `just kernel-boot-test`"]
+fn a_trap_runs_when_its_signal_arrives() {
+    // The shell's handler for SIGUSR1 runs from the signal frame the HAL
+    // writes, and returns through rt_sigreturn, which restores the
+    // registers; the shell then runs the trap, and goes on.
+    let output = boot(r#"init=/bin/sh -c "trap 'echo caught' USR1; kill -USR1 $$; echo after""#);
+    let caught = output.find("\ncaught\n").expect(&output);
+    let after = output.find("\nafter\n").expect(&output);
+    assert!(caught < after, "{output}");
+    assert!(!output.contains("unimplemented syscall"), "{output}");
+}
