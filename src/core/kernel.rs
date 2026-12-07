@@ -18091,6 +18091,71 @@ mod tests {
     }
 
     #[test]
+    fn a_handler_runs_before_its_process_sees_the_call_it_interrupted() {
+        let switch = |pid| Action::Switch { pid, save: true };
+        let usr1 = |state: &mut KernelState| {
+            state.procs[0].sigactions[(SIGUSR1 - 1) as usize] = SigAction {
+                handler: 0x40_1000,
+                flags: 0,
+                restorer: 0x40_5678,
+                mask: 0,
+            };
+        };
+        // Init signals its sleeping child, then reads the console with no
+        // line: it gives way to the child, whose handler runs before it
+        // sees its sleep return EINTR.
+        let mut state = state();
+        let child = waiting_child(
+            &mut state,
+            procs::On::Sleep {
+                deadline: 100,
+                expired: false,
+            },
+        );
+        usr1(&mut state);
+        syscall(&mut state, SYS_KILL, [child as u64, SIGUSR1, 0, 0, 0, 0]);
+        let actions = syscall(&mut state, SYS_READ, [0, 0x2000, 16, 0, 0, 0]);
+        assert_eq!(actions[..2], [switch(child), Action::Return(-EINTR)]);
+        assert!(
+            matches!(actions[2], Action::Deliver { sig: SIGUSR1, .. }),
+            "{actions:?}"
+        );
+        // A ppoll, and a read of the console, woken by a line another reader
+        // took, return EINTR for a caught signal, rather than wait on.
+        let mut state = super::tests::state();
+        let on = procs::On::Poll {
+            fds: 0x3000,
+            nfds: 1,
+            end: None,
+            ready: true,
+            expired: false,
+        };
+        let child = waiting_child(&mut state, on);
+        usr1(&mut state);
+        state.procs[0].signals = 1 << (SIGUSR1 - 1);
+        assert_eq!(slice(&mut state)[0], switch(child));
+        let actions = copied_in(&mut state, &[0, 0, 0, 0, 1, 0, 0, 0]);
+        assert_eq!(actions[0], Action::Return(-EINTR));
+        assert!(
+            matches!(actions[1], Action::Deliver { sig: SIGUSR1, .. }),
+            "{actions:?}"
+        );
+        let mut state = super::tests::state();
+        let on = procs::On::Console {
+            buf: 0x2000,
+            count: 16,
+            ready: true,
+        };
+        let child = waiting_child(&mut state, on);
+        usr1(&mut state);
+        state.procs[0].signals = 1 << (SIGUSR1 - 1);
+        assert_eq!(
+            slice(&mut state)[..2],
+            [switch(child), Action::Return(-EINTR)]
+        );
+    }
+
+    #[test]
     fn a_tick_waits_for_the_slice_and_another_process() {
         let mut state = state();
         // Alone, the process runs on, its slice restarting.
