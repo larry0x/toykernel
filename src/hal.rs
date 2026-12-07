@@ -266,8 +266,13 @@ pub fn interrupt(frame: &mut arch::TrapFrame) {
     if intid == uart::INTID {
         let bytes = uart::take_input();
         if !bytes.is_empty() {
-            // A handler may run on the way back to user code.
-            run(Event::Input { bytes }, Some(frame));
+            // A typed signal may end the running process and resume one
+            // whose wait4 completes as it does: its return value goes to
+            // x0, as after a tick. A handler may run on the way back to
+            // user code.
+            if let Some(value) = run(Event::Input { bytes }, Some(frame)) {
+                frame.x[0] = value;
+            }
         }
     }
     arch::gic::end(intid);
