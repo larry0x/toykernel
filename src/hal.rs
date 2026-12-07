@@ -74,9 +74,15 @@ const SELFTEST_WRITE_TEXT: &str = "toykernel.selftest=write-text";
 /// as init, without `init=`.
 const SELFTEST_BUILTIN: &str = "toykernel.selftest=builtin";
 
-/// The first process without `init=`: a shell leading a session of its own,
-/// with the console as its controlling terminal, which job control needs.
-const DEFAULT_INIT: [&[u8]; 3] = [b"/bin/setsid", b"-c", b"/bin/sh"];
+/// The first process without `init=`: a shell that runs, as its child, a
+/// shell leading a session of its own, with the console as its controlling
+/// terminal, which job control needs. The interactive shell is not init, as
+/// on Linux the jobs of a shell that is init are in orphaned process
+/// groups, their parent being init, which terminal stop signals do not stop.
+/// The `exit` after it keeps the first shell from running `setsid` in its
+/// own place, as it runs the last command of `-c`; it exits with the second
+/// shell's status.
+const DEFAULT_INIT: [&[u8]; 3] = [b"/bin/sh", b"-c", b"/bin/setsid -c /bin/sh; exit"];
 
 // The kernel image's bounds and sections, from kernel.ld; only their
 // addresses matter.
