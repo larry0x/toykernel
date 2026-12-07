@@ -83,7 +83,7 @@ pub const SIGCHLD: u64 = 17;
 
 /// `wait4`'s options: `WNOHANG`, `WUNTRACED`, and those the kernel accepts
 /// and ignores: `WCONTINUED`, `__WNOTHREAD`, `__WCLONE`, and `__WALL`.
-/// shortcut: `WCONTINUED` reports nothing; step 7d2c3 reports a child that
+/// shortcut: `WCONTINUED` reports nothing; step 7f reports a child that
 /// continues.
 pub const WNOHANG: u64 = 1;
 
@@ -355,8 +355,8 @@ pub enum Event {
     /// nanoseconds since boot, and since 1970, as the clocks keep them.
     Time { monotonic: u64, realtime: u64 },
     /// The timer interrupted user code: a tick of the running process's
-    /// time slice.
-    Tick,
+    /// time slice, at `monotonic` nanoseconds since boot.
+    Tick { monotonic: u64 },
 }
 
 /// Where the bytes of an [`Action::CopyFromUser`] go: back to the core,
@@ -551,6 +551,10 @@ pub enum Pending {
     /// A `ppoll` waiting for one of its entries to be ready, until the time
     /// since boot reaches `end` nanoseconds, or with no end if `None`.
     Polling { fds: u64, end: Option<u64> },
+    /// A `ppoll` that waited while another process ran, asking for its
+    /// `nfds` entries at `fds` again: it ends if one returns events, or if
+    /// `expired`, its end passed; otherwise it waits on, until `end`.
+    PollAgain { fds: u64, nfds: u64, end: Option<u64>, expired: bool },
     /// An `ioctl` reading the console's new foreground process group.
     PgrpIn,
     /// A signal frame being written, for a handler to run.
@@ -1142,6 +1146,8 @@ impl KernelState {
         &&& self.pending matches Pending::PollTimeout { nfds, bad, .. } ==> bad || nfds <= MAX_FDS
         &&& self.pending matches Pending::PollFds { fds, nfds, .. } ==> nfds <= MAX_FDS
             && user_range(fds, (8 * nfds) as u64)
+        &&& self.pending matches Pending::PollAgain { fds, nfds, .. } ==> nfds <= MAX_FDS
+            && user_range(fds, (8 * nfds) as u64)
         &&& self.pollfds@.len() <= 8 * MAX_FDS
         &&& self.pending matches Pending::PollClock { fds, .. } ==> self.pollfds@.len() == 0
             || user_range(fds, self.pollfds@.len() as u64)
@@ -1273,6 +1279,11 @@ impl KernelState {
     /// This state, with `ticks` used of the running process's time slice.
     pub closed spec fn with_ticks(self, ticks: u64) -> KernelState {
         KernelState { ticks, ..self }
+    }
+
+    /// Whether `other` is this state but for the processes not running.
+    pub closed spec fn but_procs(self, other: KernelState) -> bool {
+        other == KernelState { procs: other.procs, ..self }
     }
 
     /// The running process's pending signals.
@@ -1590,25 +1601,95 @@ pub open spec fn resumed(
 ) -> bool {
     match wait {
         None => actions.len() == 0 && b.pending() == Pending::Nothing && b.zombies() == zs,
-        Some(w) => if procs::zombie_for(zs, pid, w.want) {
-            exists|j: int| #[trigger]
-                procs::first_zombie(zs, pid, w.want, j) && b.zombies() == zs.remove(j) && collected(
-                    zs[j],
-                    w.status,
-                    w.rusage,
-                    b.pending(),
-                    actions,
-                )
-        } else {
-            // A caught signal interrupted the wait, as Linux's
-            // ERESTARTSYS: the call runs again once the handler returns if
-            // its action has SA_RESTART, or returns EINTR.
-            let s = next_caught(b.signals(), b.blocked(), b.sigactions(), 1).unwrap();
-            &&& b.zombies() == zs && b.pending() == Pending::Nothing && b.saved() == w.saved
-            &&& actions == if w.restart && b.sigactions()[s - 1].flags & SA_RESTART != 0 {
-                seq![Action::Restart]
-            } else {
-                seq![Action::Return((-EINTR) as i64)]
+        Some(w) => {
+            let c = next_caught(b.signals(), b.blocked(), b.sigactions(), 1);
+            match w.on {
+                procs::On::Children => if procs::zombie_for(zs, pid, w.want) {
+                    exists|j: int| #[trigger]
+                        procs::first_zombie(zs, pid, w.want, j) && b.zombies() == zs.remove(j)
+                            && collected(zs[j], w.status, w.rusage, b.pending(), actions)
+                } else {
+                    // A caught signal interrupted the wait, as Linux's
+                    // ERESTARTSYS: the call runs again once the handler returns if
+                    // its action has SA_RESTART, or returns EINTR.
+                    let s = next_caught(b.signals(), b.blocked(), b.sigactions(), 1).unwrap();
+                    &&& b.zombies() == zs && b.pending() == Pending::Nothing && b.saved() == w.saved
+                    &&& actions == if w.restart && b.sigactions()[s - 1].flags & SA_RESTART != 0 {
+                        seq![Action::Restart]
+                    } else {
+                        seq![Action::Return((-EINTR) as i64)]
+                    }
+                },
+                // A read of the console runs again, to take the line input
+                // brought, or to wait on, as Linux's `n_tty_read` loops; a
+                // caught signal with no line, though input may have woken
+                // it, as another reader took the line, returns EINTR, as
+                // ERESTARTSYS, unless its action has SA_RESTART.
+                procs::On::Console { ready, .. } => {
+                    &&& b.zombies() == zs && b.pending() == Pending::Nothing
+                    &&& actions == seq![
+                        match c {
+                            Some(s) if !(ready && b.tty().lines().len() > 0) && b.sigactions()[s
+                                - 1].flags & SA_RESTART == 0 => Action::Return((-EINTR) as i64),
+                            _ => Action::Restart,
+                        },
+                    ]
+                },
+                // A sleep ends once its end passed; a caught signal returns
+                // EINTR before; otherwise it sleeps on.
+                procs::On::Sleep { deadline, expired } => {
+                    &&& b.zombies() == zs
+                    &&& if expired {
+                        actions == seq![Action::Return(0)] && b.pending() == Pending::Nothing
+                    } else if c is Some {
+                        actions == seq![Action::Return((-EINTR) as i64)] && b.pending()
+                            == Pending::Nothing
+                    } else {
+                        actions == seq![Action::SleepUntil(deadline)] && b.pending()
+                            == Pending::Sleeping { deadline }
+                    }
+                },
+                // A `ppoll` asks for its entries again, as `do_poll` looks
+                // at them again once woken; a caught signal before input or
+                // the end returns EINTR.
+                procs::On::Poll { fds, nfds, end, ready, expired } => {
+                    &&& b.zombies() == zs
+                    &&& if !(ready || expired) && c is Some {
+                        actions == seq![Action::Return((-EINTR) as i64)] && b.pending()
+                            == Pending::Nothing
+                    } else if nfds == 0 && expired {
+                        actions == seq![
+                            Action::Return(
+                                if user_range(fds, 0) {
+                                    0
+                                } else {
+                                    (-EFAULT) as i64
+                                },
+                            ),
+                        ] && b.pending() == Pending::Nothing
+                    } else if nfds == 0 {
+                        &&& b.pollfds() == Seq::<u8>::empty()
+                        &&& b.pending() == Pending::Polling { fds, end }
+                        &&& actions == seq![
+                            match end {
+                                None => Action::Block,
+                                Some(d) => Action::SleepUntil(d),
+                            },
+                        ]
+                    } else if !(nfds <= MAX_FDS && user_range(fds, (8 * nfds) as u64)) {
+                        actions == seq![Action::Return((-EFAULT) as i64)] && b.pending()
+                            == Pending::Nothing
+                    } else {
+                        &&& actions == seq![
+                            Action::CopyFromUser {
+                                address: fds,
+                                len: (8 * nfds) as u64,
+                                to: Sink::Kernel,
+                            },
+                        ]
+                        &&& b.pending() == Pending::PollAgain { fds, nfds, end, expired }
+                    }
+                },
             }
         },
     }
@@ -1616,8 +1697,8 @@ pub open spec fn resumed(
 
 /// `exit(code)`: init's ends the kernel. Another process becomes a zombie
 /// with the low byte of `code`; its children, zombies too, go to init; and
-/// the first process that may run runs, collecting a zombie if it was
-/// blocked in `wait4`.
+/// the next process runs, as [`procs::picked`] says, collecting a zombie if
+/// it was blocked in `wait4`.
 #[verifier::opaque]
 pub open spec fn exit_spec(
     a: KernelState,
@@ -1634,11 +1715,11 @@ pub open spec fn exit_spec(
         // Its parent gets SIGCHLD, which may let it run.
         let np = notify(a.procs(), a.ppid(), false);
         let rp = procs::adopt_procs(np, a.pid());
-        if forall|k: int| 0 <= k < np.len() ==> !procs::runnable(#[trigger] np[k], zs) {
+        if procs::none_picked(np, zs) {
             actions == seq![Action::Halt] && b.procs() == np && b.pid() == a.pid()
         } else {
             exists|k: int| #[trigger]
-                procs::chosen(np, zs, k) && runs(b, rp[k]) && b.procs() == rp.remove(k)
+                procs::picked(np, zs, k) && runs(b, rp[k]) && b.procs() == rp.remove(k)
                     && b.next_pid() == a.next_pid() && b.ctty() == released(a) && actions.len() >= 1
                     && actions[0] == Action::Switch { pid: rp[k].pid, save: false } && resumed(
                     zs,
@@ -1702,7 +1783,16 @@ pub open spec fn wait4_spec(
         block_spec(
             a,
             b,
-            Some(WaitFor { want, status, rusage, restart: true, saved: None }),
+            Some(
+                WaitFor {
+                    want,
+                    status,
+                    rusage,
+                    restart: true,
+                    saved: None,
+                    on: procs::On::Children,
+                },
+            ),
             actions,
         )
     }
@@ -1736,16 +1826,17 @@ pub open spec fn stopped_to(a: KernelState, b: KernelState, np: Seq<Proc>, k: in
 
 /// What stopping the running process by signal `s` does, as Linux's
 /// `do_signal_stop`: its parent hears of it, as [`told`] says; then the
-/// first process that may run runs in its place, as [`stopped_to`] says,
-/// the stopped one saved; with none, the kernel halts.
+/// next process runs in its place, as [`procs::picked`] says and
+/// [`stopped_to`] describes, the stopped one saved; with none, the kernel
+/// halts.
 #[verifier::opaque]
 pub open spec fn stop_spec(a: KernelState, b: KernelState, s: u64, actions: Seq<Action>) -> bool {
     let np = notify(a.procs(), a.ppid(), true);
-    if forall|k: int| 0 <= k < np.len() ==> !procs::runnable(#[trigger] np[k], a.zombies()) {
+    if procs::none_picked(np, a.zombies()) {
         actions == seq![Action::Halt] && b.procs() == np && b.pid() == a.pid()
     } else {
         exists|k: int| #[trigger]
-            procs::chosen(np, a.zombies(), k) && stopped_to(a, b, np, k, s) && actions.len() >= 1
+            procs::picked(np, a.zombies(), k) && stopped_to(a, b, np, k, s) && actions.len() >= 1
                 && actions[0] == Action::Switch { pid: np[k].pid, save: true } && resumed(
                 a.zombies(),
                 np[k].pid,
@@ -1779,21 +1870,22 @@ pub open spec fn stop_report(p: Proc) -> Zombie {
     }
 }
 
-/// What blocking the running process in `wait4` on `w` does: the first
-/// process that may run runs, and the blocked one waits at the end of the
-/// processes; with none, the kernel halts.
+/// What blocking the running process on `w` does: the next process runs, as
+/// [`procs::picked`] says: the first that may run, or, with none, the first
+/// that waits on the console, a sleep, or a `ppoll`, to wait in the HAL;
+/// the blocked one waits at the end of the processes. With neither, the
+/// kernel halts.
 pub open spec fn block_spec(
     a: KernelState,
     b: KernelState,
     w: Option<WaitFor>,
     actions: Seq<Action>,
 ) -> bool {
-    if forall|k: int|
-        0 <= k < a.procs().len() ==> !procs::runnable(#[trigger] a.procs()[k], a.zombies()) {
+    if procs::none_picked(a.procs(), a.zombies()) {
         actions == seq![Action::Halt] && b == a
     } else {
         exists|k: int| #[trigger]
-            procs::chosen(a.procs(), a.zombies(), k) && runs(b, a.procs()[k]) && b.procs().len()
+            procs::picked(a.procs(), a.zombies(), k) && runs(b, a.procs()[k]) && b.procs().len()
                 == a.procs().len() && b.procs().drop_last() == a.procs().remove(k)
                 && b.procs().last().pid == a.pid() && b.procs().last().wait == w
                 && b.procs().last().memory == a.memory() && b.next_pid() == a.next_pid()
@@ -1865,7 +1957,10 @@ pub const QUANTUM: u64 = 2;
 /// may, with fewer before it that may. A tick while a syscall waits on the
 /// HAL changes nothing.
 pub open spec fn tick_spec(a: KernelState, b: KernelState, actions: Seq<Action>) -> bool {
-    if a.pending() != Pending::Nothing {
+    if wait_of(a) is Some {
+        // A tick while it waits in the HAL: it waits on.
+        actions == seq![rewait(a)] && b == a
+    } else if a.pending() != Pending::Nothing {
         actions.len() == 0 && b == a
     } else if a.ticks() + 1 < QUANTUM {
         actions.len() == 0 && b == a.with_ticks((a.ticks() + 1) as u64)
@@ -2465,7 +2560,10 @@ pub open spec fn typed_spec(
     // What a signal character discarded, unread.
     let gone = tty::type_discards(t.settings(), t.typing(), bytes);
     &&& actions.len() >= 1
-    &&& actions[0] matches Action::Console(sent) && sent@ == echo
+    &&& actions[0] matches Action::Console(sent) && sent@
+        == echo
+    // Stored waits on the console wake once it has a line.
+    &&& b.procs() == procs::hear(a.procs(), b.tty().lines().len() > 0)
     &&& b.tty().settings() == t.settings() && b.tty().window() == t.window()
     &&& match a.pending() {
         Pending::ConsoleRead { buf, count } => if lines.len() == 0 {
@@ -2934,6 +3032,36 @@ pub open spec fn polled(
                 ns,
             },
         }
+    }
+}
+
+/// What a `ppoll` of `entries` at `fds`, which waited while another process
+/// ran, does once it has them again: it is done if one returns events, or
+/// if `expired`; otherwise a caught signal interrupts it; otherwise it waits
+/// on, keeping them, until `end`.
+pub open spec fn repolled(
+    entries: Seq<u8>,
+    b: KernelState,
+    fds: u64,
+    end: Option<u64>,
+    expired: bool,
+    actions: Seq<Action>,
+) -> bool {
+    if poll_ready(b, entries) > 0 || expired {
+        poll_done(entries, b, fds, actions)
+    } else if next_caught(b.signals(), b.blocked(), b.sigactions(), 1) is Some {
+        // A caught signal, with no entry ready, interrupts it, as
+        // ERESTARTNOHAND.
+        actions == seq![Action::Return((-EINTR) as i64)] && b.pending() == Pending::Nothing
+    } else {
+        &&& b.pollfds() == entries
+        &&& b.pending() == Pending::Polling { fds, end }
+        &&& actions == seq![
+            match end {
+                None => Action::Block,
+                Some(d) => Action::SleepUntil(d),
+            },
+        ]
     }
 }
 
@@ -3459,7 +3587,7 @@ pub open spec fn pgrp_in_spec(
 /// The console's controlling session once the running process of `a`
 /// exits: none if it led that session, as Linux's `disassociate_ctty`
 /// leaves it.
-/// shortcut: no SIGHUP to the foreground process group, until step 7d2c3.
+/// shortcut: no SIGHUP to the foreground process group, until step 7f.
 pub open spec fn released(a: KernelState) -> Option<Ctty> {
     if a.ctty() matches Some(c) && c.sid == a.pid() && a.job().sid == a.pid() {
         None
@@ -5266,6 +5394,7 @@ pub open spec fn copied_in_spec(
                                 rusage: 0,
                                 restart: false,
                                 saved: Some(a.blocked()),
+                                on: procs::On::Children,
                             },
                         ),
                         actions,
@@ -5314,6 +5443,11 @@ pub open spec fn copied_in_spec(
             actions == seq![Action::Return((-EFAULT) as i64)] && b.pending() == Pending::Nothing
         } else {
             polled(bytes.take(8 * nfds as int), b, fds, timeout, actions)
+        },
+        Pending::PollAgain { fds, nfds, end, expired } => if bytes.len() < 8 * nfds {
+            actions == seq![Action::Return((-EFAULT) as i64)] && b.pending() == Pending::Nothing
+        } else {
+            repolled(bytes.take(8 * nfds as int), b, fds, end, expired, actions)
         },
         Pending::Write { address, asked, done } => {
             let want = chunk((asked - done) as u64) as int;
@@ -5448,7 +5582,7 @@ pub open spec fn changes_files(a: KernelState, event: Event) -> bool {
     match event {
         Event::Input { bytes } => raises(a, bytes@),
         Event::Time { .. } => false,
-        Event::Tick => true,
+        Event::Tick { .. } => true,
         Event::Syscall { number, .. } => number == SYS_CLOSE || number == SYS_DUP || number
             == SYS_DUP3 || number == SYS_FCNTL || number == SYS_LSEEK || number == SYS_CLONE
             || switches(a, number),
@@ -5494,6 +5628,85 @@ pub open spec fn changes_cwd(a: KernelState, event: Event) -> bool {
     ||| event matches Event::Input { bytes } && raises(a, bytes@)
 }
 
+/// Whether `m` is `a` once the time since boot is `now`: the stored waits
+/// whose end passed have expired, as [`procs::timed`] says.
+pub open spec fn expired(a: KernelState, m: KernelState, now: u64) -> bool {
+    a.but_procs(m) && m.procs() == procs::time_all(a.procs(), now)
+}
+
+/// A stored wait on `on`, for nothing else.
+pub open spec fn io_wait(on: procs::On) -> WaitFor {
+    WaitFor { want: procs::Want::Nothing, status: 0, rusage: 0, restart: false, saved: None, on }
+}
+
+/// What the running process of `a` waits on, as a stored wait, if it waits
+/// in the HAL: a read of the console, a sleep, a `ppoll`, or
+/// `rt_sigsuspend` alone, which waits for no child, its mask restored once
+/// the handler returns.
+pub open spec fn wait_of(a: KernelState) -> Option<WaitFor> {
+    match a.pending() {
+        Pending::ConsoleRead { buf, count } => Some(
+            io_wait(procs::On::Console { buf, count, ready: false }),
+        ),
+        Pending::Sleeping { deadline } => Some(
+            io_wait(procs::On::Sleep { deadline, expired: false }),
+        ),
+        Pending::Polling { fds, end } => Some(
+            io_wait(
+                procs::On::Poll {
+                    fds,
+                    nfds: (a.pollfds().len() / 8) as u64,
+                    end,
+                    ready: false,
+                    expired: false,
+                },
+            ),
+        ),
+        Pending::Suspended { saved } => Some(
+            WaitFor {
+                want: procs::Want::Nothing,
+                status: 0,
+                rusage: 0,
+                restart: false,
+                saved: Some(saved),
+                on: procs::On::Children,
+            },
+        ),
+        _ => None,
+    }
+}
+
+/// The action that has the HAL wait on for the running process of `a`,
+/// which waits as [`wait_of`] says: until its end, if it has one.
+pub open spec fn rewait(a: KernelState) -> Action {
+    match a.pending() {
+        Pending::Sleeping { deadline } => Action::SleepUntil(deadline),
+        Pending::Polling { end: Some(d), .. } => Action::SleepUntil(d),
+        _ => Action::Block,
+    }
+}
+
+/// What `m`, with `acts`, does once the event is done, before any handler
+/// runs: if the running process waits in the HAL, as [`wait_of`] says, and another may run, it
+/// waits as a stored process, and the next runs, as [`block_spec`] says,
+/// in place of the wait.
+pub open spec fn yield_spec(
+    m: KernelState,
+    b: KernelState,
+    acts: Seq<Action>,
+    actions: Seq<Action>,
+) -> bool {
+    let n = acts.len() as int - 1;
+    if wait_of(m) is Some && acts.len() >= 1 && (acts.last() is Block || acts.last() is SleepUntil)
+        && !(forall|k: int|
+        0 <= k < m.procs().len() ==> !procs::runnable(#[trigger] m.procs()[k], m.zombies())) {
+        &&& actions.len() >= n && actions.take(n) == acts.drop_last()
+        &&& block_spec(m, b, wait_of(m), actions.skip(n))
+    } else {
+        actions == acts && b == m
+    }
+}
+
 /// What `event` does, before any handler runs.
 pub open spec fn event_spec(
     a: KernelState,
@@ -5506,8 +5719,10 @@ pub open spec fn event_spec(
         Event::Copied { len } => copied_spec(a, b, len, actions),
         Event::CopiedIn { bytes } => copied_in_spec(a, b, bytes@, actions),
         Event::Input { bytes } => input_spec(a, b, bytes@, actions),
-        Event::Time { monotonic, realtime } => time_spec(a, b, monotonic, realtime, actions),
-        Event::Tick => tick_spec(a, b, actions),
+        Event::Time { monotonic, realtime } => exists|m: KernelState| #[trigger]
+            expired(a, m, monotonic) && time_spec(m, b, monotonic, realtime, actions),
+        Event::Tick { monotonic } => exists|m: KernelState| #[trigger]
+            expired(a, m, monotonic) && tick_spec(m, b, actions),
     }
 }
 
@@ -5520,31 +5735,356 @@ pub fn step(state: &mut KernelState, event: Event) -> (actions: Vec<Action>)
         final(state).wf(),
         same_fs(*old(state), *final(state)),
         !changes_tty(*old(state), event) ==> final(state).tty() == old(state).tty(),
-        !changes_cwd(*old(state), event) ==> final(state).cwd() == old(state).cwd(),
-        !changes_files(*old(state), event) ==> final(state).files() == old(state).files(),
-        exists|m: KernelState, acts: Seq<Action>| #[trigger]
-            event_spec(*old(state), m, event, acts) && caught_spec(
-                m,
-                *final(state),
-                acts,
-                actions@,
-            ),
+        // The event, then, if it waits, giving way, then the handler of the
+        // process that runs, on the way back to user code; the current
+        // directory and the descriptors change only as the event may change
+        // them, before giving way.
+        exists|m: KernelState, n: KernelState, acts: Seq<Action>, acts2: Seq<Action>|
+            event_spec(*old(state), m, event, acts) && #[trigger] yield_spec(m, n, acts, acts2)
+                && caught_spec(n, *final(state), acts2, actions@) && (!changes_cwd(
+                *old(state),
+                event,
+            ) ==> m.cwd() == old(state).cwd()) && (!changes_files(*old(state), event) ==> m.files()
+                == old(state).files()),
 {
     let mut actions = match event {
         Event::Syscall { number, args } => syscall(state, number, args),
         Event::Copied { len } => copied(state, len),
         Event::CopiedIn { bytes } => copied_in(state, bytes.as_slice()),
         Event::Input { bytes } => input(state, bytes.as_slice()),
-        Event::Time { monotonic, realtime } => time(state, monotonic, realtime),
-        Event::Tick => tick(state),
+        Event::Time { monotonic, realtime } => {
+            expire_waits(state, monotonic);
+            time(state, monotonic, realtime)
+        },
+        Event::Tick { monotonic } => {
+            expire_waits(state, monotonic);
+            tick(state)
+        },
     };
     let ghost m = *state;
     let ghost acts = actions@;
+    give_way(state, &mut actions);
+    let ghost n = *state;
+    let ghost acts2 = actions@;
     deliver_caught(state, &mut actions);
     proof {
         assert(event_spec(*old(state), m, event, acts));
+        assert(yield_spec(m, n, acts, acts2));
+        assert(!changes_cwd(*old(state), event) ==> m.cwd() == old(state).cwd());
+        assert(!changes_files(*old(state), event) ==> m.files() == old(state).files());
     }
     actions
+}
+
+/// Has each process of `state` that is not running be `f` of itself, where
+/// `f` changes only what it waits on.
+proof fn lemma_waits_only(a: KernelState, procs2: Seq<Proc>)
+    requires
+        a.wf(),
+        procs2.len() == a.procs().len(),
+        forall|k: int|
+            0 <= k < a.procs().len() ==> (Proc {
+                wait: (#[trigger] procs2[k]).wait,
+                ..a.procs()[k]
+            }) == procs2[k],
+    ensures
+        table_ok(
+            a.pid,
+            a.ppid,
+            procs2,
+            a.zombies@,
+            a.next_pid,
+            a.frames,
+            a.memory,
+            a.files,
+            a.fs,
+            a.kernel@,
+        ),
+        signals_ok(a.signals, a.blocked, a.sigactions@, a.pid, procs2),
+{
+    assert forall|k: int| 0 <= k < a.procs().len() implies (#[trigger] procs2[k]).pid
+        == a.procs()[k].pid && procs2[k].ppid == a.procs()[k].ppid && procs2[k].memory
+        == a.procs()[k].memory && procs2[k].fds == a.procs()[k].fds && procs2[k].cwd
+        == a.procs()[k].cwd by {
+        assert((Proc { wait: procs2[k].wait, ..a.procs()[k] }) == procs2[k]);
+    }
+    lemma_table_reshape(
+        a.pid,
+        a.ppid,
+        a.procs@,
+        a.zombies@,
+        a.next_pid,
+        a.frames,
+        a.memory,
+        a.files,
+        a.fs,
+        a.kernel@,
+        procs2,
+    );
+    reveal(signals_ok);
+    assert forall|k: int| 0 <= k < procs2.len() implies settled(
+        (#[trigger] procs2[k]).signals,
+        procs2[k].blocked,
+        procs2[k].sigactions@,
+        procs2[k].pid == INIT,
+    ) by {
+        assert((Proc { wait: procs2[k].wait, ..a.procs()[k] }) == procs2[k]);
+        assert(settled(
+            a.procs@[k].signals,
+            a.procs@[k].blocked,
+            a.procs@[k].sigactions@,
+            a.procs@[k].pid == INIT,
+        ));
+    }
+}
+
+/// [`procs::timed`], computed.
+fn timed_of(p: Proc, now: u64) -> (r: Proc)
+    ensures
+        r == procs::timed(p, now),
+{
+    let mut q = p;
+    if let Some(w) = q.wait {
+        match w.on {
+            procs::On::Sleep { deadline, .. } => {
+                if deadline <= now {
+                    q.wait = Some(
+                        WaitFor { on: procs::On::Sleep { deadline, expired: true }, ..w },
+                    );
+                }
+            },
+            procs::On::Poll { fds, nfds, end, ready, .. } => {
+                if let Some(d) = end {
+                    if d <= now {
+                        q.wait = Some(
+                            WaitFor {
+                                on: procs::On::Poll { fds, nfds, end, ready, expired: true },
+                                ..w
+                            },
+                        );
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    q
+}
+
+/// [`procs::heard`], computed.
+fn heard_of(p: Proc, line: bool) -> (r: Proc)
+    ensures
+        r == procs::heard(p, line),
+{
+    let mut q = p;
+    if !line {
+        return q;
+    }
+    if let Some(w) = q.wait {
+        match w.on {
+            procs::On::Console { buf, count, .. } => {
+                q.wait = Some(WaitFor { on: procs::On::Console { buf, count, ready: true }, ..w });
+            },
+            procs::On::Poll { fds, nfds, end, expired, .. } if nfds > 0 => {
+                q.wait = Some(
+                    WaitFor { on: procs::On::Poll { fds, nfds, end, ready: true, expired }, ..w },
+                );
+            },
+            _ => {},
+        }
+    }
+    q
+}
+
+/// Marks the stored waits whose end passed by `now` as expired, as
+/// [`expired`] says.
+fn expire_waits(state: &mut KernelState, now: u64)
+    requires
+        old(state).wf(),
+    ensures
+        final(state).wf(),
+        expired(*old(state), *final(state), now),
+        same_tree(*old(state), *final(state)),
+        final(state).files() == old(state).files(),
+        final(state).tty() == old(state).tty(),
+{
+    let ghost a = *state;
+    let mut procs = Vec::new();
+    core::mem::swap(&mut procs, &mut state.procs);
+    let mut out: Vec<Proc> = Vec::new();
+    let ghost all = procs@;
+    proof {
+        assert(procs@.skip(0) =~= procs@);
+        assert(procs::time_all(all, now).take(0) =~= Seq::<Proc>::empty());
+    }
+    while procs.len() > 0
+        invariant
+            all == a.procs@,
+            out@.len() + procs@.len() == all.len(),
+            procs@ == all.skip(out@.len() as int),
+            out@ == procs::time_all(all, now).take(out@.len() as int),
+        decreases procs@.len(),
+    {
+        let ghost n = out@.len();
+        let p = procs.remove(0);
+        let q = timed_of(p, now);
+        out.push(q);
+        proof {
+            assert(procs@ =~= all.skip(n as int + 1));
+            assert(out@ =~= procs::time_all(all, now).take(n as int + 1));
+        }
+    }
+    proof {
+        assert(out@ =~= procs::time_all(all, now));
+    }
+    state.procs = out;
+    proof {
+        lemma_waits_only(a, state.procs@);
+        assert(a.but_procs(*state));
+    }
+}
+
+/// Marks the stored waits that input, which left the console with a line if
+/// the terminal has one, wakes as ready, as [`procs::hear`] says.
+fn hear_waits(state: &mut KernelState)
+    requires
+        old(state).wf(),
+    ensures
+        final(state).wf(),
+        old(state).but_procs(*final(state)),
+        final(state).procs() == procs::hear(old(state).procs(), old(state).tty().lines().len() > 0),
+{
+    let ghost a = *state;
+    let line = state.tty.has_line();
+    let mut procs = Vec::new();
+    core::mem::swap(&mut procs, &mut state.procs);
+    let mut out: Vec<Proc> = Vec::new();
+    let ghost all = procs@;
+    proof {
+        assert(procs@.skip(0) =~= procs@);
+        assert(procs::hear(all, line).take(0) =~= Seq::<Proc>::empty());
+    }
+    while procs.len() > 0
+        invariant
+            all == a.procs@,
+            out@.len() + procs@.len() == all.len(),
+            procs@ == all.skip(out@.len() as int),
+            out@ == procs::hear(all, line).take(out@.len() as int),
+        decreases procs@.len(),
+    {
+        let ghost n = out@.len();
+        let p = procs.remove(0);
+        let q = heard_of(p, line);
+        out.push(q);
+        proof {
+            assert(procs@ =~= all.skip(n as int + 1));
+            assert(out@ =~= procs::hear(all, line).take(n as int + 1));
+        }
+    }
+    proof {
+        assert(out@ =~= procs::hear(all, line));
+    }
+    state.procs = out;
+    proof {
+        lemma_waits_only(a, state.procs@);
+        assert(a.but_procs(*state));
+    }
+}
+
+/// [`wait_of`], computed.
+fn wait_of_exec(state: &KernelState) -> (r: Option<WaitFor>)
+    ensures
+        r == wait_of(*state),
+{
+    let io = |on: procs::On| -> (w: WaitFor)
+        ensures
+            w == io_wait(on),
+        {
+            WaitFor {
+                want: procs::Want::Nothing,
+                status: 0,
+                rusage: 0,
+                restart: false,
+                saved: None,
+                on,
+            }
+        };
+    match state.pending {
+        Pending::ConsoleRead { buf, count } => Some(
+            io(procs::On::Console { buf, count, ready: false }),
+        ),
+        Pending::Sleeping { deadline } => Some(io(procs::On::Sleep { deadline, expired: false })),
+        Pending::Polling { fds, end } => Some(
+            io(
+                procs::On::Poll {
+                    fds,
+                    nfds: (state.pollfds.len() / 8) as u64,
+                    end,
+                    ready: false,
+                    expired: false,
+                },
+            ),
+        ),
+        Pending::Suspended { saved } => Some(
+            WaitFor {
+                want: procs::Want::Nothing,
+                status: 0,
+                rusage: 0,
+                restart: false,
+                saved: Some(saved),
+                on: procs::On::Children,
+            },
+        ),
+        _ => None,
+    }
+}
+
+/// Has the running process, if it waits in the HAL and another may run,
+/// wait as a stored process, as [`yield_spec`] says.
+fn give_way(state: &mut KernelState, actions: &mut Vec<Action>)
+    requires
+        old(state).wf(),
+    ensures
+        final(state).wf(),
+        same_fs(*old(state), *final(state)),
+        final(state).tty() == old(state).tty(),
+        yield_spec(*old(state), *final(state), old(actions)@, final(actions)@),
+        final(state).pid() == old(state).pid() ==> final(state).cwd() == old(state).cwd()
+            && final(state).files() == old(state).files(),
+{
+    let w = match wait_of_exec(state) {
+        Some(w) => w,
+        None => {
+            return;
+        },
+    };
+    let waits = matches!(actions.last(), Some(Action::Block) | Some(Action::SleepUntil(_)));
+    if !waits || procs::first_runnable(state.procs.as_slice(), state.zombies.as_slice()).is_none() {
+        return;
+    }
+    let ghost acts = actions@;
+    let ghost a = *state;
+    actions.pop();
+    let mut more = block(state, Some(w));
+    let ghost r = more@;
+    actions.append(&mut more);
+    proof {
+        reveal(ids_ok);
+        assert(!procs::none_picked(a.procs(), a.zombies()));
+        let k = choose|k: int| #[trigger]
+            procs::picked(a.procs(), a.zombies(), k) && runs(*state, a.procs()[k])
+                && state.procs().len() == a.procs().len() && state.procs().drop_last()
+                == a.procs().remove(k) && state.procs().last().pid == a.pid()
+                && state.procs().last().wait == Some(w) && state.procs().last().memory == a.memory()
+                && state.next_pid() == a.next_pid() && r.len() >= 1 && r[0] == Action::Switch {
+                pid: a.procs()[k].pid,
+                save: true,
+            } && resumed(a.zombies(), a.procs()[k].pid, a.procs()[k].wait, *state, r.drop_first());
+        assert(state.pid() != a.pid());
+        let n = acts.len() as int - 1;
+        assert(actions@.take(n) =~= acts.drop_last());
+        assert(actions@.skip(n) =~= r);
+    }
 }
 
 /// [`next_caught`] from signal 1, computed.
@@ -6825,7 +7365,7 @@ fn stop_running(state: &mut KernelState, s: u64) -> (actions: Vec<Action>)
     let ppid = state.ppid;
     notify_parent(state, ppid, true);
     let ghost n = *state;
-    let k = match procs::first_runnable(state.procs.as_slice(), state.zombies.as_slice()) {
+    let k = match procs::pick(state.procs.as_slice(), state.zombies.as_slice()) {
         Some(k) => k,
         None => {
             let mut actions = Vec::new();
@@ -6871,7 +7411,7 @@ fn stop_running(state: &mut KernelState, s: u64) -> (actions: Vec<Action>)
         let np = notify(a.procs(), a.ppid(), true);
         assert(n.procs() == np && n.zombies() == a.zombies());
         assert(actions@.drop_first() =~= t);
-        assert(procs::chosen(np, a.zombies(), k as int));
+        assert(procs::picked(np, a.zombies(), k as int));
         assert(state.procs().drop_last() =~= np.remove(k as int));
         assert(stopped_to(a, *state, np, k as int, s));
     }
@@ -9791,13 +10331,16 @@ fn resume(state: &mut KernelState, wait: Option<WaitFor>) -> (actions: Vec<Actio
     requires
         old(state).wf(),
         old(state).pending() == Pending::Nothing,
-        wait matches Some(w) ==> procs::zombie_for(old(state).zombies(), old(state).pid(), w.want)
-            || next_caught(
+        wait matches Some(w) ==> (w.on is Children ==> procs::zombie_for(
+            old(state).zombies(),
+            old(state).pid(),
+            w.want,
+        ) || next_caught(
             old(state).signals(),
             old(state).blocked(),
             old(state).sigactions(),
             1,
-        ) is Some,
+        ) is Some),
     ensures
         final(state).wf(),
         same_fs(*old(state), *final(state)),
@@ -9805,9 +10348,78 @@ fn resume(state: &mut KernelState, wait: Option<WaitFor>) -> (actions: Vec<Actio
         same_running(*old(state), *final(state)),
         resumed(old(state).zombies(), old(state).pid(), wait, *final(state), actions@),
 {
-    match wait {
-        None => Vec::new(),
-        Some(w) => match procs::find_zombie(state.zombies.as_slice(), state.pid, w.want) {
+    let w = match wait {
+        None => {
+            return Vec::new();
+        },
+        Some(w) => w,
+    };
+    let c = next_caught_of(state.signals, state.blocked, &state.sigactions);
+    match w.on {
+        procs::On::Children => {},
+        procs::On::Console { ready, .. } => {
+            let mut actions = Vec::new();
+            let r = match c {
+                Some(s) => if !(ready && state.tty.has_line()) && state.sigactions[(s
+                    - 1) as usize].flags & SA_RESTART == 0 {
+                    Action::Return(-EINTR)
+                } else {
+                    Action::Restart
+                },
+                None => Action::Restart,
+            };
+            actions.push(r);
+            return actions;
+        },
+        procs::On::Sleep { deadline, expired } => {
+            let mut actions = Vec::new();
+            if expired {
+                actions.push(Action::Return(0));
+            } else if c.is_some() {
+                actions.push(Action::Return(-EINTR));
+            } else {
+                state.pending = Pending::Sleeping { deadline };
+                actions.push(Action::SleepUntil(deadline));
+            }
+            return actions;
+        },
+        procs::On::Poll { fds, nfds, end, ready, expired } => {
+            let mut actions = Vec::new();
+            if !(ready || expired) && c.is_some() {
+                actions.push(Action::Return(-EINTR));
+            } else if nfds == 0 && expired {
+                actions.push(
+                    Action::Return(
+                        if fds <= USER_LIMIT {
+                            0
+                        } else {
+                            -EFAULT
+                        },
+                    ),
+                );
+            } else if nfds == 0 {
+                state.pollfds = Vec::new();
+                state.pending = Pending::Polling { fds, end };
+                actions.push(
+                    match end {
+                        None => Action::Block,
+                        Some(d) => Action::SleepUntil(d),
+                    },
+                );
+            } else if !(nfds <= MAX_FDS as u64 && fds <= USER_LIMIT && 8 * nfds <= USER_LIMIT
+                - fds) {
+                actions.push(Action::Return(-EFAULT));
+            } else {
+                state.pending = Pending::PollAgain { fds, nfds, end, expired };
+                actions.push(
+                    Action::CopyFromUser { address: fds, len: 8 * nfds, to: Sink::Kernel },
+                );
+            }
+            return actions;
+        },
+    }
+    {
+        match procs::find_zombie(state.zombies.as_slice(), state.pid, w.want) {
             Some(j) => collect(state, j, w.status, w.rusage),
             None => {
                 let mut actions = Vec::new();
@@ -9821,7 +10433,7 @@ fn resume(state: &mut KernelState, wait: Option<WaitFor>) -> (actions: Vec<Actio
                 }
                 actions
             },
-        },
+        }
     }
 }
 
@@ -9967,7 +10579,7 @@ fn block(state: &mut KernelState, w: Option<WaitFor>) -> (actions: Vec<Action>)
             )) ==> final(state).ticks() == 0,
 {
     reveal(procs::caught);
-    let k = match procs::first_runnable(state.procs.as_slice(), state.zombies.as_slice()) {
+    let k = match procs::pick(state.procs.as_slice(), state.zombies.as_slice()) {
         Some(k) => k,
         None => {
             let mut actions = Vec::new();
@@ -9987,10 +10599,9 @@ fn block(state: &mut KernelState, w: Option<WaitFor>) -> (actions: Vec<Action>)
     proof {
         assert(actions@.drop_first() =~= r);
         assert(wait == p.wait && pid == p.pid);
-        assert(procs::chosen(a.procs(), a.zombies(), k as int));
-        assert(!(forall|j: int|
-            0 <= j < a.procs().len() ==> !procs::runnable(#[trigger] a.procs()[j], a.zombies())));
-        assert(procs::chosen(a.procs(), a.zombies(), k as int) && runs(*state, a.procs()[k as int])
+        assert(procs::picked(a.procs(), a.zombies(), k as int));
+        assert(!procs::none_picked(a.procs(), a.zombies()));
+        assert(procs::picked(a.procs(), a.zombies(), k as int) && runs(*state, a.procs()[k as int])
             && state.procs().len() == a.procs().len() && state.procs().drop_last()
             == a.procs().remove(k as int) && state.procs().last().pid == a.pid()
             && state.procs().last().wait == w && state.procs().last().memory == a.memory()
@@ -10039,7 +10650,10 @@ fn wait4(state: &mut KernelState, args: [u64; 6]) -> (actions: Vec<Action>)
         actions.push(Action::Return(0));
         return actions;
     }
-    block(state, Some(WaitFor { want, status, rusage, restart: true, saved: None }))
+    block(
+        state,
+        Some(WaitFor { want, status, rusage, restart: true, saved: None, on: procs::On::Children }),
+    )
 }
 
 /// The pending signals `signals` of a process that blocks `blocked`, with
@@ -10634,7 +11248,7 @@ fn exit_process(state: &mut KernelState, status: u16) -> (actions: Vec<Action>)
     }
     let mut zs = procs::adopt_zombies_of(state.zombies.as_slice(), state.pid);
     zs.push(Zombie { pid: state.pid, ppid: state.ppid, status, pgid: state.job.pgid });
-    let k = match procs::first_runnable(state.procs.as_slice(), zs.as_slice()) {
+    let k = match procs::pick(state.procs.as_slice(), zs.as_slice()) {
         Some(k) => k,
         None => {
             let mut actions = Vec::new();
@@ -10665,10 +11279,10 @@ fn exit_process(state: &mut KernelState, status: u16) -> (actions: Vec<Action>)
         assert(zs@ == zsa);
         assert(actions@.drop_first() =~= r);
         assert(rpa[k as int].pid == np[k as int].pid && rpa[k as int].wait == np[k as int].wait);
-        assert(procs::chosen(np, zsa, k as int));
-        assert(!(forall|j: int| 0 <= j < np.len() ==> !procs::runnable(#[trigger] np[j], zsa)));
+        assert(procs::picked(np, zsa, k as int));
+        assert(!procs::none_picked(np, zsa));
         assert(released(n) == released(a));
-        assert(procs::chosen(np, zsa, k as int) && runs(*state, rpa[k as int]) && state.procs()
+        assert(procs::picked(np, zsa, k as int) && runs(*state, rpa[k as int]) && state.procs()
             == rpa.remove(k as int) && state.next_pid() == a.next_pid() && state.ctty() == released(
             a,
         ) && actions@.len() >= 1 && actions@[0] == Action::Switch {
@@ -12002,8 +12616,23 @@ fn tick(state: &mut KernelState) -> (actions: Vec<Action>)
         final(state).tty() == old(state).tty(),
         tick_spec(*old(state), *final(state), actions@),
 {
-    if !matches!(state.pending, Pending::Nothing) {
-        return Vec::new();
+    match state.pending {
+        Pending::ConsoleRead { .. }
+        | Pending::Suspended { .. }
+        | Pending::Polling { end: None, .. } => {
+            let mut actions = Vec::new();
+            actions.push(Action::Block);
+            return actions;
+        },
+        Pending::Sleeping { deadline } | Pending::Polling { end: Some(deadline), .. } => {
+            let mut actions = Vec::new();
+            actions.push(Action::SleepUntil(deadline));
+            return actions;
+        },
+        Pending::Nothing => {},
+        _ => {
+            return Vec::new();
+        },
     }
     if state.ticks + 1 < QUANTUM {
         state.ticks += 1;
@@ -12038,7 +12667,7 @@ fn tick(state: &mut KernelState) -> (actions: Vec<Action>)
         // woke it collects none.
         assert forall|p: Proc| #[trigger] procs::runnable(p, zb) implies procs::runnable(p, za) by {
             if let Some(w) = a.procs()[k].wait {
-                if procs::zombie_for(za, a.procs()[k].pid, w.want) {
+                if w.on is Children && procs::zombie_for(za, a.procs()[k].pid, w.want) {
                     let j = choose|j: int| #[trigger]
                         procs::first_zombie(za, a.procs()[k].pid, w.want, j) && zb == za.remove(j)
                             && collected(
@@ -12049,7 +12678,7 @@ fn tick(state: &mut KernelState) -> (actions: Vec<Action>)
                             actions@.drop_first(),
                         );
                     if let Some(pw) = p.wait {
-                        if procs::zombie_for(zb, p.pid, pw.want) {
+                        if pw.on is Children && procs::zombie_for(zb, p.pid, pw.want) {
                             let l = choose|l: int|
                                 0 <= l < zb.len() && #[trigger] zb[l].ppid == p.pid
                                     && procs::selects(pw.want, zb[l].pid, zb[l].pgid);
@@ -12070,7 +12699,7 @@ fn tick(state: &mut KernelState) -> (actions: Vec<Action>)
                 za,
             ) implies procs::runnable(a.procs()[i], zb) by {
             if let Some(w) = a.procs()[k].wait {
-                if procs::zombie_for(za, a.procs()[k].pid, w.want) {
+                if w.on is Children && procs::zombie_for(za, a.procs()[k].pid, w.want) {
                     let j = choose|j: int| #[trigger]
                         procs::first_zombie(za, a.procs()[k].pid, w.want, j) && zb == za.remove(j)
                             && collected(
@@ -12081,7 +12710,7 @@ fn tick(state: &mut KernelState) -> (actions: Vec<Action>)
                             actions@.drop_first(),
                         );
                     if let Some(pw) = a.procs()[i].wait {
-                        if procs::zombie_for(za, a.procs()[i].pid, pw.want) {
+                        if pw.on is Children && procs::zombie_for(za, a.procs()[i].pid, pw.want) {
                             let l = choose|l: int|
                                 0 <= l < za.len() && #[trigger] za[l].ppid == a.procs()[i].pid
                                     && procs::selects(pw.want, za[l].pid, za[l].pgid);
@@ -13059,6 +13688,7 @@ fn offer_line(state: &mut KernelState, buf: u64, count: u64) -> (actions: Vec<Ac
         old(state).tty().lines().len() > 0,
         0 < count <= MAX_RW_COUNT,
     ensures
+        final(state).procs() == old(state).procs(),
         final(state).wf(),
         same_tree(*old(state), *final(state)),
         final(state).files() == old(state).files(),
@@ -13374,6 +14004,13 @@ fn typed(state: &mut KernelState, bytes: &[u8]) -> (r: (Vec<Action>, Vec<u64>))
             assert(actions@ =~= seq![actions@[0]]);
         }
     }
+    let ghost mid = *state;
+    hear_waits(state);
+    proof {
+        assert(state.tty() == mid.tty() && state.pending() == mid.pending() && state.pollfds()
+            == mid.pollfds() && state.files() == mid.files() && state.fs() == mid.fs()
+            && state.cwd() == mid.cwd() && state.initramfs_len() == mid.initramfs_len());
+    }
     (actions, raised)
 }
 
@@ -13471,6 +14108,7 @@ fn poll_finish(state: &mut KernelState, fds: u64) -> (actions: Vec<Action>)
         old(state).wf(),
         old(state).pollfds().len() == 0 || user_range(fds, old(state).pollfds().len() as u64),
     ensures
+        final(state).procs() == old(state).procs(),
         final(state).wf(),
         same_tree(*old(state), *final(state)),
         final(state).files() == old(state).files(),
@@ -13512,6 +14150,7 @@ fn poll_input(state: &mut KernelState, fds: u64, end: Option<u64>) -> (actions: 
         old(state).wf(),
         old(state).pending() == (Pending::Polling { fds, end }),
     ensures
+        final(state).procs() == old(state).procs(),
         final(state).wf(),
         same_tree(*old(state), *final(state)),
         final(state).files() == old(state).files(),
@@ -13534,6 +14173,41 @@ fn poll_input(state: &mut KernelState, fds: u64, end: Option<u64>) -> (actions: 
 
 /// Goes on with the `ppoll` in progress, its entries copied, as [`polled`]
 /// says.
+/// A `ppoll` of the entries the state keeps at `fds`, which waited while
+/// another process ran, as [`repolled`] says.
+fn poll_again(state: &mut KernelState, fds: u64, end: Option<u64>, expired: bool) -> (actions: Vec<
+    Action,
+>)
+    requires
+        old(state).wf(),
+        old(state).pollfds().len() == 0 || user_range(fds, old(state).pollfds().len() as u64),
+    ensures
+        final(state).wf(),
+        same_tree(*old(state), *final(state)),
+        final(state).files() == old(state).files(),
+        final(state).tty() == old(state).tty(),
+        repolled(old(state).pollfds(), *final(state), fds, end, expired, actions@),
+{
+    let (_, count) = poll_scan(&state.files, &state.fs, state.tty.has_line(), &state.pollfds);
+    if count > 0 || expired {
+        return poll_finish(state, fds);
+    }
+    let mut actions = Vec::new();
+    if next_caught_of(state.signals, state.blocked, &state.sigactions).is_some() {
+        state.pending = Pending::Nothing;
+        actions.push(Action::Return(-EINTR));
+        return actions;
+    }
+    state.pending = Pending::Polling { fds, end };
+    actions.push(
+        match end {
+            None => Action::Block,
+            Some(d) => Action::SleepUntil(d),
+        },
+    );
+    actions
+}
+
 fn poll_wait(state: &mut KernelState, fds: u64, timeout: Option<u64>) -> (actions: Vec<Action>)
     requires
         old(state).wf(),
@@ -14244,6 +14918,7 @@ fn suspend_mask(state: &mut KernelState, bytes: &[u8]) -> (actions: Vec<Action>)
                 rusage: 0,
                 restart: false,
                 saved: Some(old_mask),
+                on: procs::On::Children,
             },
         ),
     )
@@ -14506,6 +15181,28 @@ fn copied_in(state: &mut KernelState, bytes: &[u8]) -> (actions: Vec<Action>)
             _ => actions.push(Action::Return(-EINVAL)),
         }
         return actions;
+    }
+    if let Pending::PollAgain { fds, nfds, end, expired } = state.pending {
+        state.pending = Pending::Nothing;
+        let len = (8 * nfds) as usize;
+        if bytes.len() < len {
+            actions.push(Action::Return(-EFAULT));
+            return actions;
+        }
+        let mut copy = Vec::new();
+        let mut i: usize = 0;
+        while i < len
+            invariant
+                i <= len <= bytes@.len(),
+                copy@ == bytes@.take(i as int),
+            decreases len - i,
+        {
+            copy.push(bytes[i]);
+            i += 1;
+            assert(copy@ =~= bytes@.take(i as int));
+        }
+        state.pollfds = copy;
+        return poll_again(state, fds, end, expired);
     }
     if let Pending::PollFds { fds, nfds, timeout } = state.pending {
         state.pending = Pending::Nothing;
@@ -17113,8 +17810,349 @@ mod tests {
 
     /// Two ticks: a time slice.
     fn slice(state: &mut KernelState) -> Vec<Action> {
-        assert_eq!(step(state, Event::Tick), []);
-        step(state, Event::Tick)
+        assert_eq!(step(state, Event::Tick { monotonic: 0 }), []);
+        step(state, Event::Tick { monotonic: 0 })
+    }
+
+    /// A child of init that waits on `on`, with no child to collect.
+    fn waiting_child(state: &mut KernelState, on: procs::On) -> u32 {
+        let child = fork(state);
+        state.procs[0].wait = Some(WaitFor {
+            want: procs::Want::Nothing,
+            status: 0,
+            rusage: 0,
+            restart: false,
+            saved: None,
+            on,
+        });
+        child
+    }
+
+    #[test]
+    fn a_stored_wait_resumes_as_its_kind_says() {
+        let switch = |pid| Action::Switch { pid, save: true };
+        // A sleep whose end passed returns 0.
+        let mut state = state();
+        let child = waiting_child(
+            &mut state,
+            procs::On::Sleep {
+                deadline: 5,
+                expired: true,
+            },
+        );
+        assert_eq!(slice(&mut state), [switch(child), Action::Return(0)]);
+        // A read of the console that input woke runs again.
+        let mut state = super::tests::state();
+        let on = procs::On::Console {
+            buf: 0x2000,
+            count: 16,
+            ready: true,
+        };
+        let child = waiting_child(&mut state, on);
+        assert_eq!(slice(&mut state), [switch(child), Action::Restart]);
+        // Not woken, it does not run.
+        let mut state = super::tests::state();
+        let on = procs::On::Console {
+            buf: 0x2000,
+            count: 16,
+            ready: false,
+        };
+        waiting_child(&mut state, on);
+        assert_eq!(slice(&mut state), []);
+        // A caught signal without SA_RESTART interrupts it with EINTR; with
+        // SA_RESTART, it runs again.
+        for (flags, then) in [(0, Action::Return(-EINTR)), (SA_RESTART, Action::Restart)] {
+            let mut state = super::tests::state();
+            let child = waiting_child(&mut state, on);
+            state.procs[0].sigactions[(SIGUSR1 - 1) as usize] = SigAction {
+                handler: 0x40_1000,
+                flags,
+                restorer: 0x40_5678,
+                mask: 0,
+            };
+            state.procs[0].signals = 1 << (SIGUSR1 - 1);
+            let actions = slice(&mut state);
+            assert_eq!(actions[..2], [switch(child), then]);
+            assert!(matches!(actions[2], Action::Deliver { sig: SIGUSR1, .. }));
+        }
+        // A sleep a caught signal interrupts returns EINTR.
+        let mut state = super::tests::state();
+        let child = waiting_child(
+            &mut state,
+            procs::On::Sleep {
+                deadline: 5,
+                expired: false,
+            },
+        );
+        state.procs[0].sigactions[(SIGUSR1 - 1) as usize].handler = 0x40_1000;
+        state.procs[0].signals = 1 << (SIGUSR1 - 1);
+        assert_eq!(
+            slice(&mut state)[..2],
+            [switch(child), Action::Return(-EINTR)]
+        );
+        // A ppoll asks for its entries again; past its end, it is done,
+        // returning 0, its entry's events 0.
+        let mut state = super::tests::state();
+        let on = procs::On::Poll {
+            fds: 0x3000,
+            nfds: 1,
+            end: Some(5),
+            ready: false,
+            expired: true,
+        };
+        let child = waiting_child(&mut state, on);
+        assert_eq!(
+            slice(&mut state),
+            [
+                switch(child),
+                Action::CopyFromUser {
+                    address: 0x3000,
+                    len: 8,
+                    to: Sink::Kernel
+                }
+            ]
+        );
+        assert_eq!(
+            copied_in(&mut state, &[0, 0, 0, 0, 1, 0, 0, 0]),
+            [Action::CopyToUser {
+                address: 0x3006,
+                bytes: vec![0, 0]
+            }]
+        );
+        assert_eq!(
+            step(&mut state, Event::Copied { len: 2 }),
+            [Action::Return(0)]
+        );
+        // Woken by input with no line yet, it would wait on, until its end:
+        // init, which may run, runs, the ppoll waiting as before.
+        let mut state = super::tests::state();
+        let on = procs::On::Poll {
+            fds: 0x3000,
+            nfds: 1,
+            end: Some(5),
+            ready: true,
+            expired: false,
+        };
+        let child = waiting_child(&mut state, on);
+        slice(&mut state);
+        assert_eq!(
+            copied_in(&mut state, &[0, 0, 0, 0, 1, 0, 0, 0]),
+            [switch(1)]
+        );
+        let stored = state.procs.iter().find(|p| p.pid == child).unwrap();
+        assert_eq!(
+            stored.wait.unwrap().on,
+            procs::On::Poll {
+                fds: 0x3000,
+                nfds: 1,
+                end: Some(5),
+                ready: false,
+                expired: false
+            }
+        );
+    }
+
+    #[test]
+    fn input_and_the_time_wake_stored_waits() {
+        let switch = |pid| Action::Switch { pid, save: true };
+        let tick = |monotonic| Event::Tick { monotonic };
+        // A line typed, not part of one, wakes a read of the console, and a
+        // ppoll with entries, not one without.
+        let mut state = state();
+        let on = procs::On::Console {
+            buf: 0x2000,
+            count: 16,
+            ready: false,
+        };
+        let child = waiting_child(&mut state, on);
+        let poll = |nfds| procs::On::Poll {
+            fds: 0x3000,
+            nfds,
+            end: None,
+            ready: false,
+            expired: false,
+        };
+        let poller = fork(&mut state);
+        state.procs[1].wait = Some(WaitFor {
+            on: poll(1),
+            ..state.procs[0].wait.unwrap()
+        });
+        let idle = fork(&mut state);
+        state.procs[2].wait = Some(WaitFor {
+            on: poll(0),
+            ..state.procs[0].wait.unwrap()
+        });
+        type_in(&mut state, b"hi");
+        assert_eq!(state.procs[0].wait.unwrap().on, on);
+        type_in(&mut state, b"\r");
+        let woke = |state: &KernelState, k: usize| procs::woken_of(state.procs[k].wait.unwrap().on);
+        assert!(woke(&state, 0) && woke(&state, 1) && !woke(&state, 2));
+        assert_eq!(state.procs[2].pid, idle);
+        assert_eq!(state.procs[1].pid, poller);
+        assert_eq!(slice(&mut state), [switch(child), Action::Restart]);
+        // Ticks, with the time, expire a sleep once its end passes.
+        let mut state = super::tests::state();
+        let child = waiting_child(
+            &mut state,
+            procs::On::Sleep {
+                deadline: 100,
+                expired: false,
+            },
+        );
+        assert_eq!(step(&mut state, tick(99)), []);
+        assert_eq!(step(&mut state, tick(99)), []);
+        assert_eq!(step(&mut state, tick(100)), []);
+        assert_eq!(
+            step(&mut state, tick(101)),
+            [switch(child), Action::Return(0)]
+        );
+    }
+
+    #[test]
+    fn with_no_process_to_run_one_that_waits_on_the_time_waits_in_the_hal() {
+        // Init waits for its child, which sleeps: the child runs, to sleep
+        // on in the HAL, rather than the kernel halting.
+        let mut state = state();
+        let child = waiting_child(
+            &mut state,
+            procs::On::Sleep {
+                deadline: 100,
+                expired: false,
+            },
+        );
+        assert_eq!(
+            syscall(&mut state, SYS_WAIT4, [child as u64, 0, 0, 0, 0, 0]),
+            [
+                Action::Switch {
+                    pid: child,
+                    save: true
+                },
+                Action::SleepUntil(100)
+            ]
+        );
+        assert_eq!(state.pending, Pending::Sleeping { deadline: 100 });
+        // Once its sleep ends, it returns 0, and runs on.
+        let now = Event::Time {
+            monotonic: 100,
+            realtime: 0,
+        };
+        assert_eq!(step(&mut state, now), [Action::Return(0)]);
+    }
+
+    #[test]
+    fn a_waiting_process_gives_way_to_one_that_may_run() {
+        let switch = |pid| Action::Switch { pid, save: true };
+        let read = [0, 0x2000, 16, 0, 0, 0];
+        // Init reads the console with no line typed, while its child may
+        // run: the child runs; a line wakes init, which reads again.
+        let mut state = state();
+        let child = fork(&mut state);
+        assert_eq!(syscall(&mut state, SYS_READ, read), [switch(child)]);
+        let stored = state.procs.iter().find(|p| p.pid == 1).unwrap();
+        assert_eq!(
+            stored.wait.unwrap().on,
+            procs::On::Console {
+                buf: 0x2000,
+                count: 16,
+                ready: false
+            }
+        );
+        assert_eq!(
+            type_in(&mut state, b"x\r"),
+            [Action::Console(b"x\r\n".to_vec())]
+        );
+        assert_eq!(slice(&mut state), [switch(1), Action::Restart]);
+        // A tick while a process waits alone in the HAL: it waits on.
+        let mut state = super::tests::state();
+        assert_eq!(syscall(&mut state, SYS_READ, read), [Action::Block]);
+        assert_eq!(
+            step(&mut state, Event::Tick { monotonic: 7 }),
+            [Action::Block]
+        );
+        // Its child sleeps until 100: the tick that sees that time wakes it,
+        // and the reader gives way to it.
+        let mut state = super::tests::state();
+        let child = waiting_child(
+            &mut state,
+            procs::On::Sleep {
+                deadline: 100,
+                expired: false,
+            },
+        );
+        assert_eq!(syscall(&mut state, SYS_READ, read), [Action::Block]);
+        assert_eq!(
+            step(&mut state, Event::Tick { monotonic: 99 }),
+            [Action::Block]
+        );
+        assert_eq!(
+            step(&mut state, Event::Tick { monotonic: 100 }),
+            [switch(child), Action::Return(0)]
+        );
+    }
+
+    #[test]
+    fn a_handler_runs_before_its_process_sees_the_call_it_interrupted() {
+        let switch = |pid| Action::Switch { pid, save: true };
+        let usr1 = |state: &mut KernelState| {
+            state.procs[0].sigactions[(SIGUSR1 - 1) as usize] = SigAction {
+                handler: 0x40_1000,
+                flags: 0,
+                restorer: 0x40_5678,
+                mask: 0,
+            };
+        };
+        // Init signals its sleeping child, then reads the console with no
+        // line: it gives way to the child, whose handler runs before it
+        // sees its sleep return EINTR.
+        let mut state = state();
+        let child = waiting_child(
+            &mut state,
+            procs::On::Sleep {
+                deadline: 100,
+                expired: false,
+            },
+        );
+        usr1(&mut state);
+        syscall(&mut state, SYS_KILL, [child as u64, SIGUSR1, 0, 0, 0, 0]);
+        let actions = syscall(&mut state, SYS_READ, [0, 0x2000, 16, 0, 0, 0]);
+        assert_eq!(actions[..2], [switch(child), Action::Return(-EINTR)]);
+        assert!(
+            matches!(actions[2], Action::Deliver { sig: SIGUSR1, .. }),
+            "{actions:?}"
+        );
+        // A ppoll, and a read of the console, woken by a line another reader
+        // took, return EINTR for a caught signal, rather than wait on.
+        let mut state = super::tests::state();
+        let on = procs::On::Poll {
+            fds: 0x3000,
+            nfds: 1,
+            end: None,
+            ready: true,
+            expired: false,
+        };
+        let child = waiting_child(&mut state, on);
+        usr1(&mut state);
+        state.procs[0].signals = 1 << (SIGUSR1 - 1);
+        assert_eq!(slice(&mut state)[0], switch(child));
+        let actions = copied_in(&mut state, &[0, 0, 0, 0, 1, 0, 0, 0]);
+        assert_eq!(actions[0], Action::Return(-EINTR));
+        assert!(
+            matches!(actions[1], Action::Deliver { sig: SIGUSR1, .. }),
+            "{actions:?}"
+        );
+        let mut state = super::tests::state();
+        let on = procs::On::Console {
+            buf: 0x2000,
+            count: 16,
+            ready: true,
+        };
+        let child = waiting_child(&mut state, on);
+        usr1(&mut state);
+        state.procs[0].signals = 1 << (SIGUSR1 - 1);
+        assert_eq!(
+            slice(&mut state)[..2],
+            [switch(child), Action::Return(-EINTR)]
+        );
     }
 
     #[test]
@@ -17125,7 +18163,7 @@ mod tests {
         assert_eq!(state.ticks, 0);
         // A tick while a syscall waits on the HAL changes nothing.
         syscall(&mut state, SYS_RT_SIGACTION, [2, 0x1000, 0, 8, 0, 0]);
-        assert_eq!(step(&mut state, Event::Tick), []);
+        assert_eq!(step(&mut state, Event::Tick { monotonic: 0 }), []);
         assert_eq!(state.ticks, 0);
         assert!(matches!(state.pending, Pending::SigactionNew { .. }));
     }

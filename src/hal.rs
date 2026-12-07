@@ -265,7 +265,12 @@ pub fn interrupt(frame: &mut arch::TrapFrame) {
         arch::timer::next_tick();
         // A tick may resume a process whose wait4 completes as it does:
         // its return value goes to x0, as a syscall's does.
-        if let Some(value) = run(Event::Tick, Some(frame)) {
+        if let Some(value) = run(
+            Event::Tick {
+                monotonic: arch::timer::now(),
+            },
+            Some(frame),
+        ) {
             frame.x[0] = value;
         }
     }
@@ -321,11 +326,7 @@ fn carry_out(mut actions: Vec<Action>, mut frame: Option<&mut arch::TrapFrame>) 
                     });
                 },
                 Action::Console(bytes) => uart::send(&bytes),
-                Action::Block => {
-                    next = Some(Event::Input {
-                        bytes: wait_for_input(),
-                    })
-                },
+                Action::Block => next = Some(wait_for_input()),
                 Action::ReadClock => next = Some(time(kernel.epoch)),
                 Action::SleepUntil(deadline) => next = Some(sleep_until(deadline, kernel.epoch)),
                 Action::CopyFileToUser { address, at, len } => {
@@ -505,7 +506,12 @@ fn sleep_until(deadline: u64, epoch: u64) -> Event {
             arch::timer::disarm();
             return Event::Input { bytes };
         }
-        arch::timer::clear_tick();
+        if arch::timer::clear_tick() {
+            arch::timer::disarm();
+            return Event::Tick {
+                monotonic: arch::timer::now(),
+            };
+        }
         arch::gic::wait();
     }
 }
@@ -513,13 +519,18 @@ fn sleep_until(deadline: u64, epoch: u64) -> Event {
 /// Waits until bytes are typed, and returns them. The UART's interrupt wakes
 /// `wfi` though the kernel runs with IRQs masked; draining the UART lowers
 /// it again, so no acknowledgement is needed.
-fn wait_for_input() -> Vec<u8> {
+fn wait_for_input() -> Event {
     loop {
         let bytes = uart::take_input();
         if !bytes.is_empty() {
-            return bytes;
+            return Event::Input { bytes };
         }
-        arch::timer::clear_tick();
+        // A tick, with the time, which may let a process waiting for it run.
+        if arch::timer::clear_tick() {
+            return Event::Tick {
+                monotonic: arch::timer::now(),
+            };
+        }
         arch::gic::wait();
     }
 }
