@@ -3239,8 +3239,9 @@ pub open spec fn ttou_write(a: KernelState, fd: u64) -> bool {
 /// not use the console does, as Linux's `__tty_check_change`: signal `sig`
 /// goes to its process group, as `kill_pgrp` sends it, the caller too;
 /// then the call runs again, as `ERESTARTSYS`: once the caller continues,
-/// if it stops; once its handler returns, if its action has `SA_RESTART`;
-/// otherwise it returns `EINTR` before the handler runs.
+/// if it stops; once the first handler to run returns, if its action has
+/// `SA_RESTART`, or at once with none; otherwise it returns `EINTR` before
+/// the handler runs.
 #[verifier::opaque]
 pub open spec fn bg_spec(a: KernelState, b: KernelState, sig: u64, actions: Seq<Action>) -> bool {
     let init = a.pid() == INIT;
@@ -3275,11 +3276,14 @@ pub open spec fn bg_spec(a: KernelState, b: KernelState, sig: u64, actions: Seq<
                         == Pending::Nothing && stop_spec(e, b, s, actions.skip(n + 1))
             },
             None => {
+                // The handler that runs first decides, as Linux's
+                // `handle_signal` does: the lowest caught signal's.
                 &&& actions.skip(n) == seq![
-                    if a.sigactions()[sig - 1].flags & SA_RESTART != 0 {
-                        Action::Restart
-                    } else {
-                        Action::Return((-EINTR) as i64)
+                    match next_caught(rest, a.blocked(), a.sigactions(), 1) {
+                        Some(c) if a.sigactions()[c - 1].flags & SA_RESTART == 0 => Action::Return(
+                            (-EINTR) as i64,
+                        ),
+                        _ => Action::Restart,
                     },
                 ]
                 &&& b.signals() == rest && b.procs() == procs3 && b.zombies() == zombies3
@@ -6788,10 +6792,13 @@ fn bg_signal(state: &mut KernelState, sig: u64) -> (actions: Vec<Action>)
         }
         return actions;
     }
-    let r = if state.sigactions[(sig - 1) as usize].flags & SA_RESTART != 0 {
-        Action::Restart
-    } else {
-        Action::Return(-EINTR)
+    let r = match next_caught_of(rest, state.blocked, &state.sigactions) {
+        Some(c) => if state.sigactions[(c - 1) as usize].flags & SA_RESTART != 0 {
+            Action::Restart
+        } else {
+            Action::Return(-EINTR)
+        },
+        None => Action::Restart,
     };
     actions.push(r);
     proof {
