@@ -376,6 +376,13 @@ fn carry_out(mut actions: Vec<Action>, mut frame: Option<&mut arch::TrapFrame>) 
                     let len = arch::push_signal_frame(frame, sig, handler, restorer, mask, info);
                     next = Some(Event::Copied { len: len as u64 });
                 },
+                Action::Restart => {
+                    let frame = frame
+                        .as_deref_mut()
+                        .expect("only a syscall that waited runs again");
+                    // Back to the `svc` instruction, 4 bytes before.
+                    frame.elr -= 4;
+                },
                 Action::SigReturn => {
                     let frame = frame
                         .as_deref_mut()

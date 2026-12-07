@@ -577,9 +577,10 @@ fn a_trap_runs_when_its_signal_arrives() {
 
 #[test]
 #[ignore = "needs the kernel image; run `just kernel-boot-test`"]
-fn a_caught_signal_waits_for_a_waiting_process() {
+fn a_caught_signal_reaches_a_waiting_shell() {
     // The child signals the shell, which waits for it, so is not running:
-    // the signal stays pending until the wait ends, then the trap runs.
+    // the signal interrupts the wait, the shell's handler runs, and the
+    // shell waits again; it runs the trap once the child ends.
     let output = boot(
         r#"init=/bin/sh -c "trap 'echo got' USR1; /bin/sh -c 'kill -USR1 $PPID; echo sent'; echo done""#,
     );
@@ -587,4 +588,27 @@ fn a_caught_signal_waits_for_a_waiting_process() {
     let got = output.find("\ngot\n").expect(&output);
     let done = output.find("\ndone\n").expect(&output);
     assert!(sent < got && got < done, "{output}");
+}
+
+#[test]
+#[ignore = "needs the kernel image; run `just kernel-boot-test`"]
+fn wait_collects_a_background_job_a_signal_ended() {
+    // `wait` blocks every signal, then waits in rt_sigsuspend for its
+    // SIGCHLD handler: the busy child the shell sends SIGTERM ends, its
+    // parent gets SIGCHLD, and `wait` reports 143.
+    let output = boot(
+        r#"init=/bin/sh -c "/bin/sh -c 'while true; do :; done' & kill $!; wait $!; echo B$?""#,
+    );
+    assert!(output.contains("\nB143\n"), "{output}");
+    assert!(!output.contains("unimplemented syscall"), "{output}");
+}
+
+#[test]
+#[ignore = "needs the kernel image; run `just kernel-boot-test`"]
+fn a_sigchld_trap_runs_when_a_child_ends() {
+    let output = boot(r#"init=/bin/sh -c "trap 'echo reaped' CHLD; /bin/echo x; echo done""#);
+    let x = output.find("\nx\n").expect(&output);
+    let reaped = output.find("\nreaped\n").expect(&output);
+    let done = output.find("\ndone\n").expect(&output);
+    assert!(x < reaped && reaped < done, "{output}");
 }
