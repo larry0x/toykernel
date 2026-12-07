@@ -2132,11 +2132,160 @@ pub open spec fn console_read_spec(
     }
 }
 
+/// What typed `bytes` do: as [`typed_spec`] says; then, if they raise
+/// signals and the console is a session's controlling terminal, each goes
+/// to its foreground process group, as [`raised_spec`] says, as Linux's
+/// `isig` does.
+pub open spec fn input_spec(
+    a: KernelState,
+    b: KernelState,
+    bytes: Seq<u8>,
+    actions: Seq<Action>,
+) -> bool {
+    let sigs = tty::type_signals(a.tty().settings(), bytes);
+    match a.ctty() {
+        Some(c) if sigs.len() > 0 => exists|m: KernelState, acts: Seq<Action>| #[trigger]
+            typed_spec(a, m, bytes, acts) && raised_spec(m, b, c.pgrp, sigs, acts, actions),
+        _ => typed_spec(a, b, bytes, actions),
+    }
+}
+
+/// What signals `sigs`, one after another, from the kernel to process
+/// group `pgrp`, do to the processes not running, as [`kill_from`] says of
+/// each, from `procs`, `zombies`, parent `ppid`, `ctty`, and the running
+/// process's pending `signals`, after the IDs of `ended`.
+pub open spec fn group_from(
+    a: KernelState,
+    pgrp: u32,
+    sigs: Seq<u64>,
+    procs: Seq<Proc>,
+    zombies: Seq<Zombie>,
+    ppid: u32,
+    ctty: Option<Ctty>,
+    signals: u64,
+    ended: Seq<u32>,
+) -> (Seq<Proc>, Seq<Zombie>, u32, Option<Ctty>, u64, Seq<u32>)
+    decreases sigs.len(),
+{
+    if sigs.len() == 0 {
+        (procs, zombies, ppid, ctty, signals, ended)
+    } else {
+        let (procs2, zombies2, ppid2, ctty2, signals2, ended2) = group_from(
+            a,
+            pgrp,
+            sigs.drop_last(),
+            procs,
+            zombies,
+            ppid,
+            ctty,
+            signals,
+            ended,
+        );
+        kill_from(
+            a,
+            Who::Group(pgrp),
+            sigs.last(),
+            procs2,
+            zombies2,
+            ppid2,
+            ctty2,
+            signals2,
+            0,
+            ended2,
+        )
+    }
+}
+
+/// The pending signals `signals`, once each of `sigs`, one after another,
+/// is sent to a process that blocks `blocked`, with `actions`, init if
+/// `init`, as [`sent`] says.
+pub open spec fn sent_each(
+    signals: u64,
+    blocked: u64,
+    actions: Seq<SigAction>,
+    init: bool,
+    sigs: Seq<u64>,
+) -> u64
+    decreases sigs.len(),
+{
+    if sigs.len() == 0 {
+        signals
+    } else {
+        let sig = sigs.last();
+        sent(
+            sent_each(signals, blocked, actions, init, sigs.drop_last()),
+            discards(blocked, actions, init, sig),
+            sig,
+        )
+    }
+}
+
+/// What typed signals `sigs` do, once typing left `m` and actions `acts`:
+/// each goes to every process of group `pgrp`, the running one too, as
+/// `kill` sends it, with no right needed. The processes they end end first,
+/// each forgotten by the HAL. If the running process ends too, only the
+/// echo of `acts` stays, before its end; otherwise `acts` follow as they
+/// are.
+/// shortcut: with the running process writing a result to user memory, or
+/// waiting on anything but the console, a sleep, `ppoll`, or
+/// `rt_sigsuspend`, typed signals are lost; the HAL takes input only while
+/// a process runs or waits.
+pub open spec fn raised_spec(
+    m: KernelState,
+    b: KernelState,
+    pgrp: u32,
+    sigs: Seq<u64>,
+    acts: Seq<Action>,
+    actions: Seq<Action>,
+) -> bool {
+    if !sends_ok(m.pending()) {
+        b == m && actions == acts
+    } else {
+        let init = m.pid() == INIT;
+        let (procs3, zombies3, ppid3, ctty3, signals3, ended) = group_from(
+            m,
+            pgrp,
+            sigs,
+            m.procs(),
+            m.zombies(),
+            m.ppid(),
+            m.ctty(),
+            m.signals(),
+            Seq::empty(),
+        );
+        let signals = if m.job().pgid == pgrp {
+            sent_each(signals3, m.blocked(), m.sigactions(), init, sigs)
+        } else {
+            signals3
+        };
+        let reaps = ended.map_values(|pid: u32| Action::Reap(pid));
+        let n = reaps.len() as int;
+        let (rest, fatal) = delivery(signals, m.blocked(), m.sigactions(), init, 1);
+        &&& actions.len() >= n && actions.take(n) == reaps
+        &&& match fatal {
+            None => {
+                &&& actions.skip(n) == acts
+                &&& b.signals() == rest && b.procs() == procs3 && b.zombies() == zombies3
+                &&& b.ppid() == ppid3 && b.ctty() == ctty3 && but_signals(m, b)
+                &&& b.pending() == m.pending() && b.pollfds() == m.pollfds()
+            },
+            // The running process ends, by the signal.
+            Some(s) => {
+                &&& actions.len() > n && acts.len() >= 1 && actions[n] == acts[0]
+                &&& exists|e: KernelState| #[trigger]
+                    but_signals(m, e) && e.signals() == signals3 && e.procs() == procs3
+                        && e.zombies() == zombies3 && e.ppid() == ppid3 && e.ctty() == ctty3
+                        && exit_spec(e, b, s as u16, actions.skip(n + 1))
+            },
+        }
+    }
+}
+
 /// What typed `bytes` do: the terminal takes them, as
 /// [`tty::type_bytes`] says, and the console gets their echo. A `read` of
 /// the console waiting for a line then takes it, if one is complete;
 /// otherwise the process stays blocked. A sleep goes on.
-pub open spec fn input_spec(
+pub open spec fn typed_spec(
     a: KernelState,
     b: KernelState,
     bytes: Seq<u8>,
@@ -3054,6 +3203,33 @@ pub open spec fn may_signal(a: KernelState, uid: u32, euid: u32) -> bool {
     a.ids().1 == 0 || a.ids().1 == uid || a.ids().1 == euid || a.ids().0 == uid || a.ids().0 == euid
 }
 
+/// Whom a signal goes to: as `kill`'s `pid` argument says, from the running
+/// process, which needs the right to signal each; or a process group, from
+/// the kernel, which may signal any.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Who {
+    Kill(i32),
+    Group(u32),
+}
+
+/// Whether `who`, from the running process of `a`, selects a process with
+/// ID `pid` in process group `pgid`.
+pub open spec fn who_selects(a: KernelState, who: Who, pid: u32, pgid: u32) -> bool {
+    match who {
+        Who::Kill(target) => kill_selects(a, target, pid, pgid),
+        Who::Group(g) => pgid == g,
+    }
+}
+
+/// Whether `who`, from the running process of `a`, may signal a process with
+/// real and effective user IDs `uid` and `euid`.
+pub open spec fn who_allows(a: KernelState, who: Who, uid: u32, euid: u32) -> bool {
+    match who {
+        Who::Kill(_) => may_signal(a, uid, euid),
+        Who::Group(_) => true,
+    }
+}
+
 /// Whether `kill`'s `pid` argument `target`, from the running process of
 /// `a`, selects a process with ID `pid` in process group `pgid`: that one
 /// above 0; the caller's process group for 0; every process but init and
@@ -3577,7 +3753,7 @@ pub open spec fn kill_spec(
         // caller gets SIGCHLD for each child among them.
         let (procs3, zombies3, ppid3, ctty3, signals3, ended) = kill_from(
             a,
-            target,
+            Who::Kill(target),
             sig,
             a.procs(),
             a.zombies(),
@@ -4810,11 +4986,17 @@ pub open spec fn copied_in_spec(
     }
 }
 
+/// Whether typed `bytes` raise a signal, with `a`'s terminal settings,
+/// which may end the running process.
+pub open spec fn raises(a: KernelState, bytes: Seq<u8>) -> bool {
+    tty::type_signals(a.tty().settings(), bytes).len() > 0
+}
+
 /// Whether `event`, with `a` waiting on what it was, may change the
 /// descriptors.
 pub open spec fn changes_files(a: KernelState, event: Event) -> bool {
     match event {
-        Event::Input { .. } => false,
+        Event::Input { bytes } => raises(a, bytes@),
         Event::Time { .. } => false,
         Event::Tick => true,
         Event::Syscall { number, .. } => number == SYS_CLOSE || number == SYS_DUP || number
@@ -4859,6 +5041,7 @@ pub open spec fn changes_cwd(a: KernelState, event: Event) -> bool {
     ||| event matches Event::Syscall { number, .. } && switches(number)
     ||| event is Tick
     ||| event is Copied && a.pending() is Frame
+    ||| event matches Event::Input { bytes } && raises(a, bytes@)
 }
 
 /// What `event` does, before any handler runs.
@@ -5724,6 +5907,210 @@ fn signal_syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> (acti
     actions
 }
 
+/// [`who_selects`], computed.
+fn who_selects_of(state: &KernelState, who: Who, pid: u32, pgid: u32) -> (r: bool)
+    ensures
+        r == who_selects(*state, who, pid, pgid),
+{
+    match who {
+        Who::Kill(target) => kill_selects_of(state, target, pid, pgid),
+        Who::Group(g) => pgid == g,
+    }
+}
+
+/// [`who_allows`], computed.
+fn who_allows_of(state: &KernelState, who: Who, uid: u32, euid: u32) -> (r: bool)
+    ensures
+        r == who_allows(*state, who, uid, euid),
+{
+    match who {
+        Who::Kill(_) => may_signal_of(state, uid, euid),
+        Who::Group(_) => true,
+    }
+}
+
+/// Sends `sig` from the running process of `a`, as it was, to each process
+/// not running `who` selects and allows, as [`kill_from`] says, after those
+/// in `ended`: a process it ends ends, its ID appended to `ended`, and an
+/// [`Action::Reap`] for it to `actions`.
+fn send_to(
+    state: &mut KernelState,
+    Ghost(a): Ghost<KernelState>,
+    who: Who,
+    sig: u64,
+    ended: &mut Vec<u32>,
+    actions: &mut Vec<Action>,
+)
+    requires
+        old(state).wf(),
+        sends_ok(old(state).pending()),
+        sig <= NSIG,
+        old(state).pid() == a.pid() && old(state).job() == a.job() && old(state).ids() == a.ids()
+            && old(state).blocked() == a.blocked() && old(state).sigactions() == a.sigactions(),
+    ensures
+        final(state).wf(),
+        same_fs(*old(state), *final(state)),
+        final(state).tty() == old(state).tty(),
+        but_signals(*old(state), *final(state)),
+        final(state).pending() == old(state).pending(),
+        final(state).pollfds() == old(state).pollfds(),
+        kill_from(
+            a,
+            who,
+            sig,
+            old(state).procs(),
+            old(state).zombies(),
+            old(state).ppid(),
+            old(state).ctty(),
+            old(state).signals(),
+            0,
+            old(ended)@,
+        ) == (
+            final(state).procs(),
+            final(state).zombies(),
+            final(state).ppid(),
+            final(state).ctty(),
+            final(state).signals(),
+            final(ended)@,
+        ),
+        final(ended)@.len() >= old(ended)@.len(),
+        final(ended)@.take(old(ended)@.len() as int) == old(ended)@,
+        final(actions)@ == old(actions)@ + final(ended)@.skip(old(ended)@.len() as int).map_values(
+            |pid: u32| Action::Reap(pid),
+        ),
+{
+    let ghost s0 = *old(state);
+    let ghost e0 = ended@;
+    let ghost a0 = actions@;
+    let mut k: usize = 0;
+    proof {
+        assert(ended@.skip(e0.len() as int) =~= Seq::<u32>::empty());
+        assert(a0 + Seq::<u32>::empty().map_values(|pid: u32| Action::Reap(pid)) =~= a0);
+    }
+    while k < state.procs.len()
+        invariant
+            state.wf(),
+            state.pending() == s0.pending(),
+            state.pollfds() == s0.pollfds(),
+            sends_ok(state.pending()),
+            same_fs(s0, *state),
+            state.tty() == s0.tty(),
+            but_signals(s0, *state),
+            s0.pid() == a.pid() && s0.job() == a.job() && s0.ids() == a.ids() && s0.blocked()
+                == a.blocked() && s0.sigactions() == a.sigactions(),
+            sig <= NSIG,
+            k <= state.procs@.len(),
+            ended@.len() >= e0.len() && ended@.take(e0.len() as int) == e0,
+            kill_from(
+                a,
+                who,
+                sig,
+                s0.procs(),
+                s0.zombies(),
+                s0.ppid(),
+                s0.ctty(),
+                s0.signals(),
+                0,
+                e0,
+            ) == kill_from(
+                a,
+                who,
+                sig,
+                state.procs(),
+                state.zombies(),
+                state.ppid(),
+                state.ctty(),
+                state.signals(),
+                k as int,
+                ended@,
+            ),
+            actions@ == a0 + ended@.skip(e0.len() as int).map_values(|pid: u32| Action::Reap(pid)),
+        decreases state.procs@.len() - k,
+    {
+        let p = &state.procs[k];
+        if who_selects_of(state, who, p.pid, p.job.pgid) && who_allows_of(
+            state,
+            who,
+            p.uid,
+            p.euid,
+        ) {
+            let init = p.pid == INIT;
+            let pid = p.pid;
+            let drop = sig != 0 && discards_of(p.blocked, &p.sigactions, init, sig);
+            let sent = sent_of(p.signals, drop, sig);
+            let (rest, fatal) = delivery_of(sent, p.blocked, &p.sigactions, init);
+            match fatal {
+                None => {
+                    let ghost before = *state;
+                    let mut q = state.procs.remove(k);
+                    q.signals = rest;
+                    let ghost r = q;
+                    state.procs.insert(k, q);
+                    proof {
+                        assert(state.procs@ =~= before.procs@.update(k as int, r));
+                        lemma_table_reshape(
+                            before.pid,
+                            before.ppid,
+                            before.procs@,
+                            before.zombies@,
+                            before.next_pid,
+                            before.frames,
+                            before.memory,
+                            before.files,
+                            before.fs,
+                            before.kernel@,
+                            state.procs@,
+                        );
+                        lemma_delivery_settles(sent, r.blocked, r.sigactions@, init, 1);
+                        lemma_signals_update(
+                            before.signals,
+                            before.blocked,
+                            before.sigactions@,
+                            before.pid,
+                            before.procs@,
+                            k as int,
+                            r,
+                        );
+                        assert(r == Proc { signals: rest, ..before.procs@[k as int] });
+                    }
+                    k += 1;
+                },
+                Some(s) => {
+                    let ghost before_ended = ended@;
+                    reap(state, k, s as u16);
+                    ended.push(pid);
+                    actions.push(Action::Reap(pid));
+                    proof {
+                        assert(ended@.take(e0.len() as int) =~= e0);
+                        assert(ended@.skip(e0.len() as int) =~= before_ended.skip(
+                            e0.len() as int,
+                        ).push(pid));
+                        assert(actions@ =~= a0 + ended@.skip(e0.len() as int).map_values(
+                            |pid: u32| Action::Reap(pid),
+                        ));
+                    }
+                },
+            }
+        } else {
+            k += 1;
+        }
+    }
+    proof {
+        assert(kill_from(
+            a,
+            who,
+            sig,
+            state.procs(),
+            state.zombies(),
+            state.ppid(),
+            state.ctty(),
+            state.signals(),
+            k as int,
+            ended@,
+        ) == (state.procs(), state.zombies(), state.ppid(), state.ctty(), state.signals(), ended@));
+    }
+}
+
 /// `kill(target, sig)`, as [`kill_spec`] says.
 fn kill(state: &mut KernelState, target: i32, sig: u64) -> (actions: Vec<Action>)
     requires
@@ -5794,116 +6181,11 @@ fn kill(state: &mut KernelState, target: i32, sig: u64) -> (actions: Vec<Action>
         assert(but_signals(a, *state));
     }
     let mut ended: Vec<u32> = Vec::new();
-    let mut k: usize = 0;
-    while k < state.procs.len()
-        invariant
-            state.wf(),
-            state.pending() == Pending::Nothing,
-            same_fs(a, *state),
-            state.tty() == a.tty(),
-            but_signals(a, *state),
-            sig <= NSIG,
-            k <= state.procs@.len(),
-            kill_from(
-                a,
-                target,
-                sig,
-                a.procs(),
-                a.zombies(),
-                a.ppid(),
-                a.ctty(),
-                a.signals(),
-                0,
-                Seq::empty(),
-            ) == kill_from(
-                a,
-                target,
-                sig,
-                state.procs(),
-                state.zombies(),
-                state.ppid(),
-                state.ctty(),
-                state.signals(),
-                k as int,
-                ended@,
-            ),
-            actions@ == ended@.map_values(|pid: u32| Action::Reap(pid)),
-        decreases state.procs@.len() - k,
-    {
-        let p = &state.procs[k];
-        if kill_selects_of(state, target, p.pid, p.job.pgid) && may_signal_of(
-            state,
-            p.uid,
-            p.euid,
-        ) {
-            let init = p.pid == INIT;
-            let pid = p.pid;
-            let drop = sig != 0 && discards_of(p.blocked, &p.sigactions, init, sig);
-            let sent = sent_of(p.signals, drop, sig);
-            let (rest, fatal) = delivery_of(sent, p.blocked, &p.sigactions, init);
-            match fatal {
-                None => {
-                    let ghost before = *state;
-                    let mut q = state.procs.remove(k);
-                    q.signals = rest;
-                    let ghost r = q;
-                    state.procs.insert(k, q);
-                    proof {
-                        assert(state.procs@ =~= before.procs@.update(k as int, r));
-                        lemma_table_reshape(
-                            before.pid,
-                            before.ppid,
-                            before.procs@,
-                            before.zombies@,
-                            before.next_pid,
-                            before.frames,
-                            before.memory,
-                            before.files,
-                            before.fs,
-                            before.kernel@,
-                            state.procs@,
-                        );
-                        lemma_delivery_settles(sent, r.blocked, r.sigactions@, init, 1);
-                        lemma_signals_update(
-                            before.signals,
-                            before.blocked,
-                            before.sigactions@,
-                            before.pid,
-                            before.procs@,
-                            k as int,
-                            r,
-                        );
-                        assert(r == Proc { signals: rest, ..before.procs@[k as int] });
-                    }
-                    k += 1;
-                },
-                Some(s) => {
-                    let ghost before = *state;
-                    reap(state, k, s as u16);
-                    ended.push(pid);
-                    actions.push(Action::Reap(pid));
-                    proof {
-                        assert(actions@ =~= ended@.map_values(|pid: u32| Action::Reap(pid)));
-                    }
-                },
-            }
-        } else {
-            k += 1;
-        }
-    }
+    send_to(state, Ghost(a), Who::Kill(target), sig, &mut ended, &mut actions);
     proof {
-        assert(kill_from(
-            a,
-            target,
-            sig,
-            state.procs(),
-            state.zombies(),
-            state.ppid(),
-            state.ctty(),
-            state.signals(),
-            k as int,
-            ended@,
-        ) == (state.procs(), state.zombies(), state.ppid(), state.ctty(), state.signals(), ended@));
+        assert(ended@.skip(0) =~= ended@);
+        assert(Seq::<Action>::empty() + ended@.map_values(|pid: u32| Action::Reap(pid))
+            =~= ended@.map_values(|pid: u32| Action::Reap(pid)));
     }
     let mine = if me {
         let drop = sig != 0 && discards_of(
@@ -8485,6 +8767,7 @@ fn switch_to(state: &mut KernelState, k: usize, w: Option<WaitFor>) -> (r: (u32,
         same_fs(*old(state), *final(state)),
         final(state).tty() == old(state).tty(),
         switched(*old(state), *final(state), k as int, w),
+        final(state).pollfds() == old(state).pollfds(),
         r.0 == old(state).procs()[k as int].pid && r.1 == old(state).procs()[k as int].wait,
 {
     let ghost a = *state;
@@ -8749,6 +9032,7 @@ fn notify_parent(state: &mut KernelState, ppid: u32)
         same_fs(*old(state), *final(state)),
         final(state).tty() == old(state).tty(),
         told(*old(state), *final(state), ppid),
+        final(state).pollfds() == old(state).pollfds(),
 {
     let ghost a = *state;
     proof {
@@ -8835,6 +9119,14 @@ pub open spec fn torn_down(a: KernelState, b: KernelState, k: int, status: u16) 
     &&& b.pending() == Pending::Nothing && b.ticks() == 0
 }
 
+/// Whether the running process may have process ends happen around it in
+/// pending state `p`: in user code, or waiting on the console, a sleep,
+/// `ppoll`, or `rt_sigsuspend`, or writing a read's or `ppoll`'s results.
+pub open spec fn sends_ok(p: Pending) -> bool {
+    p is Nothing || p is ConsoleRead || p is ConsoleOut || p is Sleeping || p is Polling
+        || p is PollOut || p is Suspended
+}
+
 /// Whether `b` is `a` once process `k`, which is not running, ends with
 /// `status`: it becomes a zombie, its children go to init, the running
 /// process among them, its memory and descriptors go, and the console no
@@ -8873,8 +9165,8 @@ pub open spec fn fatal_of(p: Proc) -> Option<u64> {
     delivery(p.signals, p.blocked, p.sigactions@, p.pid == INIT, 1).1
 }
 
-/// What `kill(target, sig)` from the running process of `a` does, from
-/// process `k` on, to each process of `procs` it selects and may signal:
+/// What signal `sig`, from the running process of `a` to `who`, does, from
+/// process `k` on, to each process of `procs` `who` selects and allows:
 /// the signal is sent, as [`sent`] says, and delivered, as [`delivery`]
 /// says; a process it ends ends there, as [`reaped`] says, and the others
 /// keep what delivery leaves pending. Returns the processes, the zombies,
@@ -8882,7 +9174,7 @@ pub open spec fn fatal_of(p: Proc) -> Option<u64> {
 /// those ended, after `done`.
 pub open spec fn kill_from(
     a: KernelState,
-    target: i32,
+    who: Who,
     sig: u64,
     procs: Seq<Proc>,
     zombies: Seq<Zombie>,
@@ -8898,8 +9190,8 @@ pub open spec fn kill_from(
         (procs, zombies, ppid, ctty, signals, done)
     } else {
         let p = procs[k];
-        if !(kill_selects(a, target, p.pid, p.job.pgid) && may_signal(a, p.uid, p.euid)) {
-            kill_from(a, target, sig, procs, zombies, ppid, ctty, signals, k + 1, done)
+        if !(who_selects(a, who, p.pid, p.job.pgid) && who_allows(a, who, p.uid, p.euid)) {
+            kill_from(a, who, sig, procs, zombies, ppid, ctty, signals, k + 1, done)
         } else {
             let init = p.pid == INIT;
             let (rest, fatal) = delivery(
@@ -8912,7 +9204,7 @@ pub open spec fn kill_from(
             match fatal {
                 None => kill_from(
                     a,
-                    target,
+                    who,
                     sig,
                     procs.update(k, Proc { signals: rest, ..p }),
                     zombies,
@@ -8924,7 +9216,7 @@ pub open spec fn kill_from(
                 ),
                 Some(s) => kill_from(
                     a,
-                    target,
+                    who,
                     sig,
                     procs::adopt_procs(notify(procs, p.ppid).remove(k), p.pid),
                     procs::adopt_zombies(zombies, p.pid).push(
@@ -8981,15 +9273,17 @@ fn reap(state: &mut KernelState, k: usize, status: u16)
         old(state).wf(),
         k < old(state).procs().len(),
         old(state).procs()[k as int].pid != INIT,
-        old(state).pending() == Pending::Nothing,
+        sends_ok(old(state).pending()),
     ensures
         final(state).wf(),
         same_fs(*old(state), *final(state)),
         final(state).tty() == old(state).tty(),
+        final(state).pollfds() == old(state).pollfds(),
         reaped(*old(state), *final(state), k as int, status),
 {
     let ghost a = *state;
     let ticks = state.ticks;
+    let pending = state.pending;
     let ppid = state.procs[k].ppid;
     proof {
         reveal(parents_ok);
@@ -9002,6 +9296,7 @@ fn reap(state: &mut KernelState, k: usize, status: u16)
     let j = state.procs.len() - 1;
     let _ = teardown(state, j, status);
     state.ticks = ticks;
+    state.pending = pending;
     proof {
         let p = a.procs()[k as int];
         assert(n.procs()[k as int] == p);
@@ -9028,6 +9323,7 @@ fn teardown(state: &mut KernelState, k: usize, status: u16) -> (w: Option<WaitFo
         same_fs(*old(state), *final(state)),
         final(state).tty() == old(state).tty(),
         torn_down(*old(state), *final(state), k as int, status),
+        final(state).pollfds() == old(state).pollfds(),
         w == old(state).procs()[k as int].wait,
 {
     let zs = {
@@ -11606,19 +11902,191 @@ fn offer_line(state: &mut KernelState, buf: u64, count: u64) -> (actions: Vec<Ac
     actions
 }
 
-/// Takes typed `bytes`: echoes them, and completes a console `read`
-/// waiting for a line, once one is complete.
+/// Takes typed `bytes`, as [`input_spec`] says.
 fn input(state: &mut KernelState, bytes: &[u8]) -> (actions: Vec<Action>)
+    requires
+        old(state).wf(),
+    ensures
+        final(state).wf(),
+        same_fs(*old(state), *final(state)),
+        !raises(*old(state), bytes@) ==> final(state).cwd() == old(state).cwd()
+            && final(state).files() == old(state).files(),
+        input_spec(*old(state), *final(state), bytes@, actions@),
+{
+    let ctty = state.ctty;
+    let (mut actions, raised) = typed(state, bytes);
+    let ghost m = *state;
+    let ghost acts = actions@;
+    if raised.len() == 0 {
+        return actions;
+    }
+    let pgrp = match ctty {
+        Some(c) => c.pgrp,
+        None => {
+            return actions;
+        },
+    };
+    if !sends_ok_of(&state.pending) {
+        return actions;
+    }
+    // The stored processes of the group first.
+
+    let mut ended: Vec<u32> = Vec::new();
+    let mut reaps: Vec<Action> = Vec::new();
+    let mut i: usize = 0;
+    proof {
+        assert(raised@.take(0) =~= Seq::<u64>::empty());
+        assert(Seq::<u32>::empty().map_values(|pid: u32| Action::Reap(pid)) =~= Seq::<
+            Action,
+        >::empty());
+    }
+    while i < raised.len()
+        invariant
+            state.wf(),
+            i <= raised@.len(),
+            forall|j: int|
+                0 <= j < raised@.len() ==> raised@[j] == 2 || raised@[j] == 3 || raised@[j] == 20,
+            but_signals(m, *state),
+            same_fs(m, *state),
+            state.pending() == m.pending(),
+            state.pollfds() == m.pollfds(),
+            sends_ok(m.pending()),
+            group_from(
+                m,
+                pgrp,
+                raised@.take(i as int),
+                m.procs(),
+                m.zombies(),
+                m.ppid(),
+                m.ctty(),
+                m.signals(),
+                Seq::empty(),
+            ) == (
+                state.procs(),
+                state.zombies(),
+                state.ppid(),
+                state.ctty(),
+                state.signals(),
+                ended@,
+            ),
+            reaps@ == ended@.map_values(|pid: u32| Action::Reap(pid)),
+        decreases raised@.len() - i,
+    {
+        let ghost e0 = ended@;
+        let ghost r0 = reaps@;
+        send_to(state, Ghost(m), Who::Group(pgrp), raised[i], &mut ended, &mut reaps);
+        proof {
+            assert(raised@.take(i + 1).drop_last() =~= raised@.take(i as int));
+            assert(ended@ =~= e0 + ended@.skip(e0.len() as int));
+            assert(reaps@ =~= ended@.map_values(|pid: u32| Action::Reap(pid)));
+        }
+        i += 1;
+    }
+    proof {
+        assert(raised@.take(i as int) =~= raised@);
+    }
+    // Then the running process, if in the group.
+    let init = state.pid == INIT;
+    let mut mine = state.signals;
+    if state.job.pgid == pgrp {
+        let mut j: usize = 0;
+        proof {
+            assert(raised@.take(0) =~= Seq::<u64>::empty());
+        }
+        while j < raised.len()
+            invariant
+                j <= raised@.len(),
+                forall|k: int|
+                    0 <= k < raised@.len() ==> raised@[k] == 2 || raised@[k] == 3 || raised@[k]
+                        == 20,
+                mine == sent_each(
+                    state.signals(),
+                    state.blocked(),
+                    state.sigactions(),
+                    init,
+                    raised@.take(j as int),
+                ),
+            decreases raised@.len() - j,
+        {
+            let sig = raised[j];
+            let drop = discards_of(state.blocked, &state.sigactions, init, sig);
+            mine = sent_of(mine, drop, sig);
+            proof {
+                assert(raised@.take(j + 1).drop_last() =~= raised@.take(j as int));
+            }
+            j += 1;
+        }
+        proof {
+            assert(raised@.take(j as int) =~= raised@);
+        }
+    }
+    let (rest, fatal) = delivery_of(mine, state.blocked, &state.sigactions, init);
+    let ghost e = *state;
+    if let Some(s) = fatal {
+        // Only the echo stays, before the end.
+        let echo = actions.remove(0);
+        let mut exit = exit_process(state, s as u16);
+        let ghost x = exit@;
+        let ghost n = reaps@.len();
+        reaps.push(echo);
+        reaps.append(&mut exit);
+        proof {
+            assert(reaps@.take(n as int) =~= ended@.map_values(|pid: u32| Action::Reap(pid)));
+            assert(reaps@.skip(n as int + 1) =~= x);
+        }
+        return reaps;
+    }
+    state.signals = rest;
+    proof {
+        lemma_delivery_settles(mine, e.blocked, e.sigactions@, init, 1);
+        lemma_signals_running(
+            e.signals,
+            e.blocked,
+            e.sigactions@,
+            e.pid,
+            e.procs@,
+            rest,
+            e.blocked,
+            e.sigactions@,
+        );
+    }
+    let ghost n = reaps@.len();
+    reaps.append(&mut actions);
+    proof {
+        assert(reaps@.take(n as int) =~= ended@.map_values(|pid: u32| Action::Reap(pid)));
+        assert(reaps@.skip(n as int) =~= acts);
+    }
+    reaps
+}
+
+/// [`sends_ok`], computed.
+fn sends_ok_of(p: &Pending) -> (r: bool)
+    ensures
+        r == sends_ok(*p),
+{
+    matches!(
+        p,
+        Pending::Nothing | Pending::ConsoleRead { .. } | Pending::ConsoleOut { .. }
+            | Pending::Sleeping { .. } | Pending::Polling { .. } | Pending::PollOut { .. }
+            | Pending::Suspended { .. }
+    )
+}
+
+/// Takes typed `bytes`, as [`typed_spec`] says: echoes them, and completes
+/// a console `read` waiting for a line, once one is complete; returns the
+/// signals they raise, as [`tty::type_signals`] says.
+fn typed(state: &mut KernelState, bytes: &[u8]) -> (r: (Vec<Action>, Vec<u64>))
     requires
         old(state).wf(),
     ensures
         final(state).wf(),
         same_tree(*old(state), *final(state)),
         final(state).files() == old(state).files(),
-        input_spec(*old(state), *final(state), bytes@, actions@),
+        typed_spec(*old(state), *final(state), bytes@, r.0@),
+        r.1@ == tty::type_signals(old(state).tty().settings(), bytes@),
+        forall|i: int| 0 <= i < r.1@.len() ==> r.1@[i] == 2 || r.1@[i] == 3 || r.1@[i] == 20,
 {
     let (echo, raised) = state.tty.feed(bytes);
-    let _ = raised;
     let mut actions = Vec::new();
     actions.push(Action::Console(echo));
     if let Pending::ConsoleRead { buf, count } = state.pending {
@@ -11657,7 +12125,7 @@ fn input(state: &mut KernelState, bytes: &[u8]) -> (actions: Vec<Action>)
             assert(actions@ =~= seq![actions@[0]]);
         }
     }
-    actions
+    (actions, raised)
 }
 
 /// [`revents`], computed.
@@ -12467,6 +12935,7 @@ fn timespec_of(bytes: &[u8]) -> (r: Option<u64>)
 }
 
 /// `rt_sigsuspend`'s mask, in `bytes`, as [`copied_in_spec`] says.
+#[verifier::spinoff_prover]
 fn suspend_mask(state: &mut KernelState, bytes: &[u8]) -> (actions: Vec<Action>)
     requires
         old(state).wf(),
@@ -16240,6 +16709,105 @@ mod tests {
             syscall(&mut state, SYS_TKILL, [child, SIGKILL, 0, 0, 0, 0]),
             collected(SIGKILL as u16)
         );
+    }
+
+    const SIGINT: u64 = 2;
+
+    fn type_in(state: &mut KernelState, bytes: &[u8]) -> Vec<Action> {
+        step(
+            state,
+            Event::Input {
+                bytes: bytes.to_vec(),
+            },
+        )
+    }
+
+    /// The echo of Ctrl-C.
+    fn intr_echo() -> Action {
+        Action::Console(b"^C".to_vec())
+    }
+
+    #[test]
+    fn a_typed_interrupt_signals_the_foreground_group() {
+        let mut state = state();
+        let child = fork(&mut state);
+        let bit = 1u64 << (SIGINT - 1);
+        // No controlling terminal, or another group in the foreground: only
+        // the echo.
+        state.ctty = None;
+        assert_eq!(type_in(&mut state, &[3]), [intr_echo()]);
+        state.ctty = Some(Ctty { sid: 1, pgrp: 99 });
+        assert_eq!(type_in(&mut state, &[3]), [intr_echo()]);
+        assert_eq!((state.procs.len(), state.procs[0].signals), (1, 0));
+        // The group of both: the child blocks SIGINT, which stays pending;
+        // init discards it.
+        let g = state.job.pgid;
+        assert_eq!(state.procs[0].job.pgid, g);
+        state.ctty = Some(Ctty { sid: 1, pgrp: g });
+        state.procs[0].blocked = bit;
+        assert_eq!(type_in(&mut state, &[3]), [intr_echo()]);
+        assert_eq!((state.signals, state.procs[0].signals), (0, bit));
+        // Without ISIG, Ctrl-C is an ordinary byte.
+        state.procs[0].signals = 0;
+        let mut t = state.tty.get_termios();
+        t.lflag &= !tty::ISIG;
+        state.tty.set_termios(t);
+        assert_eq!(type_in(&mut state, &[3]), [intr_echo()]);
+        assert_eq!(state.procs[0].signals, 0);
+        t.lflag |= tty::ISIG;
+        state.tty.set_termios(t);
+        // Unblocked, it ends the child, which the HAL forgets; its status
+        // is the signal.
+        state.procs[0].blocked = 0;
+        assert_eq!(
+            type_in(&mut state, &[3]),
+            [Action::Reap(child), intr_echo()]
+        );
+        assert!(state.procs.is_empty());
+        assert!(
+            state
+                .zombies
+                .iter()
+                .any(|z| z.pid == child && z.ppid == 1 && z.status == 2)
+        );
+    }
+
+    #[test]
+    fn a_typed_interrupt_ends_the_running_process_in_the_foreground_group() {
+        let mut state = state();
+        // The child runs; its parent waits for it.
+        let child = run_child(&mut state);
+        assert_eq!(state.pid, child);
+        state.ctty = Some(Ctty {
+            sid: 1,
+            pgrp: state.job.pgid,
+        });
+        let mut ends = vec![intr_echo()];
+        ends.extend(collected(SIGINT as u16));
+        assert_eq!(type_in(&mut state, &[3]), ends);
+        assert_eq!(state.pid, 1);
+    }
+
+    #[test]
+    fn a_typed_interrupt_runs_the_running_process_s_handler() {
+        let mut state = state();
+        set_handler(&mut state, SIGINT, 0x40_1000);
+        state.ctty = Some(Ctty {
+            sid: 1,
+            pgrp: state.job.pgid,
+        });
+        // Init gets a signal it has a handler for.
+        assert!(matches!(
+            type_in(&mut state, &[3]).as_slice(),
+            [
+                Action::Console(_),
+                Action::Deliver {
+                    sig: SIGINT,
+                    handler: 0x40_1000,
+                    ..
+                }
+            ]
+        ));
     }
 
     #[test]

@@ -1391,6 +1391,7 @@ impl Tty {
                 bytes@,
             ),
             r.1@ == type_signals(old(self).settings(), bytes@),
+            forall|i: int| 0 <= i < r.1@.len() ==> r.1@[i] == 2 || r.1@[i] == 3 || r.1@[i] == 20,
             final(self).settings() == old(self).settings(),
             final(self).window() == old(self).window(),
             final(self).taken() == old(self).taken() + type_discards(
@@ -1415,6 +1416,9 @@ impl Tty {
                     bytes@.take(i as int),
                 ),
                 raised@ == type_signals(old(self).settings(), bytes@.take(i as int)),
+                forall|j: int|
+                    0 <= j < raised@.len() ==> raised@[j] == 2 || raised@[j] == 3 || raised@[j]
+                        == 20,
                 self.settings() == old(self).settings(),
                 self.window() == old(self).window(),
                 self.taken() == old(self).taken() + type_discards(
