@@ -64,13 +64,15 @@ pub fn next_tick() {
 
 /// If the tick fired, which raises its interrupt until the timer is set
 /// again, starts the next one: so that it does not keep waking `wfi`
-/// while the kernel waits with interrupts masked.
-pub fn clear_tick() {
+/// while the kernel waits with interrupts masked. Returns whether it fired.
+pub fn clear_tick() -> bool {
     let ctl: u64;
     // SAFETY: reading CNTP_CTL_EL0 has no side effects.
     unsafe { asm!("mrs {}, cntp_ctl_el0", out(reg) ctl, options(nomem, nostack)) };
     // ISTATUS: the timer's condition is met.
-    if ctl & 0b100 != 0 {
+    let fired = ctl & 0b100 != 0;
+    if fired {
         next_tick();
     }
+    fired
 }
