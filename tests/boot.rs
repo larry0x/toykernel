@@ -850,3 +850,24 @@ fn a_background_sleep_ends_while_the_shell_waits_at_its_prompt() {
         "{output:?}"
     );
 }
+
+#[test]
+#[ignore = "needs the kernel image; run `just kernel-boot-test`"]
+fn a_background_job_runs_while_the_shell_waits_at_its_prompt() {
+    // `cat`, in the background, runs while the shell waits for input at its
+    // prompt, as the shell gives way: it reads the console, which SIGTTIN
+    // stops it for, and at the next line the shell reports it stopped.
+    let (output, _) = boot_dialogue(
+        "",
+        &[
+            ("# ", b"cat &\r"),
+            ("# ", b"\r"),
+            ("[1]+  Stopped (tty input)", b"exit\r"),
+            ("You have stopped jobs.\n", b"exit\r"),
+        ],
+    );
+    assert!(
+        output.contains("toykernel: init exited with status"),
+        "{output:?}"
+    );
+}
