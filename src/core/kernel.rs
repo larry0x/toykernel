@@ -1716,6 +1716,55 @@ pub open spec fn same_but_procs(a: KernelState, b: KernelState) -> bool {
     &&& b.ticks() == a.ticks()
 }
 
+/// Whether `b` is `a` once its running process, stopped by signal `s`, no
+/// longer pending, gives way to process `k` of `np`: [`switched`]'s, with
+/// the stopped process last.
+pub open spec fn stopped_to(a: KernelState, b: KernelState, np: Seq<Proc>, k: int, s: u64) -> bool {
+    let o = b.procs().last();
+    &&& runs(b, np[k])
+    &&& b.procs().len() == np.len() && b.procs().drop_last() == np.remove(k)
+    &&& o.pid == a.pid() && o.ppid == a.ppid() && o.wait is None
+    &&& (o.uid, o.euid, o.gid, o.egid) == a.ids() && o.blocked == a.blocked()
+    &&& o.memory == a.memory() && o.cwd == a.cwd() && o.sigactions@ == a.sigactions()
+    &&& o.job == a.job() && o.signals == a.signals() & !sig_bit(s)
+    &&& o.stopped == Some(procs::Stop { sig: s, waited: false })
+    &&& forall|d: int| 0 <= d < MAX_FDS ==> #[trigger] o.fds.fd(d) == a.files().fd(d)
+    &&& b.next_pid() == a.next_pid() && b.ctty() == a.ctty()
+}
+
+/// What stopping the running process by signal `s` does, as Linux's
+/// `do_signal_stop`: its parent hears of it, as [`told`] says; then the
+/// first process that may run runs in its place, as [`stopped_to`] says,
+/// the stopped one saved; with none, the kernel halts.
+#[verifier::opaque]
+pub open spec fn stop_spec(a: KernelState, b: KernelState, s: u64, actions: Seq<Action>) -> bool {
+    let np = notify(a.procs(), a.ppid(), true);
+    if forall|k: int| 0 <= k < np.len() ==> !procs::runnable(#[trigger] np[k], a.zombies()) {
+        actions == seq![Action::Halt] && b.procs() == np && b.pid() == a.pid()
+    } else {
+        exists|k: int| #[trigger]
+            procs::chosen(np, a.zombies(), k) && stopped_to(a, b, np, k, s) && actions.len() >= 1
+                && actions[0] == Action::Switch { pid: np[k].pid, save: true } && resumed(
+                a.zombies(),
+                np[k].pid,
+                np[k].wait,
+                b,
+                actions.drop_first(),
+            )
+    }
+}
+
+/// Whether the running process, in pending state `p`, may stop: in user
+/// code, or waiting on the console, a sleep, or `ppoll`, each of which runs
+/// again once it continues, as Linux's `ERESTARTSYS`, `ERESTARTNOHAND`,
+/// and `ERESTART_RESTARTBLOCK` without a handler.
+/// shortcut: a process alone in `rt_sigsuspend` does not stop, its stop
+/// signal pending; a sleep starts over, where Linux's goes on for the time
+/// left.
+pub open spec fn stoppable(p: Pending) -> bool {
+    p is Nothing || p is ConsoleRead || p is Sleeping || p is Polling
+}
+
 /// What `wait4` reports for stopped process `p`, as a zombie: its status
 /// `(sig << 8) | 0x7f`, for the signal that stopped it, as Linux's
 /// `wait_task_stopped` reports it.
@@ -2315,10 +2364,11 @@ pub open spec fn raised_spec(
         &&& actions.len() >= n && actions.take(n) == reaps
         &&& match fatal {
             None => {
-                &&& b.signals() == rest && b.procs() == procs3 && b.zombies() == zombies3
-                &&& b.ppid() == ppid3 && b.ctty() == ctty3 && but_signals(m, b)
-                &&& b.pollfds() == m.pollfds()
-                &&& match next_caught(rest, m.blocked(), m.sigactions(), 1) {
+                // The running process goes on.
+                let goes_on = b.signals() == rest && b.procs() == procs3 && b.zombies() == zombies3
+                    && b.ppid() == ppid3 && b.ctty() == ctty3 && but_signals(m, b) && b.pollfds()
+                    == m.pollfds();
+                match next_caught(rest, m.blocked(), m.sigactions(), 1) {
                     Some(s) if interruptible(m.pending()) => {
                         // A caught signal interrupts the wait, as Linux's
                         // ERESTARTSYS for a read, which runs again once the
@@ -2335,12 +2385,34 @@ pub open spec fn raised_spec(
                                 Action::Return((-EINTR) as i64)
                             },
                         ]
-                        &&& b.pending() == Pending::Nothing
+                        &&& goes_on && b.pending() == Pending::Nothing
                         &&& m.pending() matches Pending::Suspended { saved } ==> b.saved() == Some(
                             saved,
                         )
                     },
-                    _ => actions.skip(n) == acts && b.pending() == m.pending(),
+                    _ => match stop_of(rest, m.blocked(), m.sigactions(), init) {
+                        // Otherwise a stop signal stops it, its wait run
+                        // again once it continues.
+                        Some(s) if stoppable(m.pending()) => {
+                            let k = if m.pending() is Nothing {
+                                n + 1
+                            } else {
+                                n + 2
+                            };
+                            &&& acts.len() >= 1 && actions.len() >= k && actions[n] == acts[0]
+                            &&& !(m.pending() is Nothing) ==> actions[n + 1] == Action::Restart
+                            &&& exists|e: KernelState| #[trigger]
+                                but_signals(m, e) && e.signals() == rest && e.procs() == procs3
+                                    && e.zombies() == zombies3 && e.ppid() == ppid3 && e.ctty()
+                                    == ctty3 && e.pending() == Pending::Nothing && stop_spec(
+                                    e,
+                                    b,
+                                    s,
+                                    actions.skip(k),
+                                )
+                        },
+                        _ => goes_on && actions.skip(n) == acts && b.pending() == m.pending(),
+                    },
                 }
             },
             // The running process ends, by the signal.
@@ -3916,10 +3988,26 @@ pub open spec fn kill_spec(
         &&& actions.len() >= reaps.len() && actions.take(reaps.len() as int) == reaps
         &&& match fatal {
             None => {
-                &&& actions.skip(reaps.len() as int) == seq![Action::Return(0)]
-                &&& b.signals() == rest && b.procs() == procs3 && b.zombies() == zombies3
-                &&& b.ppid() == ppid3 && b.ctty() == ctty3 && but_signals(a, b)
-                &&& b.pending() == Pending::Nothing
+                let n = reaps.len() as int;
+                &&& actions.len() > n && actions[n] == Action::Return(0)
+                &&& match stop_of(rest, a.blocked(), a.sigactions(), a.pid() == INIT) {
+                    None => {
+                        &&& actions.len() == n + 1
+                        &&& b.signals() == rest && b.procs() == procs3 && b.zombies() == zombies3
+                        &&& b.ppid() == ppid3 && b.ctty() == ctty3 && but_signals(a, b)
+                        &&& b.pending() == Pending::Nothing
+                    },
+                    // The caller stops, by the signal, once its call returns.
+                    Some(s) => exists|e: KernelState| #[trigger]
+                        but_signals(a, e) && e.signals() == rest && e.procs() == procs3
+                            && e.zombies() == zombies3 && e.ppid() == ppid3 && e.ctty() == ctty3
+                            && e.pending() == Pending::Nothing && stop_spec(
+                            e,
+                            b,
+                            s,
+                            actions.skip(n + 1),
+                        ),
+                }
             },
             // The caller ends, by the signal.
             Some(s) => exists|m: KernelState| #[trigger]
@@ -6339,6 +6427,93 @@ fn send_to(
     }
 }
 
+/// Stops the running process by signal `s`, as [`stop_spec`] says.
+fn stop_running(state: &mut KernelState, s: u64) -> (actions: Vec<Action>)
+    requires
+        old(state).wf(),
+        old(state).pid() != INIT,
+        1 <= s <= NSIG,
+    ensures
+        final(state).wf(),
+        same_fs(*old(state), *final(state)),
+        final(state).tty() == old(state).tty(),
+        stop_spec(*old(state), *final(state), s, actions@),
+{
+    reveal(stop_spec);
+    reveal(procs::caught);
+    let ghost a = *state;
+    proof {
+        reveal(parents_ok);
+        reveal(signals_ok);
+        lemma_settled_clear(a.signals, a.blocked, a.sigactions@, a.pid == INIT, s);
+        lemma_signals_running(
+            a.signals,
+            a.blocked,
+            a.sigactions@,
+            a.pid,
+            a.procs@,
+            a.signals & !sig_bit(s),
+            a.blocked,
+            a.sigactions@,
+        );
+    }
+    state.signals &= !(1u64 << (s - 1));
+    let ppid = state.ppid;
+    notify_parent(state, ppid, true);
+    let ghost n = *state;
+    let k = match procs::first_runnable(state.procs.as_slice(), state.zombies.as_slice()) {
+        Some(k) => k,
+        None => {
+            let mut actions = Vec::new();
+            actions.push(Action::Halt);
+            proof {
+                assert(actions@ =~= seq![Action::Halt]);
+            }
+            return actions;
+        },
+    };
+    let pid = state.procs[k].pid;
+    let (_, wait) = switch_to(state, k, None);
+    let ghost m = *state;
+    let j = state.procs.len() - 1;
+    let mut o = state.procs.remove(j);
+    o.stopped = Some(procs::Stop { sig: s, waited: false });
+    let ghost r = o;
+    state.procs.push(o);
+    proof {
+        assert(state.procs@ =~= m.procs@.update(j as int, r));
+        lemma_table_reshape(
+            m.pid,
+            m.ppid,
+            m.procs@,
+            m.zombies@,
+            m.next_pid,
+            m.frames,
+            m.memory,
+            m.files,
+            m.fs,
+            m.kernel@,
+            state.procs@,
+        );
+        reveal(signals_ok);
+        lemma_signals_update(m.signals, m.blocked, m.sigactions@, m.pid, m.procs@, j as int, r);
+    }
+    let mut actions = Vec::new();
+    actions.push(Action::Switch { pid, save: true });
+    let mut rest = resume(state, wait);
+    let ghost t = rest@;
+    actions.append(&mut rest);
+    proof {
+        let np = notify(a.procs(), a.ppid(), true);
+        assert(n.procs() == np && n.zombies() == a.zombies());
+        assert(actions@.drop_first() =~= t);
+        assert(procs::chosen(np, a.zombies(), k as int));
+        assert(state.procs().drop_last() =~= np.remove(k as int));
+        assert(stopped_to(a, *state, np, k as int, s));
+    }
+    actions
+}
+
 /// `kill(target, sig)`, as [`kill_spec`] says.
 fn kill(state: &mut KernelState, target: i32, sig: u64) -> (actions: Vec<Action>)
     requires
@@ -6460,7 +6635,19 @@ fn kill(state: &mut KernelState, target: i32, sig: u64) -> (actions: Vec<Action>
     actions.push(Action::Return(0));
     proof {
         assert(actions@.take(head.len() as int) =~= head);
-        assert(actions@.skip(head.len() as int) =~= seq![Action::Return(0)]);
+    }
+    if let Some(s) = stop_of_exec(rest, state.blocked, &state.sigactions, state.pid == INIT) {
+        let ghost e = *state;
+        let mut tail = stop_running(state, s);
+        let ghost t = tail@;
+        let ghost h = actions@;
+        actions.append(&mut tail);
+        proof {
+            assert(actions@.take(head.len() as int) =~= head);
+            assert(actions@.skip(h.len() as int) =~= t);
+            assert(but_signals(a, e));
+        }
+        return actions;
     }
     actions
 }
@@ -12440,6 +12627,48 @@ fn input(state: &mut KernelState, bytes: &[u8]) -> (actions: Vec<Action>)
             return reaps;
         }
     }
+    if let Some(s) = stop_of_exec(rest, state.blocked, &state.sigactions, init) {
+        let restart = match state.pending {
+            Pending::Nothing => Some(false),
+            Pending::ConsoleRead { .. }
+            | Pending::Sleeping { .. }
+            | Pending::Polling { .. } => Some(true),
+            _ => None,
+        };
+        if let Some(restart) = restart {
+            state.pending = Pending::Nothing;
+            let echo = actions.remove(0);
+            reaps.push(echo);
+            if restart {
+                reaps.push(Action::Restart);
+            }
+            let ghost e = *state;
+            let ghost h = reaps@;
+            let mut tail = stop_running(state, s);
+            let ghost t = tail@;
+            reaps.append(&mut tail);
+            proof {
+                assert(reaps@.take(n as int) =~= ended@.map_values(|pid: u32| Action::Reap(pid)));
+                assert(reaps@.skip(h.len() as int) =~= t);
+                assert(but_signals(m, e));
+                let k = if m.pending() is Nothing {
+                    n + 1
+                } else {
+                    n + 2
+                };
+                assert(h.len() == k);
+                assert(reaps@[n as int] == acts[0]);
+                assert(!(m.pending() is Nothing) ==> reaps@[n as int + 1] == Action::Restart);
+                assert(stoppable(m.pending()));
+                assert(next_caught(rest, m.blocked(), m.sigactions(), 1) is Some ==> !interruptible(
+                    m.pending(),
+                ));
+                assert(stop_of(rest, m.blocked(), m.sigactions(), init) == Some(s));
+                assert(stop_spec(e, *state, s, reaps@.skip(k as int)));
+            }
+            return reaps;
+        }
+    }
     reaps.append(&mut actions);
     proof {
         assert(reaps@.take(n as int) =~= ended@.map_values(|pid: u32| Action::Reap(pid)));
@@ -17208,6 +17437,128 @@ mod tests {
             syscall(&mut state, SYS_WAIT4, [WAIT_ANY, 0, WUNTRACED, 0, 0, 0]),
             [Action::Return(child as i64)]
         );
+    }
+
+    /// Forks a child, and runs it while its parent, which catches SIGCHLD
+    /// with SA_RESTART, waits for it with WUNTRACED; returns its ID.
+    fn run_stoppable_child(state: &mut KernelState) -> u32 {
+        set_action(state, SIGCHLD, 0x40_1234, SA_RESTART, 0);
+        let child = fork(state);
+        assert_eq!(
+            syscall(state, SYS_WAIT4, [child as u64, 0x7f00, WUNTRACED, 0, 0, 0]),
+            [Action::Switch {
+                pid: child,
+                save: true
+            }]
+        );
+        child
+    }
+
+    /// What the parent of [`run_stoppable_child`] does once its child stops:
+    /// it runs, its wait4 runs again after its SIGCHLD handler.
+    fn parent_told() -> [Action; 3] {
+        [
+            Action::Switch { pid: 1, save: true },
+            Action::Restart,
+            Action::Deliver {
+                sig: SIGCHLD,
+                handler: 0x40_1234,
+                restorer: 0x40_5678,
+                mask: 0,
+                info: false,
+            },
+        ]
+    }
+
+    #[test]
+    fn a_process_that_signals_itself_to_stop_stops_once_its_call_returns() {
+        let mut state = state();
+        let child = run_stoppable_child(&mut state);
+        let mut stops = vec![Action::Return(0)];
+        stops.extend(parent_told());
+        assert_eq!(
+            syscall(&mut state, SYS_KILL, [child as u64, SIGTSTP, 0, 0, 0, 0]),
+            stops
+        );
+        assert_eq!(state.pid, 1);
+        assert_eq!(
+            (
+                state.procs[0].pid,
+                state.procs[0].stopped,
+                state.procs[0].signals
+            ),
+            (
+                child,
+                Some(procs::Stop {
+                    sig: SIGTSTP,
+                    waited: false
+                }),
+                0
+            )
+        );
+        // The wait, run again, reports it.
+        step(&mut state, Event::Copied { len: SIGFRAME_SIZE });
+        assert_eq!(
+            syscall(&mut state, SYS_WAIT4, [child as u64, 0, WUNTRACED, 0, 0, 0]),
+            [Action::Return(child as i64)]
+        );
+    }
+
+    #[test]
+    fn a_typed_suspend_stops_the_running_process_its_wait_run_again_later() {
+        let mut state = state();
+        let child = run_stoppable_child(&mut state);
+        state.ctty = Some(Ctty {
+            sid: 1,
+            pgrp: state.job.pgid,
+        });
+        // The child sleeps.
+        syscall(&mut state, SYS_NANOSLEEP, [0x9000, 0, 0, 0, 0, 0]);
+        step(
+            &mut state,
+            Event::CopiedIn {
+                bytes: timespec(100, 0),
+            },
+        );
+        let now = Event::Time {
+            monotonic: 0,
+            realtime: 0,
+        };
+        assert_eq!(
+            step(&mut state, now),
+            [Action::SleepUntil(100 * NSEC_PER_SEC)]
+        );
+        // Ctrl-Z stops it, its sleep run again once it continues; init
+        // discards SIGTSTP.
+        let mut stops = vec![Action::Console(b"^Z".to_vec()), Action::Restart];
+        stops.extend(parent_told());
+        assert_eq!(type_in(&mut state, &[0x1a]), stops);
+        assert_eq!(state.pid, 1);
+        assert_eq!(state.procs[0].pid, child);
+        assert_eq!(state.signals, 0);
+        assert_eq!(
+            state.procs[0].stopped,
+            Some(procs::Stop {
+                sig: SIGTSTP,
+                waited: false
+            })
+        );
+    }
+
+    #[test]
+    fn a_process_alone_in_rt_sigsuspend_keeps_a_typed_stop_signal_pending() {
+        let mut state = state();
+        run_child(&mut state);
+        state.ctty = Some(Ctty {
+            sid: 1,
+            pgrp: state.job.pgid,
+        });
+        assert_eq!(sigsuspend(&mut state, 0), [Action::Block]);
+        assert_eq!(
+            type_in(&mut state, &[0x1a]),
+            [Action::Console(b"^Z".to_vec()), Action::Block]
+        );
+        assert_eq!(state.signals, 1 << (SIGTSTP - 1));
     }
 
     #[test]
