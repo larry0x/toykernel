@@ -81,10 +81,13 @@ pub const SYS_EXECVE: u64 = 221;
 /// The signal a child's exit sends its parent.
 pub const SIGCHLD: u64 = 17;
 
-/// `wait4`'s options: `WNOHANG`, and those the kernel accepts and ignores, as
-/// no process stops: `WUNTRACED`, `WCONTINUED`, `__WNOTHREAD`, `__WCLONE`,
-/// and `__WALL`.
+/// `wait4`'s options: `WNOHANG`, `WUNTRACED`, and those the kernel accepts
+/// and ignores: `WCONTINUED`, `__WNOTHREAD`, `__WCLONE`, and `__WALL`.
+/// shortcut: `WCONTINUED` reports nothing; step 7d2b reports a child that
+/// continues.
 pub const WNOHANG: u64 = 1;
+
+pub const WUNTRACED: u64 = 2;
 
 pub const WAIT_OPTIONS: u64 = 0xe000_000b;
 
@@ -1647,8 +1650,14 @@ pub open spec fn exit_spec(
 }
 
 /// `wait4(pid, status, options, rusage)`: collects the first zombie child
-/// `pid` selects; `ECHILD` with no such child; 0 with `WNOHANG`; otherwise
-/// the process blocks, and the first process that may run runs.
+/// `pid` selects; otherwise, with `WUNTRACED`, reports the first stopped
+/// child it selects that no `wait4` reported, as Linux's
+/// `wait_task_stopped`; `ECHILD` with no such child; 0 with `WNOHANG`;
+/// otherwise the process blocks, and the first process that may run runs.
+/// shortcut: zombies come before stopped children, where Linux looks at
+/// each child in turn; a blocked wait does not wake for a child that stops,
+/// where Linux's does: the `SIGCHLD` of the stop interrupts it, if caught,
+/// and it finds the child once it runs again.
 #[verifier::opaque]
 pub open spec fn wait4_spec(
     a: KernelState,
@@ -1671,6 +1680,18 @@ pub open spec fn wait4_spec(
                 b.pending(),
                 actions,
             ) && gone(b, a.zombies()[j].pid)
+    } else if options & WUNTRACED != 0 && procs::stop_for(a.procs(), a.pid(), want) {
+        exists|k: int| #[trigger]
+            procs::first_stop(a.procs(), a.pid(), want, k) && b.procs() == a.procs().update(
+                k,
+                procs::reported(a.procs()[k]),
+            ) && b.zombies() == a.zombies() && same_but_procs(a, b) && collected(
+                stop_report(a.procs()[k]),
+                status,
+                rusage,
+                b.pending(),
+                actions,
+            )
     } else if !procs::proc_for(a.procs(), a.pid(), want) {
         actions == seq![Action::Return((-ECHILD) as i64)] && b == a
     } else if options & WNOHANG != 0 {
@@ -1682,6 +1703,28 @@ pub open spec fn wait4_spec(
             Some(WaitFor { want, status, rusage, restart: true, saved: None }),
             actions,
         )
+    }
+}
+
+/// Whether `b` has `a`'s running process, and its other state, but for the
+/// processes not running.
+pub open spec fn same_but_procs(a: KernelState, b: KernelState) -> bool {
+    &&& b.ids() == a.ids() && b.blocked() == a.blocked() && b.memory() == a.memory()
+    &&& b.files() == a.files() && b.cwd() == a.cwd() && b.pid() == a.pid()
+    &&& b.ppid() == a.ppid() && b.next_pid() == a.next_pid() && b.sigactions() == a.sigactions()
+    &&& b.job() == a.job() && b.ctty() == a.ctty() && b.signals() == a.signals()
+    &&& b.ticks() == a.ticks()
+}
+
+/// What `wait4` reports for stopped process `p`, as a zombie: its status
+/// `(sig << 8) | 0x7f`, for the signal that stopped it, as Linux's
+/// `wait_task_stopped` reports it.
+pub open spec fn stop_report(p: Proc) -> Zombie {
+    Zombie {
+        pid: p.pid,
+        ppid: p.ppid,
+        status: (((p.stopped.unwrap().sig as u16) << 8u16) | 0x7f) as u16,
+        pgid: p.job.pgid,
     }
 }
 
@@ -8867,6 +8910,24 @@ fn collect(state: &mut KernelState, j: usize, status: u64, rusage: u64) -> (acti
         );
     }
     let z = state.zombies.remove(j);
+    report_status(state, z, status, rusage)
+}
+
+/// Has `wait4` report `z`: writes its status to `status`, then zeros to
+/// `rusage`, then returns its ID, as [`collected`] says.
+fn report_status(state: &mut KernelState, z: Zombie, status: u64, rusage: u64) -> (actions: Vec<
+    Action,
+>)
+    requires
+        old(state).wf(),
+    ensures
+        final(state).wf(),
+        same_fs(*old(state), *final(state)),
+        final(state).tty() == old(state).tty(),
+        final(state).zombies() == old(state).zombies(),
+        same_running(*old(state), *final(state)),
+        collected(z, status, rusage, final(state).pending(), actions@),
+{
     let mut actions = Vec::new();
     if status != 0 {
         state.pending = Pending::WaitStatus { pid: z.pid, rusage };
@@ -8885,6 +8946,66 @@ fn collect(state: &mut KernelState, j: usize, status: u64, rusage: u64) -> (acti
         actions.push(Action::Return(z.pid as i64));
     }
     actions
+}
+
+/// Has `wait4` report stopped process `k`, as [`stop_report`] says, once.
+fn report_stop(state: &mut KernelState, k: usize, status: u64, rusage: u64) -> (actions: Vec<
+    Action,
+>)
+    requires
+        old(state).wf(),
+        k < old(state).procs().len(),
+        old(state).procs()[k as int].stopped is Some,
+    ensures
+        final(state).wf(),
+        same_fs(*old(state), *final(state)),
+        final(state).tty() == old(state).tty(),
+        final(state).procs() == old(state).procs().update(
+            k as int,
+            procs::reported(old(state).procs()[k as int]),
+        ),
+        final(state).zombies() == old(state).zombies(),
+        same_but_procs(*old(state), *final(state)),
+        collected(
+            stop_report(old(state).procs()[k as int]),
+            status,
+            rusage,
+            final(state).pending(),
+            actions@,
+        ),
+{
+    let ghost a = *state;
+    let mut q = state.procs.remove(k);
+    let st = q.stopped.unwrap();
+    q.stopped = Some(procs::Stop { waited: true, ..st });
+    let z = Zombie {
+        pid: q.pid,
+        ppid: q.ppid,
+        status: ((st.sig as u16) << 8u16) | 0x7f,
+        pgid: q.job.pgid,
+    };
+    let ghost r = q;
+    state.procs.insert(k, q);
+    proof {
+        assert(state.procs@ =~= a.procs@.update(k as int, r));
+        lemma_table_reshape(
+            a.pid,
+            a.ppid,
+            a.procs@,
+            a.zombies@,
+            a.next_pid,
+            a.frames,
+            a.memory,
+            a.files,
+            a.fs,
+            a.kernel@,
+            state.procs@,
+        );
+        reveal(signals_ok);
+        lemma_signals_update(a.signals, a.blocked, a.sigactions@, a.pid, a.procs@, k as int, r);
+        assert(z == stop_report(a.procs()[k as int]));
+    }
+    report_status(state, z, status, rusage)
 }
 
 /// Resumes the running process, which was not running: if it was blocked in
@@ -9127,6 +9248,11 @@ fn wait4(state: &mut KernelState, args: [u64; 6]) -> (actions: Vec<Action>)
     }
     if let Some(j) = procs::find_zombie(state.zombies.as_slice(), state.pid, want) {
         return collect(state, j, status, rusage);
+    }
+    if options & WUNTRACED != 0 {
+        if let Some(k) = procs::find_stop(state.procs.as_slice(), state.pid, want) {
+            return report_stop(state, k, status, rusage);
+        }
     }
     if !procs::has_proc(state.procs.as_slice(), state.pid, want) {
         actions.push(Action::Return(-ECHILD));
@@ -17048,6 +17174,40 @@ mod tests {
             [Action::Reap(child), Action::Return(0), told[1].clone()]
         );
         assert!(state.procs.is_empty());
+    }
+
+    #[test]
+    fn wait4_with_wuntraced_reports_a_stopped_child_once() {
+        let mut state = state();
+        let child = fork(&mut state);
+        let c = child as u64;
+        syscall(&mut state, SYS_KILL, [c, SIGTSTP, 0, 0, 0, 0]);
+        let wait = |state: &mut KernelState, options| {
+            syscall(state, SYS_WAIT4, [c, 0x7f00, options, 0, 0, 0])
+        };
+        // Without WUNTRACED, it is not reported.
+        assert_eq!(wait(&mut state, WNOHANG), [Action::Return(0)]);
+        // With it, its status is the signal, then 0x7f; then its ID.
+        assert_eq!(
+            wait(&mut state, WUNTRACED),
+            [Action::CopyToUser {
+                address: 0x7f00,
+                bytes: vec![0x7f, SIGTSTP as u8, 0, 0]
+            }]
+        );
+        assert_eq!(
+            step(&mut state, Event::Copied { len: 4 }),
+            [Action::Return(child as i64)]
+        );
+        // Once only, while it stays stopped.
+        assert_eq!(wait(&mut state, WUNTRACED | WNOHANG), [Action::Return(0)]);
+        // Continued, then stopped again, it is reported again.
+        syscall(&mut state, SYS_KILL, [c, SIGCONT, 0, 0, 0, 0]);
+        syscall(&mut state, SYS_KILL, [c, SIGSTOP, 0, 0, 0, 0]);
+        assert_eq!(
+            syscall(&mut state, SYS_WAIT4, [WAIT_ANY, 0, WUNTRACED, 0, 0, 0]),
+            [Action::Return(child as i64)]
+        );
     }
 
     #[test]

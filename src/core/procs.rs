@@ -531,6 +531,58 @@ pub proof fn lemma_shared_bound(s: Seq<Proc>, i: int)
     }
 }
 
+/// Whether process `p` is a child of `parent` that `want` selects, stopped,
+/// which no `wait4` reported yet.
+pub open spec fn reportable(p: Proc, parent: u32, want: Want) -> bool {
+    &&& p.ppid == parent && selects(want, p.pid, p.job.pgid)
+    &&& p.stopped matches Some(st) && !st.waited
+}
+
+/// Whether some process of `procs` is [`reportable`].
+pub open spec fn stop_for(procs: Seq<Proc>, parent: u32, want: Want) -> bool {
+    exists|k: int| 0 <= k < procs.len() && #[trigger] reportable(procs[k], parent, want)
+}
+
+/// Whether process `k` of `procs` is the first [`reportable`] one.
+pub open spec fn first_stop(procs: Seq<Proc>, parent: u32, want: Want, k: int) -> bool {
+    &&& 0 <= k < procs.len()
+    &&& reportable(procs[k], parent, want)
+    &&& forall|i: int| 0 <= i < k ==> !reportable(#[trigger] procs[i], parent, want)
+}
+
+/// Process `p`, stopped, once a `wait4` reported it.
+pub open spec fn reported(p: Proc) -> Proc {
+    Proc { stopped: Some(Stop { waited: true, ..p.stopped.unwrap() }), ..p }
+}
+
+/// The first [`reportable`] process of `procs`.
+pub(in crate::core) fn find_stop(procs: &[Proc], parent: u32, want: Want) -> (r: Option<usize>)
+    ensures
+        match r {
+            Some(k) => first_stop(procs@, parent, want, k as int),
+            None => !stop_for(procs@, parent, want),
+        },
+{
+    let mut k = 0;
+    while k < procs.len()
+        invariant
+            k <= procs@.len(),
+            forall|j: int| 0 <= j < k ==> !reportable(#[trigger] procs@[j], parent, want),
+        decreases procs@.len() - k,
+    {
+        let p = &procs[k];
+        let unwaited = match p.stopped {
+            Some(st) => !st.waited,
+            None => false,
+        };
+        if p.ppid == parent && selects_of(want, p.pid, p.job.pgid) && unwaited {
+            return Some(k);
+        }
+        k += 1;
+    }
+    None
+}
+
 /// The first of `zombies` that is a child of `parent` and that `target`
 /// selects.
 pub(in crate::core) fn find_zombie(zombies: &[Zombie], parent: u32, want: Want) -> (r: Option<
