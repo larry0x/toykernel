@@ -169,6 +169,14 @@ pub const SA_RESTART: u64 = 0x1000_0000;
 
 pub const SA_RESETHAND: u64 = 0x8000_0000;
 
+/// `sigaction`'s flag, for `SIGCHLD`, to get none when a child stops or
+/// continues.
+pub const SA_NOCLDSTOP: u64 = 1;
+
+/// The bits of the stop signals: `SIGSTOP`, `SIGTSTP`, `SIGTTIN`, and
+/// `SIGTTOU`.
+pub const STOP_SIGNALS: u64 = (1 << 18) | (1 << 19) | (1 << 20) | (1 << 21);
+
 /// The bytes of the signal frame the HAL writes on the user stack: Linux's
 /// arm64 `struct rt_sigframe`, 4688 bytes, then a frame record.
 pub const SIGFRAME_SIZE: u64 = 4704;
@@ -1619,7 +1627,7 @@ pub open spec fn exit_spec(
             Zombie { pid: a.pid(), ppid: a.ppid(), status, pgid: a.job().pgid },
         );
         // Its parent gets SIGCHLD, which may let it run.
-        let np = notify(a.procs(), a.ppid());
+        let np = notify(a.procs(), a.ppid(), false);
         let rp = procs::adopt_procs(np, a.pid());
         if forall|k: int| 0 <= k < np.len() ==> !procs::runnable(#[trigger] np[k], zs) {
             actions == seq![Action::Halt] && b.procs() == np && b.pid() == a.pid()
@@ -3206,15 +3214,83 @@ pub open spec fn discards(blocked: u64, actions: Seq<SigAction>, init: bool, sig
     }
 }
 
+/// The pending signals `signals`, once `sig` is sent to a process, as
+/// Linux's `prepare_signal` says, before it checks whether the process
+/// ignores it: `SIGCONT` flushes the stop signals, and a stop signal
+/// `SIGCONT`.
+pub open spec fn flushed(signals: u64, sig: u64) -> u64 {
+    if sig == SIGCONT {
+        signals & !STOP_SIGNALS
+    } else if stops(sig) {
+        signals & !sig_bit(SIGCONT)
+    } else {
+        signals
+    }
+}
+
 /// The pending signals `signals`, once `sig` is sent to a process that
-/// discards it if `drop`: signal 0 is none.
+/// discards it if `drop`, after [`flushed`]: signal 0 is none.
 /// shortcut: a real-time signal sent again while pending is not queued
 /// again, as a standard one is not.
 pub open spec fn sent(signals: u64, drop: bool, sig: u64) -> u64 {
+    let s = flushed(signals, sig);
     if sig == 0 || drop {
-        signals
+        s
     } else {
-        signals | sig_bit(sig)
+        s | sig_bit(sig)
+    }
+}
+
+/// Whether a process with pending `signals`, blocking `blocked`, with
+/// `actions`, stops by signal `sig`: pending, not blocked, with the default
+/// action.
+pub open spec fn halts(signals: u64, blocked: u64, actions: Seq<SigAction>, sig: u64) -> bool {
+    signals & !blocked & sig_bit(sig) != 0 && actions[sig - 1].handler == SIG_DFL.handler
+}
+
+/// The signal that stops a process with pending `signals`, blocking
+/// `blocked`, with `actions`, init if `init`, as Linux's `get_signal` finds
+/// it: the lowest stop signal that [`halts`] it; none for init.
+pub open spec fn stop_of(signals: u64, blocked: u64, actions: Seq<SigAction>, init: bool) -> Option<
+    u64,
+> {
+    if init {
+        None
+    } else if halts(signals, blocked, actions, SIGSTOP) {
+        Some(SIGSTOP)
+    } else if halts(signals, blocked, actions, SIGTSTP) {
+        Some(SIGTSTP)
+    } else if halts(signals, blocked, actions, SIGTTIN) {
+        Some(SIGTTIN)
+    } else if halts(signals, blocked, actions, SIGTTOU) {
+        Some(SIGTTOU)
+    } else {
+        None
+    }
+}
+
+/// Process `p`, not running, sent `sig`, once delivery leaves it pending
+/// signals `rest`, and whether its parent hears of it, as Linux's
+/// `prepare_signal` and `do_signal_stop` say: `SIGCONT` continues it if
+/// stopped; otherwise, unless stopped, the signal [`stop_of`] says stops
+/// it, no longer pending.
+/// shortcut: a process in an orphaned process group stops too, where Linux
+/// discards `SIGTSTP`, `SIGTTIN`, and `SIGTTOU` for it.
+pub open spec fn stop_cont(p: Proc, sig: u64, rest: u64) -> (Proc, bool) {
+    if sig == SIGCONT {
+        (Proc { signals: rest, stopped: None, ..p }, p.stopped is Some)
+    } else if p.stopped is None && stop_of(rest, p.blocked, p.sigactions@, p.pid == INIT) is Some {
+        let s = stop_of(rest, p.blocked, p.sigactions@, p.pid == INIT).unwrap();
+        (
+            Proc {
+                signals: rest & !sig_bit(s),
+                stopped: Some(procs::Stop { sig: s, waited: false }),
+                ..p
+            },
+            true,
+        )
+    } else {
+        (Proc { signals: rest, ..p }, false)
     }
 }
 
@@ -5848,10 +5924,71 @@ fn sent_of(signals: u64, drop: bool, sig: u64) -> (r: u64)
     ensures
         r == sent(signals, drop, sig),
 {
-    if sig == 0 || drop {
-        signals
+    let s = if sig == SIGCONT {
+        signals & !STOP_SIGNALS
+    } else if sig == SIGSTOP || sig == SIGTSTP || sig == SIGTTIN || sig == SIGTTOU {
+        signals & !(1u64 << (SIGCONT - 1))
     } else {
-        signals | (1u64 << (sig - 1))
+        signals
+    };
+    if sig == 0 || drop {
+        s
+    } else {
+        s | (1u64 << (sig - 1))
+    }
+}
+
+/// [`halts`], computed.
+fn halts_of(signals: u64, blocked: u64, actions: &SigActions, sig: u64) -> (r: bool)
+    requires
+        1 <= sig <= NSIG,
+    ensures
+        r == halts(signals, blocked, actions@, sig),
+{
+    signals & !blocked & (1u64 << (sig - 1)) != 0 && actions[(sig - 1) as usize].handler
+        == SIG_DFL.handler
+}
+
+/// [`stop_of`], computed.
+fn stop_of_exec(signals: u64, blocked: u64, actions: &SigActions, init: bool) -> (r: Option<u64>)
+    ensures
+        r == stop_of(signals, blocked, actions@, init),
+        r matches Some(s) ==> 1 <= s <= NSIG,
+{
+    if init {
+        None
+    } else if halts_of(signals, blocked, actions, SIGSTOP) {
+        Some(SIGSTOP)
+    } else if halts_of(signals, blocked, actions, SIGTSTP) {
+        Some(SIGTSTP)
+    } else if halts_of(signals, blocked, actions, SIGTTIN) {
+        Some(SIGTTIN)
+    } else if halts_of(signals, blocked, actions, SIGTTOU) {
+        Some(SIGTTOU)
+    } else {
+        None
+    }
+}
+
+/// Clearing a pending signal keeps the signals settled.
+proof fn lemma_settled_clear(
+    signals: u64,
+    blocked: u64,
+    actions: Seq<SigAction>,
+    init: bool,
+    f: u64,
+)
+    requires
+        settled(signals, blocked, actions, init),
+        1 <= f <= NSIG,
+    ensures
+        settled(signals & !sig_bit(f), blocked, actions, init),
+{
+    assert forall|g: u64|
+        1 <= g <= NSIG && #[trigger] ((signals & !sig_bit(f)) & !blocked & sig_bit(g))
+            != 0 implies catches(actions[g - 1].handler) || (actions[g - 1].handler
+        == SIG_DFL.handler && stops(g) && !init) by {
+        lemma_bit_clear(signals, blocked, f, g);
     }
 }
 
@@ -6067,7 +6204,19 @@ fn send_to(
                 None => {
                     let ghost before = *state;
                     let mut q = state.procs.remove(k);
+                    let ppid = q.ppid;
                     q.signals = rest;
+                    let mut tell = false;
+                    if sig == SIGCONT {
+                        tell = q.stopped.is_some();
+                        q.stopped = None;
+                    } else if q.stopped.is_none() {
+                        if let Some(s) = stop_of_exec(rest, q.blocked, &q.sigactions, init) {
+                            q.signals = rest & !(1u64 << (s - 1));
+                            q.stopped = Some(procs::Stop { sig: s, waited: false });
+                            tell = true;
+                        }
+                    }
                     let ghost r = q;
                     state.procs.insert(k, q);
                     proof {
@@ -6086,6 +6235,15 @@ fn send_to(
                             state.procs@,
                         );
                         lemma_delivery_settles(sent, r.blocked, r.sigactions@, init, 1);
+                        if r.signals != rest {
+                            lemma_settled_clear(
+                                rest,
+                                r.blocked,
+                                r.sigactions@,
+                                init,
+                                r.stopped.unwrap().sig,
+                            );
+                        }
                         lemma_signals_update(
                             before.signals,
                             before.blocked,
@@ -6095,7 +6253,10 @@ fn send_to(
                             k as int,
                             r,
                         );
-                        assert(r == Proc { signals: rest, ..before.procs@[k as int] });
+                        assert((r, tell) == stop_cont(before.procs@[k as int], sig, rest));
+                    }
+                    if tell {
+                        notify_parent(state, ppid, true);
                     }
                     k += 1;
                 },
@@ -8988,29 +9149,50 @@ pub open spec fn chld(signals: u64, blocked: u64, actions: Seq<SigAction>, init:
     sent(signals, discards(blocked, actions, init, SIGCHLD), SIGCHLD)
 }
 
-/// Process `p`, once a child of it ends.
-pub open spec fn notified(p: Proc) -> Proc {
-    Proc { signals: chld(p.signals, p.blocked, p.sigactions@, p.pid == INIT), ..p }
+/// The pending `signals` of a process that blocks `blocked`, with
+/// `actions`, init if `init`, once a child of it ends, or, if `stop`, stops
+/// or continues: [`chld`], as Linux's `do_notify_parent` and
+/// `do_notify_parent_cldstop` send it, but none for a stop or a continue if
+/// its action for `SIGCHLD` has `SA_NOCLDSTOP`.
+pub open spec fn cld(
+    signals: u64,
+    blocked: u64,
+    actions: Seq<SigAction>,
+    init: bool,
+    stop: bool,
+) -> u64 {
+    if stop && actions[SIGCHLD - 1].flags & SA_NOCLDSTOP != 0 {
+        signals
+    } else {
+        chld(signals, blocked, actions, init)
+    }
 }
 
-/// `procs`, once a child of process `ppid` ends.
-pub open spec fn notify(procs: Seq<Proc>, ppid: u32) -> Seq<Proc> {
+/// Process `p`, once a child of it ends, or, if `stop`, stops or continues.
+pub open spec fn notified(p: Proc, stop: bool) -> Proc {
+    Proc { signals: cld(p.signals, p.blocked, p.sigactions@, p.pid == INIT, stop), ..p }
+}
+
+/// `procs`, once a child of process `ppid` ends, or, if `stop`, stops or
+/// continues.
+pub open spec fn notify(procs: Seq<Proc>, ppid: u32, stop: bool) -> Seq<Proc> {
     procs.map_values(
         |p: Proc|
             if p.pid == ppid {
-                notified(p)
+                notified(p, stop)
             } else {
                 p
             },
     )
 }
 
-/// Whether `b` is `a` once a child of process `ppid` ends: `ppid`, running
-/// or not, gets `SIGCHLD`.
-pub open spec fn told(a: KernelState, b: KernelState, ppid: u32) -> bool {
-    &&& b.procs() == notify(a.procs(), ppid)
+/// Whether `b` is `a` once a child of process `ppid` ends, or, if `stop`,
+/// stops or continues: `ppid`, running or not, gets `SIGCHLD`, as [`cld`]
+/// says.
+pub open spec fn told(a: KernelState, b: KernelState, ppid: u32, stop: bool) -> bool {
+    &&& b.procs() == notify(a.procs(), ppid, stop)
     &&& b.signals() == if a.pid() == ppid {
-        chld(a.signals(), a.blocked(), a.sigactions(), a.pid() == INIT)
+        cld(a.signals(), a.blocked(), a.sigactions(), a.pid() == INIT, stop)
     } else {
         a.signals()
     }
@@ -9050,15 +9232,16 @@ proof fn lemma_settled_chld(signals: u64, blocked: u64, actions: Seq<SigAction>,
     }
 }
 
-/// Sends `SIGCHLD` to process `ppid`, running or not, as [`told`] says.
-fn notify_parent(state: &mut KernelState, ppid: u32)
+/// Sends `SIGCHLD` to process `ppid`, running or not, as [`told`] says, for
+/// a child that ends, or, if `stop`, stops or continues.
+fn notify_parent(state: &mut KernelState, ppid: u32, stop: bool)
     requires
         old(state).wf(),
     ensures
         final(state).wf(),
         same_fs(*old(state), *final(state)),
         final(state).tty() == old(state).tty(),
-        told(*old(state), *final(state), ppid),
+        told(*old(state), *final(state), ppid, stop),
         final(state).pollfds() == old(state).pollfds(),
 {
     let ghost a = *state;
@@ -9067,37 +9250,41 @@ fn notify_parent(state: &mut KernelState, ppid: u32)
     }
     if state.pid == ppid {
         let drop = discards_of(state.blocked, &state.sigactions, state.pid == INIT, SIGCHLD);
-        state.signals = sent_of(state.signals, drop, SIGCHLD);
+        if !(stop && state.sigactions[(SIGCHLD - 1) as usize].flags & SA_NOCLDSTOP != 0) {
+            state.signals = sent_of(state.signals, drop, SIGCHLD);
+        }
         proof {
             reveal(signals_ok);
             lemma_settled_chld(a.signals, a.blocked, a.sigactions@, a.pid == INIT);
             assert forall|j: int| 0 <= j < a.procs@.len() implies #[trigger] a.procs@[j].pid
                 != ppid by {}
-            assert(notify(a.procs(), ppid) =~= a.procs());
+            assert(notify(a.procs(), ppid, stop) =~= a.procs());
         }
         return;
     }
     match procs::index_of(&state.procs, ppid) {
         None => {
             proof {
-                assert(notify(a.procs(), ppid) =~= a.procs());
+                assert(notify(a.procs(), ppid, stop) =~= a.procs());
             }
         },
         Some(j) => {
             let ghost before = state.procs@;
             let mut q = state.procs.remove(j);
             let drop = discards_of(q.blocked, &q.sigactions, q.pid == INIT, SIGCHLD);
-            q.signals = sent_of(q.signals, drop, SIGCHLD);
+            if !(stop && q.sigactions[(SIGCHLD - 1) as usize].flags & SA_NOCLDSTOP != 0) {
+                q.signals = sent_of(q.signals, drop, SIGCHLD);
+            }
             let ghost r = q;
             state.procs.insert(j, q);
             proof {
                 assert(state.procs@ =~= before.update(j as int, r));
-                assert(r == notified(before[j as int]));
+                assert(r == notified(before[j as int], stop));
                 assert forall|i: int|
                     0 <= i < before.len() && i != j implies #[trigger] before[i].pid != ppid by {
                     assert(before[i].pid != before[j as int].pid);
                 }
-                assert(state.procs@ =~= notify(before, ppid));
+                assert(state.procs@ =~= notify(before, ppid, stop));
                 lemma_table_reshape(
                     a.pid,
                     a.ppid,
@@ -9169,7 +9356,7 @@ pub open spec fn interruptible(p: Pending) -> bool {
 /// longer controls its session if it led it; the running process goes on.
 pub open spec fn reaped(a: KernelState, b: KernelState, k: int, status: u16) -> bool {
     let p = a.procs()[k];
-    &&& b.procs() == procs::adopt_procs(notify(a.procs(), p.ppid).remove(k), p.pid)
+    &&& b.procs() == procs::adopt_procs(notify(a.procs(), p.ppid, false).remove(k), p.pid)
     &&& b.zombies() == procs::adopt_zombies(a.zombies(), p.pid).push(
         Zombie { pid: p.pid, ppid: p.ppid, status, pgid: p.job.pgid },
     )
@@ -9238,23 +9425,35 @@ pub open spec fn kill_from(
                 1,
             );
             match fatal {
-                None => kill_from(
-                    a,
-                    who,
-                    sig,
-                    procs.update(k, Proc { signals: rest, ..p }),
-                    zombies,
-                    ppid,
-                    ctty,
-                    signals,
-                    k + 1,
-                    done,
-                ),
+                // It may stop or continue, its parent told.
+                None => {
+                    let (q, tell) = stop_cont(p, sig, rest);
+                    kill_from(
+                        a,
+                        who,
+                        sig,
+                        if tell {
+                            notify(procs.update(k, q), p.ppid, true)
+                        } else {
+                            procs.update(k, q)
+                        },
+                        zombies,
+                        ppid,
+                        ctty,
+                        if tell && p.ppid == a.pid() {
+                            cld(signals, a.blocked(), a.sigactions(), a.pid() == INIT, true)
+                        } else {
+                            signals
+                        },
+                        k + 1,
+                        done,
+                    )
+                },
                 Some(s) => kill_from(
                     a,
                     who,
                     sig,
-                    procs::adopt_procs(notify(procs, p.ppid).remove(k), p.pid),
+                    procs::adopt_procs(notify(procs, p.ppid, false).remove(k), p.pid),
                     procs::adopt_zombies(zombies, p.pid).push(
                         Zombie { pid: p.pid, ppid: p.ppid, status: s as u16, pgid: p.job.pgid },
                     ),
@@ -9325,7 +9524,7 @@ fn reap(state: &mut KernelState, k: usize, status: u16)
         reveal(parents_ok);
         assert(a.procs()[k as int].ppid != a.procs()[k as int].pid);
     }
-    notify_parent(state, ppid);
+    notify_parent(state, ppid, false);
     let ghost n = *state;
     let _ = switch_to(state, k, None);
     let ghost m = *state;
@@ -9497,7 +9696,7 @@ fn exit_process(state: &mut KernelState, status: u16) -> (actions: Vec<Action>)
     reveal(procs::caught);
     let ghost a = *state;
     let ppid = state.ppid;
-    notify_parent(state, ppid);
+    notify_parent(state, ppid, false);
     let ghost n = *state;
     proof {
         reveal(parents_ok);
@@ -9526,7 +9725,7 @@ fn exit_process(state: &mut KernelState, status: u16) -> (actions: Vec<Action>)
     let ghost r = rest@;
     actions.append(&mut rest);
     proof {
-        let np = notify(a.procs(), a.ppid());
+        let np = notify(a.procs(), a.ppid(), false);
         let rpa = procs::adopt_procs(np, a.pid());
         let zsa = procs::adopt_zombies(a.zombies(), a.pid()).push(
             Zombie { pid: a.pid(), ppid: a.ppid(), status, pgid: a.job().pgid },
@@ -16770,6 +16969,85 @@ mod tests {
             syscall(&mut state, SYS_WAIT4, [child as u64, 0, 0, 0, 0, 0]),
             [Action::Halt]
         );
+    }
+
+    #[test]
+    fn a_stop_signal_stops_a_process_and_sigcont_continues_it() {
+        let mut state = state();
+        let child = fork(&mut state);
+        let c = child as u64;
+        let kill = |state: &mut KernelState, sig| syscall(state, SYS_KILL, [c, sig, 0, 0, 0, 0]);
+        let stop = |sig| Some(procs::Stop { sig, waited: false });
+        let bit = |sig: u64| 1u64 << (sig - 1);
+        // The caller catches SIGCHLD, which a stop and a continue send it;
+        // the handler's frame is written at once.
+        set_action(&mut state, SIGCHLD, 0x40_1234, SA_NODEFER, 0);
+        let told = [
+            Action::Return(0),
+            Action::Deliver {
+                sig: SIGCHLD,
+                handler: 0x40_1234,
+                restorer: 0x40_5678,
+                mask: 0,
+                info: false,
+            },
+        ];
+        let told_by = |state: &mut KernelState, sig| {
+            assert_eq!(kill(state, sig), told);
+            step(state, Event::Copied { len: SIGFRAME_SIZE });
+        };
+        told_by(&mut state, SIGTSTP);
+        assert_eq!(
+            (state.procs[0].stopped, state.procs[0].signals),
+            (stop(SIGTSTP), 0)
+        );
+        // Another stop signal stays pending while it is stopped.
+        assert_eq!(kill(&mut state, SIGSTOP), [Action::Return(0)]);
+        assert_eq!(state.procs[0].signals, bit(SIGSTOP));
+        // SIGCONT continues it, flushing the stop signal, though it ignores
+        // SIGCONT by default.
+        told_by(&mut state, SIGCONT);
+        assert_eq!((state.procs[0].stopped, state.procs[0].signals), (None, 0));
+        // SIGCONT to a process not stopped tells nobody.
+        assert_eq!(kill(&mut state, SIGCONT), [Action::Return(0)]);
+        // A blocked stop signal stays pending, until SIGCONT flushes it; a
+        // caught one is pending for its handler.
+        state.procs[0].blocked = bit(SIGTSTP);
+        kill(&mut state, SIGTSTP);
+        assert_eq!(
+            (state.procs[0].stopped, state.procs[0].signals),
+            (None, bit(SIGTSTP))
+        );
+        kill(&mut state, SIGCONT);
+        assert_eq!(state.procs[0].signals, 0);
+        state.procs[0].blocked = 0;
+        state.procs[0].sigactions[(SIGTTIN - 1) as usize].handler = 0x40_2000;
+        kill(&mut state, SIGTTIN);
+        assert_eq!(
+            (state.procs[0].stopped, state.procs[0].signals),
+            (None, bit(SIGTTIN))
+        );
+        state.procs[0].signals = 0;
+        // A blocked SIGCONT is pending, until a stop signal flushes it.
+        state.procs[0].blocked = bit(SIGCONT);
+        kill(&mut state, SIGCONT);
+        assert_eq!(state.procs[0].signals, bit(SIGCONT));
+        kill(&mut state, SIGTTOU);
+        assert_eq!(
+            (state.procs[0].stopped, state.procs[0].signals),
+            (stop(SIGTTOU), 0)
+        );
+        // With SA_NOCLDSTOP, the caller hears of neither.
+        set_action(&mut state, SIGCHLD, 0x40_1234, SA_NODEFER | SA_NOCLDSTOP, 0);
+        assert_eq!(kill(&mut state, SIGCONT), [Action::Return(0)]);
+        assert_eq!(kill(&mut state, SIGSTOP), [Action::Return(0)]);
+        assert_eq!(state.procs[0].stopped, stop(SIGSTOP));
+        // SIGKILL ends a stopped process.
+        assert_eq!(
+            kill(&mut state, SIGKILL),
+            [Action::Reap(child), Action::Return(0), told[1].clone()]
+        );
+        assert!(state.procs.is_empty());
     }
 
     #[test]
