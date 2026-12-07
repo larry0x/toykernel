@@ -17483,6 +17483,35 @@ mod tests {
     }
 
     #[test]
+    fn a_stopped_process_holds_a_fatal_signal_until_it_continues() {
+        let mut state = state();
+        let child = fork(&mut state);
+        let kill = |state: &mut KernelState, sig| {
+            syscall(state, SYS_KILL, [child as u64, sig, 0, 0, 0, 0])
+        };
+        kill(&mut state, SIGSTOP);
+        // SIGTERM waits for it to continue.
+        assert_eq!(kill(&mut state, SIGTERM), [Action::Return(0)]);
+        assert_eq!(state.procs.len(), 1);
+        let stop = state.procs[0].stopped.unwrap();
+        assert_eq!(
+            (stop.sig, stop.held, state.procs[0].signals),
+            (SIGSTOP, 1 << (SIGTERM - 1), 0)
+        );
+        // SIGCONT gives it back: it ends by it.
+        assert_eq!(
+            kill(&mut state, SIGCONT),
+            [Action::Reap(child), Action::Return(0)]
+        );
+        assert!(
+            state
+                .zombies
+                .iter()
+                .any(|z| z.pid == child && z.status == SIGTERM as u16)
+        );
+    }
+
+    #[test]
     fn wait4_with_wuntraced_reports_a_stopped_child_once() {
         let mut state = state();
         let child = fork(&mut state);
