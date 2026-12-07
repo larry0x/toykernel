@@ -168,14 +168,15 @@ fn runs_init_in_user_mode() {
     // parent's; it exits with status 0 only if every one was as expected.
     // Its output comes from its two writes that succeed, the second cut
     // short by a fault.
-    let output = boot("");
+    let output = boot("toykernel.selftest=builtin");
     assert_eq!(
         output,
         "toykernel: booted\n\
          toykernel: memory: 256 MiB\n\
+         toykernel: command line: toykernel.selftest=builtin\n\
          toykernel: heap ok\n\
          toykernel: kernel page tables on: 134 tables\n\
-         toykernel: initramfs: 18 inodes\n\
+         toykernel: initramfs: 19 inodes\n\
          hello from EL0\n\
          ok\n\
          toykernel: unimplemented syscall 999\n\
@@ -201,9 +202,11 @@ fn the_kernels_code_is_read_only() {
 #[test]
 #[ignore = "needs the kernel image; run `just kernel-boot-test`"]
 fn reads_the_command_line() {
-    let output = boot("toykernel.test=1 hello world");
+    let output = boot("toykernel.test=1 toykernel.selftest=builtin hello world");
     assert!(
-        output.contains("toykernel: command line: toykernel.test=1 hello world\n"),
+        output.contains(
+            "toykernel: command line: toykernel.test=1 toykernel.selftest=builtin hello world\n"
+        ),
         "the kernel printed:\n{output}"
     );
     assert!(
