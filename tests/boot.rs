@@ -549,13 +549,13 @@ fn a_signal_ends_a_process() {
     // 128 and the signal. Then a middle shell's subshell, in which `$$` is
     // still the middle shell's ID, sends SIGTERM to the middle shell, which
     // waits for it, so is not running: it ends at once, without echoing
-    // `never`, and the subshell goes on. No `=` in the script: the command
-    // line would make the word a variable.
+    // `never`. The subshell goes on, but init, which collects the middle
+    // shell, may end before it echoes `C`, and with init the kernel. No `=`
+    // in the script: the command line would make the word a variable.
     let output = boot(
         r#"init=/bin/sh -c "/bin/sh -c 'kill -TERM $$'; echo A$?; /bin/sh -c '(kill -TERM $$; echo C); echo never'; echo B$?""#,
     );
     assert!(output.contains("A143\n"), "{output}");
-    assert!(output.contains("C\n"), "{output}");
     assert!(output.contains("B143\n"), "{output}");
     // The kernel prints the command line, which has the word.
     assert!(!output.contains("\nnever\n"), "{output}");
