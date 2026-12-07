@@ -150,6 +150,9 @@ pub const SIGKILL: u64 = 9;
 
 pub const SIGCONT: u64 = 18;
 
+/// The signal a hang-up sends.
+pub const SIGHUP: u64 = 1;
+
 pub const SIGSTOP: u64 = 19;
 
 pub const SIGURG: u64 = 23;
@@ -1695,10 +1698,9 @@ pub open spec fn resumed(
     }
 }
 
-/// `exit(code)`: init's ends the kernel. Another process becomes a zombie
-/// with the low byte of `code`; its children, zombies too, go to init; and
-/// the next process runs, as [`procs::picked`] says, collecting a zombie if
-/// it was blocked in `wait4`.
+/// `exit(code)`: init's ends the kernel. Another process first hangs up
+/// what its exit leaves behind, as [`hangups`] says; then it becomes a
+/// zombie, as [`exit_after`] says.
 #[verifier::opaque]
 pub open spec fn exit_spec(
     a: KernelState,
@@ -1709,26 +1711,179 @@ pub open spec fn exit_spec(
     if a.pid() == INIT {
         actions == seq![Action::Exit((status >> 8u16) as u8)] && b == a
     } else {
-        let zs = procs::adopt_zombies(a.zombies(), a.pid()).push(
-            Zombie { pid: a.pid(), ppid: a.ppid(), status, pgid: a.job().pgid },
-        );
-        // Its parent gets SIGCHLD, which may let it run.
-        let np = notify(a.procs(), a.ppid(), false);
-        let rp = procs::adopt_procs(np, a.pid());
-        if procs::none_picked(np, zs) {
-            actions == seq![Action::Halt] && b.procs() == np && b.pid() == a.pid()
+        let (procs3, zombies3, ppid3, ctty3, signals3, ended) = hangups(a);
+        let reaps = ended.map_values(|pid: u32| Action::Reap(pid));
+        let n = reaps.len() as int;
+        &&& actions.len() >= n && actions.take(n) == reaps
+        &&& exists|h: KernelState| #[trigger]
+            but_signals(a, h) && h.procs() == procs3 && h.zombies() == zombies3 && h.ppid() == ppid3
+                && h.ctty() == ctty3 && h.signals() == signals3 && exit_after(
+                h,
+                b,
+                status,
+                actions.skip(n),
+            )
+    }
+}
+
+/// What the exit of the running process of `a`, not init, does once it hung
+/// up what it leaves behind: it becomes a zombie with `status`; its
+/// children, zombies too, go to init; and the next process runs, as
+/// [`procs::picked`] says, collecting a zombie if it was blocked in
+/// `wait4`.
+#[verifier::opaque]
+pub open spec fn exit_after(
+    a: KernelState,
+    b: KernelState,
+    status: u16,
+    actions: Seq<Action>,
+) -> bool {
+    let zs = procs::adopt_zombies(a.zombies(), a.pid()).push(
+        Zombie { pid: a.pid(), ppid: a.ppid(), status, pgid: a.job().pgid },
+    );
+    // Its parent gets SIGCHLD, which may let it run.
+    let np = notify(a.procs(), a.ppid(), false);
+    let rp = procs::adopt_procs(np, a.pid());
+    if procs::none_picked(np, zs) {
+        actions == seq![Action::Halt] && b.procs() == np && b.pid() == a.pid()
+    } else {
+        exists|k: int| #[trigger]
+            procs::picked(np, zs, k) && runs(b, rp[k]) && b.procs() == rp.remove(k) && b.next_pid()
+                == a.next_pid() && b.ctty() == released(a) && actions.len() >= 1 && actions[0]
+                == Action::Switch { pid: rp[k].pid, save: false } && resumed(
+                zs,
+                rp[k].pid,
+                rp[k].wait,
+                b,
+                actions.drop_first(),
+            )
+    }
+}
+
+/// The processes not running, the zombies, the running process's parent,
+/// the console's session, and its pending signals, `s`, once signal `sig`
+/// goes to process group `g` from the kernel, the running process of `a`
+/// exiting, as [`kill_from`] says; with the ended processes.
+pub open spec fn send_group(
+    a: KernelState,
+    g: u32,
+    sig: u64,
+    s: (Seq<Proc>, Seq<Zombie>, u32, Option<Ctty>, u64, Seq<u32>),
+) -> (Seq<Proc>, Seq<Zombie>, u32, Option<Ctty>, u64, Seq<u32>) {
+    kill_from(a, Who::Group(g), sig, s.0, s.1, s.2, s.3, s.4, 0, s.5)
+}
+
+/// Whether a process with parent `ppid`, in session `sid`, keeps process
+/// group `g` from being orphaned, among `procs`, as Linux's
+/// `will_become_orphaned_pgrp` checks: its parent, not init, is one of
+/// `procs`, in another group of its session.
+pub open spec fn anchored_by(procs: Seq<Proc>, ppid: u32, sid: u32, g: u32) -> bool {
+    &&& ppid != INIT
+    &&& exists|j: int|
+        0 <= j < procs.len() && #[trigger] procs[j].pid == ppid && procs[j].job.pgid != g
+            && procs[j].job.sid == sid
+}
+
+/// Whether process group `g` is orphaned among `procs`, the running
+/// process, which exits, aside: none of its members is [`anchored_by`] a
+/// parent among them.
+#[verifier::opaque]
+pub open spec fn orphan_among(procs: Seq<Proc>, g: u32) -> bool {
+    forall|k: int|
+        0 <= k < procs.len() && #[trigger] procs[k].job.pgid == g ==> !anchored_by(
+            procs,
+            procs[k].ppid,
+            procs[k].job.sid,
+            g,
+        )
+}
+
+/// Whether a process of `procs` in process group `g` is stopped, as
+/// Linux's `has_stopped_jobs` checks.
+#[verifier::opaque]
+pub open spec fn stopped_in(procs: Seq<Proc>, g: u32) -> bool {
+    exists|k: int|
+        0 <= k < procs.len() && #[trigger] procs[k].job.pgid == g && procs[k].stopped is Some
+}
+
+/// `s` once process group `g` hangs up, as Linux's `kill_orphaned_pgrp`
+/// does, if the exit leaves it orphaned with a stopped member: `SIGHUP`,
+/// then `SIGCONT`.
+#[verifier::opaque]
+pub open spec fn hang_up(
+    a: KernelState,
+    g: u32,
+    s: (Seq<Proc>, Seq<Zombie>, u32, Option<Ctty>, u64, Seq<u32>),
+) -> (Seq<Proc>, Seq<Zombie>, u32, Option<Ctty>, u64, Seq<u32>) {
+    if orphan_among(s.0, g) && stopped_in(s.0, g) {
+        send_group(a, g, SIGCONT, send_group(a, g, SIGHUP, s))
+    } else {
+        s
+    }
+}
+
+/// `s` once the groups of the running process's children, from child `k`
+/// of `a` on, hang up, as Linux's `reparent_leader` checks each: in its
+/// session, outside its group.
+pub open spec fn hang_up_children(
+    a: KernelState,
+    k: int,
+    s: (Seq<Proc>, Seq<Zombie>, u32, Option<Ctty>, u64, Seq<u32>),
+) -> (Seq<Proc>, Seq<Zombie>, u32, Option<Ctty>, u64, Seq<u32>)
+    decreases a.procs().len() - k,
+{
+    if k < 0 || k >= a.procs().len() {
+        s
+    } else {
+        let c = a.procs()[k];
+        let s2 = if c.ppid == a.pid() && c.job.pgid != a.job().pgid && c.job.sid == a.job().sid {
+            hang_up(a, c.job.pgid, s)
         } else {
-            exists|k: int| #[trigger]
-                procs::picked(np, zs, k) && runs(b, rp[k]) && b.procs() == rp.remove(k)
-                    && b.next_pid() == a.next_pid() && b.ctty() == released(a) && actions.len() >= 1
-                    && actions[0] == Action::Switch { pid: rp[k].pid, save: false } && resumed(
-                    zs,
-                    rp[k].pid,
-                    rp[k].wait,
-                    b,
-                    actions.drop_first(),
-                )
-        }
+            s
+        };
+        hang_up_children(a, k + 1, s2)
+    }
+}
+
+/// Whether the process with ID `ppid` is one of `procs`, in another process
+/// group than `g` of session `sid`.
+pub open spec fn parent_in(procs: Seq<Proc>, ppid: u32, g: u32, sid: u32) -> bool {
+    exists|j: int|
+        0 <= j < procs.len() && #[trigger] procs[j].pid == ppid && procs[j].job.pgid != g
+            && procs[j].job.sid == sid
+}
+
+/// What the exit of the running process of `a` sends first, as Linux's
+/// `do_exit` does, as [`send_group`] says: as the console's session leader,
+/// `SIGHUP` to its foreground process group, as `disassociate_ctty` hangs
+/// it up; then each child's group hangs up, as [`hang_up_children`] says;
+/// then its own, if its parent is in another group of its session, as
+/// `exit_notify` checks.
+/// shortcut: the console's typed input stays, where Linux's hang-up
+/// discards it; a process that ends while not running hangs up nothing; a
+/// process the hang-up's signals end hangs up nothing in turn.
+#[verifier::opaque]
+pub open spec fn hangups(a: KernelState) -> (
+    Seq<Proc>,
+    Seq<Zombie>,
+    u32,
+    Option<Ctty>,
+    u64,
+    Seq<u32>,
+) {
+    let s0 = (a.procs(), a.zombies(), a.ppid(), a.ctty(), a.signals(), Seq::<u32>::empty());
+    let leads = a.ctty() is Some && a.ctty().unwrap().sid == a.pid() && a.job().sid == a.pid();
+    let s1 = if leads {
+        send_group(a, a.ctty().unwrap().pgrp, SIGHUP, s0)
+    } else {
+        s0
+    };
+    let s2 = hang_up_children(a, 0, s1);
+    let parent = parent_in(s2.0, s2.2, a.job().pgid, a.job().sid);
+    if parent {
+        hang_up(a, a.job().pgid, s2)
+    } else {
+        s2
     }
 }
 
@@ -6237,6 +6392,7 @@ fn deliver_caught(state: &mut KernelState, actions: &mut Vec<Action>)
     }
 }
 
+#[verifier::spinoff_prover]
 fn syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> (actions: Vec<Action>)
     requires
         old(state).wf(),
@@ -7332,6 +7488,7 @@ fn send_to(
 }
 
 /// Stops the running process by signal `s`, as [`stop_spec`] says.
+#[verifier::spinoff_prover]
 fn stop_running(state: &mut KernelState, s: u64) -> (actions: Vec<Action>)
     requires
         old(state).wf(),
@@ -9113,6 +9270,7 @@ proof fn lemma_table_block_parents(
 }
 
 /// Part of [`lemma_table_block`].
+#[verifier::spinoff_prover]
 proof fn lemma_table_block_memory(
     pid: u32,
     ppid: u32,
@@ -11224,9 +11382,8 @@ fn teardown(state: &mut KernelState, k: usize, status: u16) -> (w: Option<WaitFo
     wait
 }
 
-/// Ends the running process, which is not init, with `status`: it becomes
-/// a zombie, its children go to init, and the first process that may run
-/// runs; with none, halts.
+/// Ends the running process, not init, with `status`, as [`exit_spec`]
+/// says.
 fn exit_process(state: &mut KernelState, status: u16) -> (actions: Vec<Action>)
     requires
         old(state).wf(),
@@ -11238,6 +11395,375 @@ fn exit_process(state: &mut KernelState, status: u16) -> (actions: Vec<Action>)
         exit_spec(*old(state), *final(state), status, actions@),
 {
     reveal(exit_spec);
+    let ghost a = *state;
+    let mut ended: Vec<u32> = Vec::new();
+    let mut actions: Vec<Action> = Vec::new();
+    hang_ups(state, Ghost(a), &mut ended, &mut actions);
+    let ghost h = *state;
+    let ghost head = actions@;
+    let mut rest = leave(state, status);
+    let ghost r = rest@;
+    actions.append(&mut rest);
+    proof {
+        let reaps = ended@.map_values(|pid: u32| Action::Reap(pid));
+        assert(actions@.take(head.len() as int) =~= head);
+        assert(actions@.skip(head.len() as int) =~= r);
+        assert(head == reaps);
+    }
+    actions
+}
+
+/// Sends what the exit of the running process of `a`, which `state` is but
+/// for the processes not running and their consequences, hangs up, as
+/// [`hangups`] says; the ended processes' IDs go to `ended`, and an
+/// [`Action::Reap`] for each to `actions`.
+fn hang_ups(
+    state: &mut KernelState,
+    Ghost(a): Ghost<KernelState>,
+    ended: &mut Vec<u32>,
+    actions: &mut Vec<Action>,
+)
+    requires
+        old(state).wf(),
+        *old(state) == a,
+        old(ended)@.len() == 0,
+        old(actions)@.len() == 0,
+    ensures
+        final(state).wf(),
+        but_signals(a, *final(state)),
+        (
+            final(state).procs(),
+            final(state).zombies(),
+            final(state).ppid(),
+            final(state).ctty(),
+            final(state).signals(),
+            final(ended)@,
+        ) == hangups(a),
+        final(actions)@ == final(ended)@.map_values(|pid: u32| Action::Reap(pid)),
+        final(state).pending() == Pending::Nothing,
+{
+    reveal(hangups);
+    // The children's groups, as they were.
+    let mut kids: Vec<(u32, u32, u32)> = Vec::new();
+    let mut i: usize = 0;
+    while i < state.procs.len()
+        invariant
+            *state == a,
+            i <= a.procs().len(),
+            kids@.len() == i,
+            forall|j: int|
+                0 <= j < i ==> #[trigger] kids@[j] == (
+                    a.procs()[j].ppid,
+                    a.procs()[j].job.pgid,
+                    a.procs()[j].job.sid,
+                ),
+        decreases a.procs().len() - i,
+    {
+        let p = &state.procs[i];
+        kids.push((p.ppid, p.job.pgid, p.job.sid));
+        i += 1;
+    }
+    // An exiting process has no copy pending.
+    state.pending = Pending::Nothing;
+    proof {
+        assert(but_signals(a, *state));
+        assert(Seq::<u32>::empty().map_values(|pid: u32| Action::Reap(pid)) =~= actions@);
+        assert(ended@ =~= Seq::<u32>::empty());
+    }
+    let ghost s0 = (a.procs(), a.zombies(), a.ppid(), a.ctty(), a.signals(), Seq::<u32>::empty());
+    if let Some(c) = state.ctty {
+        if c.sid == state.pid && state.job.sid == state.pid {
+            send_to(state, Ghost(a), Who::Group(c.pgrp), SIGHUP, ended, actions);
+            proof {
+                assert(ended@.skip(0) =~= ended@);
+                assert(Seq::<Action>::empty() + ended@.map_values(|pid: u32| Action::Reap(pid))
+                    =~= ended@.map_values(|pid: u32| Action::Reap(pid)));
+            }
+        }
+    }
+    let ghost s1 = (
+        state.procs(),
+        state.zombies(),
+        state.ppid(),
+        state.ctty(),
+        state.signals(),
+        ended@,
+    );
+    proof {
+        let leads = a.ctty() is Some && a.ctty().unwrap().sid == a.pid() && a.job().sid == a.pid();
+        assert(s1 == if leads {
+            send_group(a, a.ctty().unwrap().pgrp, SIGHUP, s0)
+        } else {
+            s0
+        });
+    }
+    let pid = state.pid;
+    let job = state.job;
+    let mut k: usize = 0;
+    while k < kids.len()
+        invariant
+            state.wf(),
+            but_signals(a, *state),
+            state.pending() == Pending::Nothing,
+            pid == a.pid() && job == a.job(),
+            kids@.len() == a.procs().len(),
+            forall|j: int|
+                0 <= j < kids@.len() ==> #[trigger] kids@[j] == (
+                    a.procs()[j].ppid,
+                    a.procs()[j].job.pgid,
+                    a.procs()[j].job.sid,
+                ),
+            k <= kids@.len(),
+            actions@ == ended@.map_values(|pid: u32| Action::Reap(pid)),
+            hang_up_children(a, 0, s1) == hang_up_children(
+                a,
+                k as int,
+                (
+                    state.procs(),
+                    state.zombies(),
+                    state.ppid(),
+                    state.ctty(),
+                    state.signals(),
+                    ended@,
+                ),
+            ),
+        decreases kids@.len() - k,
+    {
+        let (ppid, g, sid) = kids[k];
+        if ppid == pid && g != job.pgid && sid == job.sid {
+            hang_up_group(state, Ghost(a), g, ended, actions);
+        }
+        k += 1;
+    }
+    let ghost s2 = (
+        state.procs(),
+        state.zombies(),
+        state.ppid(),
+        state.ctty(),
+        state.signals(),
+        ended@,
+    );
+    proof {
+        assert(hang_up_children(a, k as int, s2) == s2);
+    }
+    let ppid = state.ppid;
+    let mut parent = false;
+    let mut j: usize = 0;
+    while j < state.procs.len()
+        invariant
+            j <= state.procs@.len(),
+            state.ppid() == ppid,
+            parent == exists|l: int|
+                0 <= l < j && #[trigger] state.procs@[l].pid == ppid && state.procs@[l].job.pgid
+                    != job.pgid && state.procs@[l].job.sid == job.sid,
+        decreases state.procs@.len() - j,
+    {
+        let q = &state.procs[j];
+        if q.pid == ppid && q.job.pgid != job.pgid && q.job.sid == job.sid {
+            parent = true;
+        }
+        j += 1;
+    }
+    proof {
+        assert(state.procs() == s2.0 && state.ppid() == s2.2);
+        assert(parent == parent_in(s2.0, s2.2, a.job().pgid, a.job().sid));
+        assert(hang_up_children(a, 0, s1) == s2);
+    }
+    if parent {
+        hang_up_group(state, Ghost(a), job.pgid, ended, actions);
+    }
+    proof {
+        reveal(hangups);
+        let leads = a.ctty() is Some && a.ctty().unwrap().sid == a.pid() && a.job().sid == a.pid();
+        assert(s0 == (
+            a.procs(),
+            a.zombies(),
+            a.ppid(),
+            a.ctty(),
+            a.signals(),
+            Seq::<u32>::empty(),
+        ));
+        assert(s1 == if leads {
+            send_group(a, a.ctty().unwrap().pgrp, SIGHUP, s0)
+        } else {
+            s0
+        });
+        let t2 = hang_up_children(a, 0, s1);
+        assert(t2 == s2);
+        let par = parent_in(t2.0, t2.2, a.job().pgid, a.job().sid);
+        assert(par == parent);
+        assert(hangups(a) == if par {
+            hang_up(a, a.job().pgid, t2)
+        } else {
+            t2
+        });
+        assert(hangups(a) == if parent {
+            hang_up(a, a.job().pgid, s2)
+        } else {
+            s2
+        });
+    }
+}
+
+/// Hangs up process group `g`, as [`hang_up`] says.
+fn hang_up_group(
+    state: &mut KernelState,
+    Ghost(a): Ghost<KernelState>,
+    g: u32,
+    ended: &mut Vec<u32>,
+    actions: &mut Vec<Action>,
+)
+    requires
+        old(state).wf(),
+        old(state).pending() == Pending::Nothing,
+        but_signals(a, *old(state)),
+        old(actions)@ == old(ended)@.map_values(|pid: u32| Action::Reap(pid)),
+    ensures
+        final(state).wf(),
+        but_signals(a, *final(state)),
+        final(state).pending() == Pending::Nothing,
+        (
+            final(state).procs(),
+            final(state).zombies(),
+            final(state).ppid(),
+            final(state).ctty(),
+            final(state).signals(),
+            final(ended)@,
+        ) == hang_up(
+            a,
+            g,
+            (
+                old(state).procs(),
+                old(state).zombies(),
+                old(state).ppid(),
+                old(state).ctty(),
+                old(state).signals(),
+                old(ended)@,
+            ),
+        ),
+        final(actions)@ == final(ended)@.map_values(|pid: u32| Action::Reap(pid)),
+{
+    reveal(hang_up);
+    if !(orphan_among_of(state, g) && stopped_in_of(state, g)) {
+        return;
+    }
+    let ghost e0 = ended@;
+    send_to(state, Ghost(a), Who::Group(g), SIGHUP, ended, actions);
+    proof {
+        assert(ended@ =~= e0 + ended@.skip(e0.len() as int));
+        assert(actions@ =~= ended@.map_values(|pid: u32| Action::Reap(pid)));
+    }
+    let ghost e1 = ended@;
+    send_to(state, Ghost(a), Who::Group(g), SIGCONT, ended, actions);
+    proof {
+        assert(ended@ =~= e1 + ended@.skip(e1.len() as int));
+        assert(actions@ =~= ended@.map_values(|pid: u32| Action::Reap(pid)));
+    }
+}
+
+/// [`anchored_by`], computed, for the processes of `state`.
+fn anchored_by_of(state: &KernelState, ppid: u32, sid: u32, g: u32) -> (r: bool)
+    requires
+        state.wf(),
+    ensures
+        r == anchored_by(state.procs(), ppid, sid, g),
+{
+    proof {
+        reveal(ids_ok);
+    }
+    if ppid == INIT {
+        return false;
+    }
+    match procs::index_of(&state.procs, ppid) {
+        Some(k) => {
+            let p = &state.procs[k];
+            proof {
+                assert forall|j: int|
+                    0 <= j < state.procs@.len() && #[trigger] state.procs@[j].pid == ppid implies j
+                    == k by {
+                    if j != k {
+                        assert(state.procs@[j].pid != state.procs@[k as int].pid);
+                    }
+                }
+            }
+            p.job.pgid != g && p.job.sid == sid
+        },
+        None => false,
+    }
+}
+
+/// [`orphan_among`], computed, for the processes of `state`.
+fn orphan_among_of(state: &KernelState, g: u32) -> (r: bool)
+    requires
+        state.wf(),
+    ensures
+        r == orphan_among(state.procs(), g),
+{
+    reveal(orphan_among);
+    let mut k: usize = 0;
+    while k < state.procs.len()
+        invariant
+            state.wf(),
+            k <= state.procs@.len(),
+            forall|j: int|
+                0 <= j < k && #[trigger] state.procs@[j].job.pgid == g ==> !anchored_by(
+                    state.procs(),
+                    state.procs@[j].ppid,
+                    state.procs@[j].job.sid,
+                    g,
+                ),
+        decreases state.procs@.len() - k,
+    {
+        proof {
+            reveal(orphan_among);
+        }
+        let p = &state.procs[k];
+        if p.job.pgid == g && anchored_by_of(state, p.ppid, p.job.sid, g) {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+/// [`stopped_in`], computed, for the processes of `state`.
+fn stopped_in_of(state: &KernelState, g: u32) -> (r: bool)
+    ensures
+        r == stopped_in(state.procs(), g),
+{
+    reveal(stopped_in);
+    let mut k: usize = 0;
+    while k < state.procs.len()
+        invariant
+            k <= state.procs@.len(),
+            forall|j: int|
+                0 <= j < k ==> !(#[trigger] state.procs@[j].job.pgid == g
+                    && state.procs@[j].stopped is Some),
+        decreases state.procs@.len() - k,
+    {
+        proof {
+            reveal(stopped_in);
+        }
+        let p = &state.procs[k];
+        if p.job.pgid == g && p.stopped.is_some() {
+            return true;
+        }
+        k += 1;
+    }
+    false
+}
+
+fn leave(state: &mut KernelState, status: u16) -> (actions: Vec<Action>)
+    requires
+        old(state).wf(),
+        old(state).pid() != INIT,
+    ensures
+        final(state).wf(),
+        same_fs(*old(state), *final(state)),
+        final(state).tty() == old(state).tty(),
+        exit_after(*old(state), *final(state), status, actions@),
+{
+    reveal(exit_after);
     reveal(procs::caught);
     let ghost a = *state;
     let ppid = state.ppid;
