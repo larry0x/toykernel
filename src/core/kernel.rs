@@ -18131,6 +18131,42 @@ mod tests {
     }
 
     #[test]
+    fn the_first_handler_to_run_decides_whether_a_background_call_runs_again() {
+        // A child of init, in the background, catches SIGTTOU with
+        // SA_RESTART and SIGCHLD without; its own child, in its group,
+        // takes SIGTTOU's default action.
+        let mut state = state();
+        run_child(&mut state);
+        set_action(&mut state, SIGCHLD, 0x40_2000, 0, 0);
+        let grandchild = fork(&mut state);
+        set_action(&mut state, SIGTTOU, 0x40_1000, SA_RESTART, 0);
+        state.ctty = Some(Ctty {
+            sid: state.job.sid,
+            pgrp: 99,
+        });
+        let mut t = state.tty.get_termios();
+        t.lflag |= tty::TOSTOP;
+        state.tty.set_termios(t);
+        // A write raises SIGTTOU, which stops the grandchild, which sends
+        // SIGCHLD; its handler runs first, without SA_RESTART: EINTR.
+        assert_eq!(
+            syscall(&mut state, SYS_WRITE, [1, 0x1000, 5, 0, 0, 0]),
+            [
+                Action::Return(-EINTR),
+                Action::Deliver {
+                    sig: SIGCHLD,
+                    handler: 0x40_2000,
+                    restorer: 0x40_5678,
+                    mask: 0,
+                    info: false
+                }
+            ]
+        );
+        let stopped = state.procs.iter().find(|p| p.pid == grandchild).unwrap();
+        assert_eq!(stopped.stopped.unwrap().sig, SIGTTOU);
+    }
+
+    #[test]
     fn a_signal_with_the_default_action_ends_the_process() {
         let mut state = state();
         let child = run_child(&mut state) as u64;
