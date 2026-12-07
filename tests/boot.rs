@@ -1,12 +1,19 @@
 //! Boot tests: boot the kernel in QEMU, and check what it prints on the serial
 //! terminal. They need the kernel image, so a plain `cargo test` skips them;
-//! `just kernel-boot-test` builds the image and runs them.
+//! `just kernel-boot-test` builds the image and runs them. The differential
+//! tests among them boot nixpkgs' Linux too, with the same initramfs, and
+//! compare what the programs print on each.
+
+#[path = "../initramfs/archive.rs"]
+#[allow(dead_code, reason = "build.rs uses what the tests do not")]
+mod archive;
 
 use std::{
     env,
     io::{BufRead, BufReader, Read, Write},
-    process::{Command, Stdio},
-    sync::mpsc,
+    path::{Path, PathBuf},
+    process::{self, Command, Stdio},
+    sync::{OnceLock, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -66,7 +73,13 @@ fn boot_typed(cmdline: &str, input: &[u8]) -> String {
 /// returns exactly what it printed. Panics if QEMU does not exit within
 /// [`TIMEOUT`], or exits with a failure status.
 fn boot_typing(cmdline: &str, input: &[u8]) -> String {
-    let mut child = qemu(cmdline)
+    run_typing(qemu(cmdline), input)
+}
+
+/// Runs QEMU as `qemu` says, types `input`, and returns exactly what the
+/// guest printed. Panics as [`boot_typing`] does.
+fn run_typing(mut qemu: Command, input: &[u8]) -> String {
+    let mut child = qemu
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -115,7 +128,16 @@ fn boot_dialogue(cmdline: &str, steps: &[(&str, &[u8])]) -> (String, Vec<Instant
 /// [`boot_dialogue`], waiting `pause` rather than [`SETTLE`] before it
 /// types.
 fn boot_paced(cmdline: &str, steps: &[(&str, &[u8])], pause: Duration) -> (String, Vec<Instant>) {
-    let mut child = qemu(cmdline)
+    run_paced(qemu(cmdline), steps, pause)
+}
+
+/// [`boot_paced`], running QEMU as `qemu` says.
+fn run_paced(
+    mut qemu: Command,
+    steps: &[(&str, &[u8])],
+    pause: Duration,
+) -> (String, Vec<Instant>) {
+    let mut child = qemu
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -229,7 +251,40 @@ fn qemu(cmdline: &str) -> Command {
     let kernel = env::var("TOYKERNEL_KERNEL").expect(
         "TOYKERNEL_KERNEL names the kernel image; run the tests with `just kernel-boot-test`",
     );
+    machine(&kernel, cmdline)
+}
 
+/// The QEMU command that boots nixpkgs' Linux with the kernel's initramfs,
+/// and `cmdline` as the kernel's would read it: `init=` becomes `rdinit=`,
+/// as the program is in the initramfs, the console is the serial port, and
+/// Linux prints nothing of its own, and powers off once init exits.
+fn linux(cmdline: &str) -> Command {
+    let kernel = env::var("TOYKERNEL_LINUX")
+        .expect("TOYKERNEL_LINUX names Linux's image; run the tests with `just kernel-boot-test`");
+    let cmdline = cmdline.replacen("init=", "rdinit=", 1);
+    let mut qemu = machine(
+        &kernel,
+        &format!("console=ttyAMA0 loglevel=0 panic=-1 {cmdline}"),
+    );
+    qemu.arg("-initrd").arg(initramfs());
+    qemu
+}
+
+/// The initramfs, written once for the tests that boot Linux, as build.rs
+/// writes it for the kernel.
+fn initramfs() -> &'static Path {
+    static PATH: OnceLock<PathBuf> = OnceLock::new();
+    PATH.get_or_init(|| {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let archive = archive::initramfs(&root.join("initramfs/initramfs.list"), &mut |_| {});
+        let path = env::temp_dir().join(format!("toykernel-initramfs-{}.cpio", process::id()));
+        std::fs::write(&path, archive).expect("the temporary directory is writable");
+        path
+    })
+}
+
+/// The QEMU command that boots `kernel` with `cmdline`.
+fn machine(kernel: &str, cmdline: &str) -> Command {
     let mut qemu = Command::new("qemu-system-aarch64");
     qemu.args(["-machine", "virt,gic-version=3", "-m", "256M", "-smp", "1"]);
     qemu.args([
@@ -241,7 +296,7 @@ fn qemu(cmdline: &str) -> Command {
         "none",
         "-no-reboot",
     ]);
-    qemu.args(["-kernel", &kernel]);
+    qemu.args(["-kernel", kernel]);
     // On an Apple Silicon Mac, Apple's hypervisor runs the guest natively;
     // elsewhere, QEMU emulates a Cortex-A72.
     if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
@@ -253,6 +308,38 @@ fn qemu(cmdline: &str) -> Command {
         qemu.args(["-append", cmdline]);
     }
     qemu
+}
+
+/// What the programs printed in `output`, a guest's: each "\r\n" turned
+/// into "\n", and the kernel's own lines, which start with `toykernel: `,
+/// left out.
+fn programs(output: &str) -> String {
+    output
+        .replace("\r\n", "\n")
+        .lines()
+        .filter(|line| !line.starts_with("toykernel: "))
+        .map(|line| format!("{line}\n"))
+        .collect()
+}
+
+/// Boots the kernel and Linux with `cmdline`, holds the same dialogue with
+/// each, as [`boot_dialogue`] says, and checks that the programs print the
+/// same on each, as [`programs`] says. Returns what they print.
+fn differ_dialogue(cmdline: &str, steps: &[(&str, &[u8])]) -> String {
+    let ours = programs(&boot_dialogue(cmdline, steps).0);
+    let theirs = programs(&run_paced(linux(cmdline), steps, SETTLE).0);
+    assert_eq!(ours, theirs, "the kernel's, then Linux's");
+    ours
+}
+
+/// Boots the kernel and Linux with `cmdline`, types `input` on each, and
+/// checks that the programs print the same on each, as [`programs`] says.
+/// Returns what they print.
+fn differ(cmdline: &str, input: &[u8]) -> String {
+    let ours = programs(&boot_typing(cmdline, input));
+    let theirs = programs(&run_typing(linux(cmdline), input));
+    assert_eq!(ours, theirs, "the kernel's, then Linux's");
+    ours
 }
 
 #[test]
@@ -919,4 +1006,36 @@ fn bg_continues_a_stopped_job_in_the_background() {
         output.contains("toykernel: init exited with status 0"),
         "{output:?}"
     );
+}
+
+#[test]
+#[ignore = "needs the kernel image; run `just kernel-boot-test`"]
+fn the_target_programs_print_what_they_print_on_linux() {
+    // Step 8's programs, but the pipe, as on Linux.
+    let output = differ(
+        "init=/bin/sh -c \"whoami; pwd; cd /etc; pwd; ls /; ls -l /etc; cat /etc/passwd\"",
+        b"",
+    );
+    assert!(output.starts_with("root\n/\n/etc\n"), "{output:?}");
+    assert!(
+        output.contains("root:x:0:0:root:/root:/bin/sh\n"),
+        "{output:?}"
+    );
+}
+
+#[test]
+#[ignore = "needs the kernel image; run `just kernel-boot-test`"]
+fn an_interactive_session_looks_as_on_linux() {
+    // The default shell, at its prompt, as a person types each line.
+    let output = differ_dialogue(
+        "init=/bin/sh -c \"/bin/setsid -c /bin/sh; exit\"",
+        &[
+            ("# ", b"whoami\r"),
+            ("# ", b"cd /etc\r"),
+            ("# ", b"pwd\r"),
+            ("# ", b"ls -l\r"),
+            ("# ", b"exit\r"),
+        ],
+    );
+    assert!(output.contains("/etc # pwd\n/etc\n"), "{output:?}");
 }
