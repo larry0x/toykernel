@@ -113,6 +113,8 @@ pub const TIMER_ABSTIME: u64 = 1;
 
 pub const SYS_PPOLL: u64 = 73;
 
+pub const SYS_SENDFILE: u64 = 71;
+
 /// `poll`'s events: input to read, room to write, an error, a hangup, a
 /// descriptor not open, and the "normal" forms of input and of room.
 pub const POLLIN: u16 = 1;
@@ -554,6 +556,15 @@ pub enum Pending {
     /// A `ppoll` waiting for one of its entries to be ready, until the time
     /// since boot reaches `end` nanoseconds, or with no end if `None`.
     Polling { fds: u64, end: Option<u64> },
+    /// A `sendfile` of up to `count` bytes of descriptor `fd`, asking for
+    /// its offset at `ptr`.
+    SendOffset { fd: usize, ptr: u64, count: u64 },
+    /// A `sendfile` of `asked` bytes of descriptor `fd`, whose file's data
+    /// starts at `at` in the initramfs, from offset `pos`, `done` sent,
+    /// which writes the offset after them at `ptr` unless 0.
+    SendData { fd: usize, start: usize, pos: u64, asked: u64, done: u64, ptr: u64 },
+    /// A `sendfile` that sent `total` bytes, writing back its offset.
+    SendDone { total: u64 },
     /// A `ppoll` that waited while another process ran, asking for its
     /// `nfds` entries at `fds` again: it ends if one returns events, or if
     /// `expired`, its end passed; otherwise it waits on, until `end`.
@@ -1154,6 +1165,8 @@ impl KernelState {
             && user_range(fds, (8 * nfds) as u64)
         &&& self.pending matches Pending::PollAgain { fds, nfds, .. } ==> nfds <= MAX_FDS
             && user_range(fds, (8 * nfds) as u64)
+        &&& self.pending matches Pending::SendData { start, pos, asked, done, .. } ==> asked
+            <= MAX_RW_COUNT && done < asked && start + pos + asked <= self.initramfs_len
         &&& self.pollfds@.len() <= 8 * MAX_FDS
         &&& self.pending matches Pending::PollClock { fds, .. } ==> self.pollfds@.len() == 0
             || user_range(fds, self.pollfds@.len() as u64)
@@ -1290,6 +1303,16 @@ impl KernelState {
     /// Whether `other` is this state but for the processes not running.
     pub closed spec fn but_procs(self, other: KernelState) -> bool {
         other == KernelState { procs: other.procs, ..self }
+    }
+
+    /// Whether `other` is this state but for the terminal.
+    pub closed spec fn but_tty(self, other: KernelState) -> bool {
+        other == KernelState { tty: other.tty, ..self }
+    }
+
+    /// This state, with the terminal `tty`.
+    pub closed spec fn with_tty(self, tty: Tty) -> KernelState {
+        KernelState { tty, ..self }
     }
 
     /// The running process's pending signals.
@@ -2168,6 +2191,125 @@ pub open spec fn tick_spec(a: KernelState, b: KernelState, actions: Seq<Action>)
                 b.procs(),
                 b.zombies(),
             )
+    }
+}
+
+/// The bytes a `sendfile` sends of a file of `len` bytes, from `pos`,
+/// asked for `count`: no more than `MAX_RW_COUNT`, nor than the file holds
+/// from `pos`.
+pub open spec fn send_len(count: u64, pos: u64, len: u64) -> u64 {
+    let c = if count <= MAX_RW_COUNT {
+        count
+    } else {
+        MAX_RW_COUNT
+    };
+    let left = if pos < len {
+        (len - pos) as u64
+    } else {
+        0
+    };
+    if c <= left {
+        c
+    } else {
+        left
+    }
+}
+
+/// `sendfile(out_fd, in_fd, offset, count)`, as Linux's `do_sendfile`
+/// says: `EBADF` unless `in_fd` is open for reading and `out_fd` for
+/// writing; `EINVAL` unless `in_fd` is a regular file; with `offset`, it
+/// reads the offset there, `EFAULT` if it cannot; otherwise it starts at
+/// the descriptor's, as [`send_start`] says. What a descriptor open for
+/// writing writes to is the console.
+///
+/// shortcut: it reads regular files only, `EINVAL` for a device, where
+/// Linux reads any file that can be spliced; and it checks the descriptors
+/// before it reads the offset, where Linux reads the offset first, then
+/// checks the input, the offset's sign, and the output; follow Linux once a
+/// program depends on either.
+#[verifier::opaque]
+pub open spec fn sendfile_spec(
+    a: KernelState,
+    b: KernelState,
+    args: [u64; 6],
+    actions: Seq<Action>,
+) -> bool {
+    let out = args[0] & 0xffff_ffff;
+    let fd = args[1] & 0xffff_ffff;
+    let (ptr, count) = (args[2], args[3]);
+    if !writer(a, out) || !file::is_open(a.files(), fd) || !file::readable(
+        file::open_file(a.files(), fd).flags,
+    ) {
+        refused(a, b, EBADF, actions)
+    } else if a.fs().inode(file::open_file(a.files(), fd).ino as int).kind != Kind::Regular {
+        refused(a, b, EINVAL, actions)
+    } else if ptr != 0 {
+        if !user_range(ptr, 8) {
+            refused(a, b, EFAULT, actions)
+        } else {
+            &&& actions == seq![Action::CopyFromUser { address: ptr, len: 8, to: Sink::Kernel }]
+            &&& b == a.with_pending(Pending::SendOffset { fd: fd as usize, ptr, count })
+        }
+    } else {
+        send_start(a, b, fd as usize, file::open_file(a.files(), fd).offset, count, 0, actions)
+    }
+}
+
+/// What a `sendfile` from descriptor `fd`, a regular file, at offset `pos`,
+/// of up to `count` bytes, does: it asks for the first bytes it sends, as
+/// [`send_len`] says, up to [`CHUNK`] of them, or, with none, ends, as
+/// [`send_end`] says.
+pub open spec fn send_start(
+    a: KernelState,
+    b: KernelState,
+    fd: usize,
+    pos: u64,
+    count: u64,
+    ptr: u64,
+    actions: Seq<Action>,
+) -> bool {
+    let n = a.fs().inode(file::open_file(a.files(), fd as u64).ino as int);
+    let asked = send_len(count, pos, n.data_len as u64);
+    if asked == 0 {
+        send_end(a, b, fd, pos, 0, ptr, actions)
+    } else {
+        &&& actions == seq![Action::ReadFile { at: (n.data_at + pos) as usize, len: chunk(asked) }]
+        &&& b == a.with_pending(
+            Pending::SendData { fd, start: n.data_at, pos, asked, done: 0, ptr },
+        )
+    }
+}
+
+/// How a `sendfile` from descriptor `fd`, at offset `pos`, that sent
+/// `total` bytes, ends: with `ptr`, it writes the offset after them there,
+/// then returns `total`; otherwise the descriptor's offset moves past
+/// them, and it returns `total`.
+pub open spec fn send_end(
+    a: KernelState,
+    b: KernelState,
+    fd: usize,
+    pos: u64,
+    total: u64,
+    ptr: u64,
+    actions: Seq<Action>,
+) -> bool {
+    if ptr != 0 {
+        &&& copies(actions, ptr, le_bytes((pos + total) as u64))
+        &&& b == a.with_pending(Pending::SendDone { total })
+    } else if total == 0 {
+        actions == seq![Action::Return(0)] && b == a.with_pending(Pending::Nothing)
+    } else {
+        &&& actions.len() == 1
+        &&& actions[0] matches Action::Return(r) && file::read_done_spec(
+            a.files(),
+            b.files(),
+            fd,
+            pos,
+            total,
+            total,
+            r,
+        )
+        &&& b.pending() == Pending::Nothing && same_tree(a, b) && b.tty() == a.tty()
     }
 }
 
@@ -4666,6 +4808,8 @@ pub open spec fn syscall_spec(
             ]
             &&& b.pending() == Pending::Write { address, asked, done: 0 }
         }
+    } else if number == SYS_SENDFILE {
+        sendfile_spec(a, b, args, actions)
     } else if number == SYS_WRITEV {
         let fd = args[0] & 0xffff_ffff;
         let (iov, count) = (args[1], args[2] & 0xffff_ffff);
@@ -5317,6 +5461,18 @@ pub open spec fn copied_spec(
             ]
             &&& b.pending() == Pending::Nothing
         },
+        Pending::SendDone { total } => {
+            &&& actions == seq![
+                Action::Return(
+                    if len < 8 {
+                        (-EFAULT) as i64
+                    } else {
+                        total as i64
+                    },
+                ),
+            ]
+            &&& b == a.with_pending(Pending::Nothing)
+        },
         Pending::SigmaskOld => {
             &&& actions == seq![
                 Action::Return(
@@ -5456,6 +5612,48 @@ pub open spec fn copied_spec(
         // A copy nobody asked for changes nothing.
         _ => actions == Seq::<Action>::empty() && b.pending() == a.pending() && b.blocked()
             == a.blocked(),
+    }
+}
+
+/// What the next bytes of a `sendfile` of `asked` bytes of descriptor `fd`,
+/// whose file's data starts at `at`, from offset `pos`, `done` sent, do,
+/// once read from the initramfs as `bytes`: they go to the console, as a
+/// write's do; then it asks for the next, or ends, as [`send_end`] says.
+#[allow(clippy::too_many_arguments, reason = "one per field of the pending state")]
+pub open spec fn send_chunk_spec(
+    a: KernelState,
+    b: KernelState,
+    bytes: Seq<u8>,
+    fd: usize,
+    at: usize,
+    pos: u64,
+    asked: u64,
+    done: u64,
+    ptr: u64,
+    actions: Seq<Action>,
+) -> bool {
+    let want = chunk((asked - done) as u64) as int;
+    let got = if bytes.len() < want {
+        bytes.len() as int
+    } else {
+        want
+    };
+    let total = (done + got) as u64;
+    // The bytes go to the console, as a write's do.
+    // The state, once the bytes went to the console.
+    let m = a.with_tty(b.tty());
+    &&& actions.len() >= 1
+    &&& actions[0] matches Action::Console(sent) && wrote(a.tty(), b.tty(), bytes.take(got), sent@)
+    &&& if got < want || total == asked {
+        send_end(m.with_pending(Pending::Nothing), b, fd, pos, total, ptr, actions.drop_first())
+    } else {
+        &&& actions.drop_first() == seq![
+            Action::ReadFile {
+                at: (at + pos + total) as usize,
+                len: chunk((asked - total) as u64),
+            },
+        ]
+        &&& b == m.with_pending(Pending::SendData { fd, start: at, pos, asked, done: total, ptr })
     }
 }
 
@@ -5684,6 +5882,46 @@ pub open spec fn copied_in_spec(
         } else {
             polled(bytes.take(8 * nfds as int), b, fds, timeout, actions)
         },
+        Pending::SendOffset { fd, ptr, count } => if bytes.len() < 8 {
+            actions == seq![Action::Return((-EFAULT) as i64)] && b == a.with_pending(
+                Pending::Nothing,
+            )
+        } else if le_value(bytes) >= 0x8000_0000_0000_0000 {
+            // A negative offset.
+            actions == seq![Action::Return((-EINVAL) as i64)] && b == a.with_pending(
+                Pending::Nothing,
+            )
+        } else if !(file::is_open(a.files(), fd as u64) && a.fs().inode(
+            file::open_file(a.files(), fd as u64).ino as int,
+        ).kind == Kind::Regular) {
+            // Closed while the copy was pending, which the HAL never lets
+            // happen.
+            actions == seq![Action::Return((-EBADF) as i64)] && b == a.with_pending(
+                Pending::Nothing,
+            )
+        } else {
+            send_start(
+                a.with_pending(Pending::Nothing),
+                b,
+                fd,
+                le_value(bytes),
+                count,
+                ptr,
+                actions,
+            )
+        },
+        Pending::SendData { fd, start: at, pos, asked, done, ptr } => send_chunk_spec(
+            a,
+            b,
+            bytes,
+            fd,
+            at,
+            pos,
+            asked,
+            done,
+            ptr,
+            actions,
+        ),
         Pending::PollAgain { fds, nfds, end, expired } => if bytes.len() < 8 * nfds {
             actions == seq![Action::Return((-EFAULT) as i64)] && b.pending() == Pending::Nothing
         } else {
@@ -5829,7 +6067,7 @@ pub open spec fn changes_files(a: KernelState, event: Event) -> bool {
         Event::Copied { .. } => a.pending() is Read || a.pending() is Dents || a.pending() is Frame,
         Event::CopiedIn { .. } => a.pending() is OpenPath || a.pending() is ExecTable
             || a.pending() is SigmaskNew || a.pending() is SigactionNew || a.pending() is SigReturn
-            || a.pending() is SuspendMask,
+            || a.pending() is SuspendMask || a.pending() is SendData,
     }
 }
 
@@ -5853,7 +6091,7 @@ pub open spec fn changes_tty(a: KernelState, event: Event) -> bool {
     ||| event is Copied && a.pending() is ConsoleOut
     ||| event matches Event::Syscall { number, .. } && number == SYS_READ
     ||| event is CopiedIn && (a.pending() is TermiosIn || a.pending() is WinsizeIn
-        || a.pending() is Write || a.pending() is WritevData)
+        || a.pending() is Write || a.pending() is WritevData || a.pending() is SendData)
 }
 
 /// Whether `event`, with `a` waiting on what it was, may change the current
@@ -6615,6 +6853,8 @@ fn syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> (actions: Ve
                 },
             );
         }
+    } else if number == SYS_SENDFILE {
+        return sendfile(state, args);
     } else if number == SYS_WRITEV {
         let fd = args[0] & 0xffff_ffff;
         let iov = args[1];
@@ -7481,6 +7721,7 @@ fn who_allows_of(state: &KernelState, who: Who, uid: u32, euid: u32) -> (r: bool
 /// in `ended`: a process it ends ends, its ID appended to `ended`, and an
 /// [`Action::Reap`] for it to `actions`.
 #[verifier::spinoff_prover]
+#[verifier::rlimit(20)]
 fn send_to(
     state: &mut KernelState,
     Ghost(a): Ghost<KernelState>,
@@ -14235,6 +14476,18 @@ fn copied(state: &mut KernelState, len: u64) -> (actions: Vec<Action>)
                 ),
             );
         },
+        Pending::SendDone { total } => {
+            state.pending = Pending::Nothing;
+            actions.push(
+                Action::Return(
+                    if len < 8 {
+                        -EFAULT
+                    } else {
+                        total as i64
+                    },
+                ),
+            );
+        },
         Pending::SigmaskOld => {
             state.pending = Pending::Nothing;
             actions.push(
@@ -15165,6 +15418,7 @@ fn send(state: &mut KernelState, bytes: &[u8], got: usize) -> (r: Action)
         final(state).files() == old(state).files(),
         final(state).pending() == old(state).pending(),
         final(state).segments() == old(state).segments(),
+        old(state).but_tty(*final(state)),
         r matches Action::Console(sent) && wrote(
             old(state).tty(),
             final(state).tty(),
@@ -15174,6 +15428,306 @@ fn send(state: &mut KernelState, bytes: &[u8], got: usize) -> (r: Action)
 {
     let chunk = slice_prefix(bytes, got);
     Action::Console(state.tty.output(chunk.as_slice()))
+}
+
+/// `sendfile(out_fd, in_fd, offset, count)`, as [`sendfile_spec`] says.
+fn sendfile(state: &mut KernelState, args: [u64; 6]) -> (actions: Vec<Action>)
+    requires
+        old(state).wf(),
+    ensures
+        final(state).wf(),
+        same_tree(*old(state), *final(state)),
+        final(state).files() == old(state).files(),
+        final(state).tty() == old(state).tty(),
+        sendfile_spec(*old(state), *final(state), args, actions@),
+{
+    reveal(sendfile_spec);
+    let out = args[0] & 0xffff_ffff;
+    let fd = args[1] & 0xffff_ffff;
+    let (ptr, count) = (args[2], args[3]);
+    let mut actions = Vec::new();
+    if !is_writer(&state.files, out) {
+        actions.push(Action::Return(-EBADF));
+        return actions;
+    }
+    let (ino, flags) = match state.files.get(fd) {
+        Some(f) => {
+            proof {
+                assert(state.files.file(state.files.fd(fd as int).unwrap().file as int) is Some);
+            }
+            (f.ino, f.flags)
+        },
+        None => {
+            actions.push(Action::Return(-EBADF));
+            return actions;
+        },
+    };
+    let access = flags & 3;
+    if access != 0 && access != 2 {
+        actions.push(Action::Return(-EBADF));
+        return actions;
+    }
+    if !matches!(state.fs.get(ino).kind, Kind::Regular) {
+        actions.push(Action::Return(-EINVAL));
+        return actions;
+    }
+    if ptr != 0 {
+        if ptr > USER_LIMIT - 8 {
+            actions.push(Action::Return(-EFAULT));
+            return actions;
+        }
+        state.pending = Pending::SendOffset { fd: fd as usize, ptr, count };
+        actions.push(Action::CopyFromUser { address: ptr, len: 8, to: Sink::Kernel });
+        return actions;
+    }
+    let offset = state.files.get(fd).unwrap().offset;
+    send_start_exec(state, fd as usize, offset, count, 0)
+}
+
+/// [`send_len`], computed.
+fn send_len_of(count: u64, pos: u64, len: u64) -> (r: u64)
+    ensures
+        r == send_len(count, pos, len),
+{
+    let c = if count <= MAX_RW_COUNT {
+        count
+    } else {
+        MAX_RW_COUNT
+    };
+    let left = len.saturating_sub(pos);
+    if c <= left {
+        c
+    } else {
+        left
+    }
+}
+
+/// Starts a `sendfile` from descriptor `fd`, a regular file, at `pos`, as
+/// [`send_start`] says.
+fn send_start_exec(state: &mut KernelState, fd: usize, pos: u64, count: u64, ptr: u64) -> (actions:
+    Vec<Action>)
+    requires
+        old(state).wf(),
+        file::is_open(old(state).files(), fd as u64),
+        old(state).fs().inode(file::open_file(old(state).files(), fd as u64).ino as int).kind
+            == Kind::Regular,
+    ensures
+        final(state).wf(),
+        same_tree(*old(state), *final(state)),
+        final(state).files() == old(state).files(),
+        final(state).tty() == old(state).tty(),
+        send_start(*old(state), *final(state), fd, pos, count, ptr, actions@),
+{
+    let ino = state.files.get(fd as u64).unwrap().ino;
+    proof {
+        assert(state.files.file(state.files.fd(fd as int).unwrap().file as int) is Some);
+    }
+    let n = state.fs.get(ino);
+    let (data_at, data_len) = (n.data_at, n.data_len);
+    let asked = send_len_of(count, pos, data_len as u64);
+    if asked == 0 {
+        return send_end_exec(state, fd, pos, 0, ptr);
+    }
+    proof {
+        state.fs.lemma_file_in(state.initramfs_len as int, ino as int);
+    }
+    state.pending = Pending::SendData { fd, start: data_at, pos, asked, done: 0, ptr };
+    let mut actions = Vec::new();
+    actions.push(
+        Action::ReadFile {
+            at: data_at + pos as usize,
+            len: if asked <= CHUNK {
+                asked
+            } else {
+                CHUNK
+            },
+        },
+    );
+    actions
+}
+
+/// Ends a `sendfile` from descriptor `fd`, at `pos`, that sent `total`
+/// bytes, as [`send_end`] says.
+fn send_end_exec(state: &mut KernelState, fd: usize, pos: u64, total: u64, ptr: u64) -> (actions:
+    Vec<Action>)
+    requires
+        old(state).wf(),
+        total <= MAX_RW_COUNT,
+        pos + total <= u64::MAX,
+    ensures
+        final(state).wf(),
+        same_tree(*old(state), *final(state)),
+        final(state).tty() == old(state).tty(),
+        ptr != 0 || total == 0 ==> final(state).files() == old(state).files(),
+        send_end(*old(state), *final(state), fd, pos, total, ptr, actions@),
+{
+    let mut actions = Vec::new();
+    if ptr != 0 {
+        state.pending = Pending::SendDone { total };
+        actions.push(Action::CopyToUser { address: ptr, bytes: le_bytes_of(pos + total) });
+        return actions;
+    }
+    state.pending = Pending::Nothing;
+    if total == 0 {
+        actions.push(Action::Return(0));
+        return actions;
+    }
+    let ghost files = state.files;
+    let r = file::read_done(&state.fs, &mut state.files, fd, pos, total, total);
+    proof {
+        lemma_table_files(
+            state.pid,
+            state.ppid,
+            state.procs@,
+            state.zombies@,
+            state.next_pid,
+            state.frames,
+            state.memory,
+            files,
+            state.fs,
+            state.kernel@,
+            state.files,
+        );
+    }
+    actions.push(Action::Return(r));
+    actions
+}
+
+/// A `sendfile`'s offset, copied in as `bytes`, as [`copied_in_spec`] says.
+fn send_offset(state: &mut KernelState, bytes: &[u8], fd: usize, ptr: u64, count: u64) -> (actions:
+    Vec<Action>)
+    requires
+        old(state).wf(),
+        old(state).pending() == (Pending::SendOffset { fd, ptr, count }),
+    ensures
+        final(state).wf(),
+        same_tree(*old(state), *final(state)),
+        final(state).files() == old(state).files(),
+        final(state).tty() == old(state).tty(),
+        copied_in_spec(*old(state), *final(state), bytes@, actions@),
+{
+    state.pending = Pending::Nothing;
+    let mut actions = Vec::new();
+    if bytes.len() < 8 {
+        actions.push(Action::Return(-EFAULT));
+        return actions;
+    }
+    let pos = read_u64(bytes, 0);
+    if pos >= 0x8000_0000_0000_0000 {
+        actions.push(Action::Return(-EINVAL));
+        return actions;
+    }
+    let ino = match state.files.get(fd as u64) {
+        Some(f) => {
+            proof {
+                assert(state.files.file(state.files.fd(fd as int).unwrap().file as int) is Some);
+            }
+            f.ino
+        },
+        None => {
+            actions.push(Action::Return(-EBADF));
+            return actions;
+        },
+    };
+    if !matches!(state.fs.get(ino).kind, Kind::Regular) {
+        actions.push(Action::Return(-EBADF));
+        return actions;
+    }
+    send_start_exec(state, fd, pos, count, ptr)
+}
+
+/// A `sendfile`'s next bytes, read from the initramfs as `bytes`, as
+/// [`copied_in_spec`] says: they go to the console.
+#[allow(clippy::too_many_arguments, reason = "one per field of the pending state")]
+fn send_data(
+    state: &mut KernelState,
+    bytes: &[u8],
+    fd: usize,
+    at: usize,
+    pos: u64,
+    asked: u64,
+    done: u64,
+    ptr: u64,
+) -> (actions: Vec<Action>)
+    requires
+        old(state).wf(),
+        old(state).pending() == (Pending::SendData { fd, start: at, pos, asked, done, ptr }),
+    ensures
+        final(state).wf(),
+        same_tree(*old(state), *final(state)),
+        send_chunk_spec(
+            *old(state),
+            *final(state),
+            bytes@,
+            fd,
+            at,
+            pos,
+            asked,
+            done,
+            ptr,
+            actions@,
+        ),
+        copied_in_spec(*old(state), *final(state), bytes@, actions@),
+{
+    let want = if asked - done <= CHUNK {
+        asked - done
+    } else {
+        CHUNK
+    };
+    let got = if (bytes.len() as u64) < want {
+        bytes.len() as u64
+    } else {
+        want
+    };
+    let mut actions = Vec::new();
+    let r = send(state, bytes, got as usize);
+    actions.push(r);
+    let ghost sent = match actions@[0] {
+        Action::Console(v) => v@,
+        _ => Seq::empty(),
+    };
+    let total = done + got;
+    let ghost m = *state;
+    proof {
+        assert(wrote(old(state).tty(), m.tty(), bytes@.take(got as int), sent));
+    }
+    if got < want || total == asked {
+        state.pending = Pending::Nothing;
+        proof {
+            assert(*state == m.with_pending(Pending::Nothing));
+        }
+        let mut more = send_end_exec(state, fd, pos, total, ptr);
+        let ghost t = more@;
+        actions.append(&mut more);
+        proof {
+            assert(actions@.drop_first() =~= t);
+        }
+    } else {
+        let left = asked - total;
+        state.pending = Pending::SendData { fd, start: at, pos, asked, done: total, ptr };
+        actions.push(
+            Action::ReadFile {
+                at: at + (pos + total) as usize,
+                len: if left <= CHUNK {
+                    left
+                } else {
+                    CHUNK
+                },
+            },
+        );
+        proof {
+            assert(actions@.drop_first() =~= seq![actions@[1]]);
+            assert(*state == m.with_pending(
+                Pending::SendData { fd, start: at, pos, asked, done: total, ptr },
+            ));
+        }
+    }
+    proof {
+        assert(m == old(state).with_tty(m.tty()));
+        assert(state.tty() == m.tty());
+        assert(actions@[0] matches Action::Console(v) && v@ == sent);
+    }
+    actions
 }
 
 /// Carries on a `write` of `asked` bytes from `address`, `done` written,
@@ -16054,13 +16608,14 @@ fn copied_in(state: &mut KernelState, bytes: &[u8]) -> (actions: Vec<Action>)
             state,
         ).pending() is SigmaskNew || old(state).pending() is SigactionNew || old(
             state,
-        ).pending() is SigReturn || old(state).pending() is SuspendMask) ==> final(state).files()
-            == old(state).files(),
+        ).pending() is SigReturn || old(state).pending() is SuspendMask || old(
+            state,
+        ).pending() is SendData) ==> final(state).files() == old(state).files(),
         !(old(state).pending() is TermiosIn || old(state).pending() is WinsizeIn || old(
             state,
-        ).pending() is Write || old(state).pending() is WritevData) ==> final(state).tty() == old(
+        ).pending() is Write || old(state).pending() is WritevData || old(
             state,
-        ).tty(),
+        ).pending() is SendData) ==> final(state).tty() == old(state).tty(),
         copied_in_spec(*old(state), *final(state), bytes@, actions@),
 {
     let mut actions = Vec::new();
@@ -16079,6 +16634,12 @@ fn copied_in(state: &mut KernelState, bytes: &[u8]) -> (actions: Vec<Action>)
     }
     if let Pending::Write { address, asked, done } = state.pending {
         return write_done(state, bytes, address, asked, done);
+    }
+    if let Pending::SendOffset { fd, ptr, count } = state.pending {
+        return send_offset(state, bytes, fd, ptr, count);
+    }
+    if let Pending::SendData { fd, start: at, pos, asked, done, ptr } = state.pending {
+        return send_data(state, bytes, fd, at, pos, asked, done, ptr);
     }
     if let Pending::WritevData { next, off, done } = state.pending {
         return writev_done(state, bytes, next, off, done);
