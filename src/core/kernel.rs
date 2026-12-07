@@ -3972,7 +3972,20 @@ pub open spec fn copied_in_spec(
             actions == seq![Action::Return((-EINVAL) as i64)] && b.pending() == Pending::Nothing
                 && b.sigactions() == a.sigactions()
         } else {
-            &&& b.sigactions() == a.sigactions().update(sig - 1, sigaction_of(bytes))
+            let h = sigaction_of(bytes).handler;
+            &&& b.sigactions() == a.sigactions().update(
+                sig - 1,
+                sigaction_of(bytes),
+            )
+            // An action that ignores the signal discards it if pending,
+            // blocked or not, as POSIX says and Linux's do_sigaction does.
+            &&& b.signals() == if h == SIG_IGN || (h == SIG_DFL.handler && ignored_by_default(
+                sig,
+            )) {
+                a.signals() & !sig_bit(sig)
+            } else {
+                a.signals()
+            }
             &&& if oact != 0 {
                 &&& actions.len() == 1
                 &&& actions[0] matches Action::CopyToUser { address, bytes } && address == oact
@@ -11573,6 +11586,11 @@ fn copied_in(state: &mut KernelState, bytes: &[u8]) -> (actions: Vec<Action>)
             assert(new == sigaction_of(bytes@));
             assert(state.sigactions@ =~= before.update(sig - 1, sigaction_of(bytes@)));
         }
+        let h = new.handler;
+        if h == SIG_IGN || (h == SIG_DFL.handler && (sig == SIGCHLD || sig == SIGCONT || sig
+            == SIGURG || sig == SIGWINCH)) {
+            state.signals &= !(1u64 << (sig - 1));
+        }
         if oact != 0 {
             state.pending = Pending::Fill { size: SIGACTION_SIZE };
             actions.push(Action::CopyToUser { address: oact, bytes: sigaction_bytes_of(previous) });
@@ -15027,5 +15045,32 @@ mod tests {
             syscall(&mut state, SYS_EXIT, [0; 6]),
             collected(SIGKILL as u16)
         );
+    }
+
+    #[test]
+    fn ignoring_a_signal_discards_it_while_pending() {
+        let mut state = state();
+        run_child(&mut state);
+        let term = 1u64 << (SIGTERM - 1);
+        let chld = 1u64 << (SIGCHLD - 1);
+        state.blocked = term | chld;
+        syscall(&mut state, SYS_KILL, [0, SIGTERM, 0, 0, 0, 0]);
+        syscall(&mut state, SYS_KILL, [0, SIGCHLD, 0, 0, 0, 0]);
+        assert_eq!(state.signals, term | chld);
+        // A handler keeps it pending; SIG_IGN discards it, blocked though
+        // it is; so does SIGCHLD's default action, which ignores it.
+        set_handler(&mut state, SIGTERM, 0x40_1234);
+        assert_eq!(state.signals, term | chld);
+        set_handler(&mut state, SIGTERM, SIG_IGN);
+        set_handler(&mut state, SIGCHLD, 0);
+        assert_eq!(state.signals, 0);
+        // Back to the default, then unblocked: nothing ends the process.
+        set_handler(&mut state, SIGTERM, 0);
+        state.blocked = 0;
+        assert_eq!(
+            syscall(&mut state, SYS_KILL, [0, 0, 0, 0, 0, 0]),
+            [Action::Return(0)]
+        );
+        assert_ne!(state.pid, 1);
     }
 }
