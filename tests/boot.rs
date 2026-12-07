@@ -109,6 +109,12 @@ const SETTLE: Duration = Duration::from_millis(300);
 /// QEMU's exit does not come within [`TIMEOUT`] of the boot, or QEMU exits
 /// with a failure status.
 fn boot_dialogue(cmdline: &str, steps: &[(&str, &[u8])]) -> (String, Vec<Instant>) {
+    boot_paced(cmdline, steps, SETTLE)
+}
+
+/// [`boot_dialogue`], waiting `pause` rather than [`SETTLE`] before it
+/// types.
+fn boot_paced(cmdline: &str, steps: &[(&str, &[u8])], pause: Duration) -> (String, Vec<Instant>) {
     let mut child = qemu(cmdline)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -161,7 +167,7 @@ fn boot_dialogue(cmdline: &str, steps: &[(&str, &[u8])]) -> (String, Vec<Instant
                 );
             }
         }
-        thread::sleep(SETTLE);
+        thread::sleep(pause);
         stdin.write_all(send).expect("QEMU takes the input");
     }
     while receive(&mut output) {}
@@ -815,6 +821,30 @@ fn the_jobs_of_a_shell_that_is_init_are_orphaned() {
         ],
     );
     assert!(!output.contains("Stopped"), "{output:?}");
+    assert!(
+        output.contains("toykernel: init exited with status 0"),
+        "{output:?}"
+    );
+}
+
+#[test]
+#[ignore = "needs the kernel image; run `just kernel-boot-test`"]
+fn a_background_sleep_ends_while_the_shell_waits_at_its_prompt() {
+    // `sleep 2` in the background. A line typed while it sleeps has the
+    // shell run, then wait for input at its prompt, the sleep stored: ticks
+    // reach the core as the HAL waits, so the sleep ends on time, and at the
+    // next line the shell reports it done.
+    let (output, _) = boot_paced(
+        "",
+        &[
+            ("# ", b"sleep 2 &\r"),
+            ("# ", b"\r"),
+            ("# ", b"\r"),
+            ("Done", b"exit\r"),
+        ],
+        Duration::from_millis(1500),
+    );
+    assert!(output.contains("[1]+  Done"), "{output:?}");
     assert!(
         output.contains("toykernel: init exited with status 0"),
         "{output:?}"
