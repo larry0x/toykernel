@@ -3,9 +3,11 @@
 
 pub mod gic;
 mod psci;
+mod signal;
 pub mod timer;
 mod trap;
 
+pub use signal::{pop_signal_frame, push_signal_frame};
 pub use trap::TrapFrame;
 
 pub use psci::system_off;

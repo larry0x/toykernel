@@ -549,15 +549,42 @@ fn a_signal_ends_a_process() {
     // 128 and the signal. Then a middle shell's subshell, in which `$$` is
     // still the middle shell's ID, sends SIGTERM to the middle shell, which
     // waits for it, so is not running: it ends at once, without echoing
-    // `never`, and the subshell goes on. No `=` in the script: the command
-    // line would make the word a variable.
+    // `never`. The subshell goes on, but init, which collects the middle
+    // shell, may end before it echoes `C`, and with init the kernel. No `=`
+    // in the script: the command line would make the word a variable.
     let output = boot(
         r#"init=/bin/sh -c "/bin/sh -c 'kill -TERM $$'; echo A$?; /bin/sh -c '(kill -TERM $$; echo C); echo never'; echo B$?""#,
     );
     assert!(output.contains("A143\n"), "{output}");
-    assert!(output.contains("C\n"), "{output}");
     assert!(output.contains("B143\n"), "{output}");
     // The kernel prints the command line, which has the word.
     assert!(!output.contains("\nnever\n"), "{output}");
     assert!(!output.contains("unimplemented syscall"), "{output}");
+}
+
+#[test]
+#[ignore = "needs the kernel image; run `just kernel-boot-test`"]
+fn a_trap_runs_when_its_signal_arrives() {
+    // The shell's handler for SIGUSR1 runs from the signal frame the HAL
+    // writes, and returns through rt_sigreturn, which restores the
+    // registers; the shell then runs the trap, and goes on.
+    let output = boot(r#"init=/bin/sh -c "trap 'echo caught' USR1; kill -USR1 $$; echo after""#);
+    let caught = output.find("\ncaught\n").expect(&output);
+    let after = output.find("\nafter\n").expect(&output);
+    assert!(caught < after, "{output}");
+    assert!(!output.contains("unimplemented syscall"), "{output}");
+}
+
+#[test]
+#[ignore = "needs the kernel image; run `just kernel-boot-test`"]
+fn a_caught_signal_waits_for_a_waiting_process() {
+    // The child signals the shell, which waits for it, so is not running:
+    // the signal stays pending until the wait ends, then the trap runs.
+    let output = boot(
+        r#"init=/bin/sh -c "trap 'echo got' USR1; /bin/sh -c 'kill -USR1 $PPID; echo sent'; echo done""#,
+    );
+    let sent = output.find("\nsent\n").expect(&output);
+    let got = output.find("\ngot\n").expect(&output);
+    let done = output.find("\ndone\n").expect(&output);
+    assert!(sent < got && got < done, "{output}");
 }
