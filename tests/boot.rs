@@ -871,3 +871,26 @@ fn a_background_job_runs_while_the_shell_waits_at_its_prompt() {
         "{output:?}"
     );
 }
+
+#[test]
+#[ignore = "needs the kernel image; run `just kernel-boot-test`"]
+fn a_stopped_job_hangs_up_when_its_shell_exits() {
+    // A second shell runs a job that traps SIGHUP, stopped by Ctrl-Z. The
+    // second shell's exit leaves the job's group orphaned, with a stopped
+    // member: it gets SIGHUP, then SIGCONT, and its trap runs.
+    let (output, _) = boot_dialogue(
+        "",
+        &[
+            ("# ", b"sh\r"),
+            ("# ", b"sh -c 'trap \"echo HUP; exit\" HUP; sleep 100'\r"),
+            ("sleep 100'\n", b"\x1a"),
+            ("Stopped", b"exit\r"),
+            ("You have stopped jobs.\n", b"exit\r"),
+            ("HUP\n", b"exit\r"),
+        ],
+    );
+    assert!(
+        output.contains("toykernel: init exited with status 0"),
+        "{output:?}"
+    );
+}
