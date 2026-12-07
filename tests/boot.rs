@@ -749,3 +749,31 @@ fn ctrl_c_ends_a_busy_foreground_job() {
         "{output:?}"
     );
 }
+
+#[test]
+#[ignore = "needs the kernel image; run `just kernel-boot-test`"]
+fn ctrl_z_stops_the_foreground_job_and_fg_continues_it() {
+    // Ctrl-Z stops `sleep 100`, and the shell, whose wait4 reports it,
+    // prints the job stopped and its prompt. `fg` continues it in the
+    // foreground, where Ctrl-C ends it.
+    let (output, times) = boot_dialogue(
+        "",
+        &[
+            ("# ", b"sleep 100\r"),
+            ("sleep 100\n", b"\x1a"),
+            ("# ", b"fg\r"),
+            ("fg\nsleep 100\n", b"\x03"),
+            ("# ", b"exit\r"),
+        ],
+    );
+    let back = times[2] - times[1];
+    assert!(back < Duration::from_secs(2), "{back:?}: {output:?}");
+    let back = times[4] - times[3];
+    assert!(back < Duration::from_secs(2), "{back:?}: {output:?}");
+    assert!(output.contains("^Z[1]+  Stopped"), "{output:?}");
+    assert!(
+        output.contains("toykernel: init exited with status 130"),
+        "{output:?}"
+    );
+    assert!(!output.contains("unimplemented syscall"), "{output:?}");
+}
