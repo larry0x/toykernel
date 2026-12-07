@@ -394,9 +394,14 @@ Prove that the MMU's four-level walk over the descriptors the HAL writes to the 
 
 ### Step 7e: waits that give way
 
-- **Delivers:** a process waiting on the console, sleeping, or in `ppoll` gives way to the other processes that may run, so a background job runs while the shell waits at its prompt (today it keeps the CPU, as step 7c2b left it).
-- **Proofs:** a process waiting on the console runs again once input completes its read, a signal interrupts it, or the scheduler picks it; no runnable process waits while another holds the CPU in a wait.
-- **Boot test:** without `init=`, at the prompt, `cat &`, then Enter: the shell reports the job stopped by `SIGTTIN`, with no foreground command to wait for.
+- **Delivers:**
+  - Stored waits (`procs::On`): a process that is not running may wait, besides children, on a line for a read of the console, the end of a sleep, or an entry of a `ppoll`. Typed input that leaves the console with a line marks the waits on it ready, as Linux wakes the tty's readers (`procs::hear`, in `typed_spec`); a tick, which now carries the time since boot, and a `Time` event mark the sleeps and `ppoll`s whose end passed as expired (`procs::time_all`, `expired`). A woken wait may run (`procs::runnable`, `procs::woken`). Resumed, a read of the console runs again; a sleep returns 0; a `ppoll` asks for its entries again (`Pending::PollAgain`, `repolled`) and is done if one returns events or its end passed, or waits on; a caught signal before interrupts each as Linux's `ERESTARTSYS`, `ERESTART_RESTARTBLOCK`, and `ERESTARTNOHAND` do (`resumed`).
+  - Giving way (`give_way`, `yield_spec`): after the event and any handler, if the running process would wait in the HAL (on the console, a sleep, a `ppoll`, or alone in `rt_sigsuspend`, as `wait_of` says) and another process may run, it waits as a stored process, and the next runs. With no process to run, the first that waits on the console, a sleep, or a `ppoll` runs, to wait in the HAL (`procs::idle`, `procs::picked`, `procs::pick`, in `block_spec`, `exit_spec`, and `stop_spec`); the kernel halts only when every process waits on children or is stopped.
+  - Ticks reach the core while the HAL waits, with the time, which may wake a stored wait; the core has the HAL wait on otherwise (`tick_spec`, `rewait`). `step`'s frame conditions on the current directory and the descriptors hold before giving way.
+- **Proofs:** waking and expiring change only what stored processes wait on, which keeps the process table's invariants (`lemma_waits_only`); a process gives way only to one that may run, and the next process is the first that may run, or, with none, the first idle one (`procs::picked`); the scheduler's fairness still holds (`tick`'s proof, with waits other than for children).
+- **Boot tests:** without `init=`, at the prompt, `cat &`, then Enter: `cat` runs while the shell waits, stops by `SIGTTIN`, and the shell prints `[1]+  Stopped (tty input)`. `sleep 2 &`, then Enter after 1.5 seconds, then Enter after 1.5 more: the sleep ends while the shell waits at its prompt, and the shell prints `[1]+  Done`. A new helper, `boot_paced`, pauses a chosen time before each line.
+- **Checks:** unit tests resume a stored sleep, read, and `ppoll`, woken, not woken, and interrupted by a caught signal with and without `SA_RESTART`; wake a read and a `ppoll` with entries by a typed line, not by part of one, nor a `ppoll` without entries; expire a sleep by a tick at its end; run a sleeping child, to sleep in the HAL, when its parent waits for it; have a reader give way to a process that may run, and run again once a line arrives; have a process waiting alone wait on at a tick, then give way to a sleeper the tick wakes. As controls, `first_runnable` ignoring woken waits, input not waking `ppoll`s, or `pick` never falling back to an idle process makes Verus reject the code and a unit test fail; the HAL's wait for input ignoring ticks makes the background sleep's boot test fail; no giving way makes both new boot tests fail.
+- **Shortcuts:** a stored sleep or `ppoll` whose end passes while another process runs expires at the next tick, every 10 ms, and a woken process waits for the running one's time slice to end, where Linux's high-resolution timers and wakeup preemption may run it sooner. A read of the console woken by a line, with a caught signal pending, runs again after the handler, where Linux would return the line first.
 - **Manual check:** run `just kernel-run`. Type `cat &`, press Enter, press Enter again, and check for `[1]+  Stopped (tty input)`.
 
 ### Step 7f: hang-ups, and the rest of job control
@@ -424,6 +429,7 @@ Where the kernel knowingly behaves otherwise than Linux, and no step above bring
   - A zombie keeps only its process group: `kill`, `getpgid`, and `getsid` do not find it, and it leaves its group and session at once.
   - A parent that ignores `SIGCHLD`, or asks `SA_NOCLDWAIT`, still gets zombies, which Linux reaps at once.
   - `wait4` looks at zombies before stopped children, where Linux looks at each child in turn.
+  - A stored sleep or `ppoll` whose end passes while another process runs expires at the next tick, every 10 ms, and a woken process waits for the running one's time slice to end, where Linux's high-resolution timers and wakeup preemption may run it sooner.
 - **Credentials:** root has every capability, as none is modelled; no supplementary groups; no saved user ID, the effective one standing for it in `kill`'s permission.
 - **Signals:**
   - A real-time signal sent again while pending is not queued again.
@@ -432,6 +438,7 @@ Where the kernel knowingly behaves otherwise than Linux, and no step above bring
   - `ppoll`'s signal mask is checked for its size, then neither read nor applied.
   - Typed signals are lost while the running process writes a result to user memory, or waits on anything but the console, a sleep, `ppoll`, or `rt_sigsuspend`.
   - An interrupted sleep does not write the time left to `nanosleep`'s `rem`, and a stopped one starts over once it continues.
+  - A read of the console woken by a line, with a caught signal pending, runs again after the handler, where Linux returns the line first.
   - A process alone in `rt_sigsuspend` does not stop, its stop signal pending; a stop signal that arrives with a caught one, while the running process waits, stays pending after the handler's interruption.
 - **Memory:** no `MAP_FIXED`; a shared anonymous mapping is private, so a forked child gets a copy; `mprotect` has no `PROT_GROWSDOWN` nor `PROT_GROWSUP`, which give `EINVAL`, and a failure changes no page, where Linux may have changed the first ones.
 - **Files:**
@@ -480,6 +487,6 @@ Where the kernel knowingly behaves otherwise than Linux, and no step above bring
 | 7d2a: stopped processes | done |
 | 7d2b: background use of the terminal | done |
 | 7d2c1: orphaned process groups | done |
-| 7e: waits that give way | not started |
+| 7e: waits that give way | done |
 | 7f: hang-ups, and the rest of job control | not started |
 | 8: target utilities and differential testing | not started |
