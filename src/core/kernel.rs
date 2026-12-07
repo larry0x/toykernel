@@ -4364,6 +4364,38 @@ pub open spec fn back_to_user(m: KernelState, acts: Seq<Action>) -> bool {
         || acts.last() is Halt || acts.last() is Exit))
 }
 
+/// What `b` and `actions` do after `acts` take the kernel to `m`, once any
+/// handler is set up: on the way back to user code, the terminal's stop
+/// signals of an orphaned group are discarded, as [`unstopped`] says, and a
+/// stop signal that stops the running process stops it, as [`stop_of`] and
+/// [`stop_spec`] say, as Linux's `get_signal` does: so a stop signal stops
+/// its process once unblocked, or once its action becomes the default.
+pub open spec fn halt_spec(
+    m: KernelState,
+    b: KernelState,
+    acts: Seq<Action>,
+    actions: Seq<Action>,
+) -> bool {
+    if back_to_user(m, acts) {
+        let rest = unstopped(m.signals(), m.blocked(), m.sigactions(), orphaned(m));
+        exists|e: KernelState| #[trigger]
+            but_signals(m, e) && e.signals() == rest && e.procs() == m.procs() && e.zombies()
+                == m.zombies() && e.ppid() == m.ppid() && e.ctty() == m.ctty() && e.pending()
+                == m.pending() && match stop_of(
+                rest,
+                m.blocked(),
+                m.sigactions(),
+                m.pid() == INIT,
+            ) {
+                Some(s) => actions.len() >= acts.len() && actions.take(acts.len() as int) == acts
+                    && stop_spec(e, b, s, actions.skip(acts.len() as int)),
+                None => actions == acts && b == e,
+            }
+    } else {
+        actions == acts && b == m
+    }
+}
+
 /// What `b` and `actions` do after `acts` take the kernel to `m`: on the
 /// way back to user code, the handler of the lowest pending signal the
 /// process does not block and has a handler for runs, as Linux's
@@ -5894,13 +5926,25 @@ pub fn step(state: &mut KernelState, event: Event) -> (actions: Vec<Action>)
         // process that runs, on the way back to user code; the current
         // directory and the descriptors change only as the event may change
         // them, before giving way.
-        exists|m: KernelState, n: KernelState, acts: Seq<Action>, acts2: Seq<Action>|
-            event_spec(*old(state), m, event, acts) && #[trigger] yield_spec(m, n, acts, acts2)
-                && caught_spec(n, *final(state), acts2, actions@) && (!changes_cwd(
-                *old(state),
-                event,
-            ) ==> m.cwd() == old(state).cwd()) && (!changes_files(*old(state), event) ==> m.files()
-                == old(state).files()),
+        exists|
+            m: KernelState,
+            n: KernelState,
+            n2: KernelState,
+            n3: KernelState,
+            acts: Seq<Action>,
+            acts2: Seq<Action>,
+            acts3: Seq<Action>,
+            acts4: Seq<Action>,
+        |
+            #![trigger yield_spec(m, n, acts, acts2), caught_spec(n, n2, acts2, acts3), halt_spec(n2, n3, acts3, acts4)]
+            event_spec(*old(state), m, event, acts) && yield_spec(m, n, acts, acts2) && caught_spec(
+                n,
+                n2,
+                acts2,
+                acts3,
+            ) && halt_spec(n2, n3, acts3, acts4) && caught_spec(n3, *final(state), acts4, actions@)
+                && (!changes_cwd(*old(state), event) ==> m.cwd() == old(state).cwd()) && (
+            !changes_files(*old(state), event) ==> m.files() == old(state).files()),
 {
     let mut actions = match event {
         Event::Syscall { number, args } => syscall(state, number, args),
@@ -5922,9 +5966,18 @@ pub fn step(state: &mut KernelState, event: Event) -> (actions: Vec<Action>)
     let ghost n = *state;
     let ghost acts2 = actions@;
     deliver_caught(state, &mut actions);
+    let ghost n2 = *state;
+    let ghost acts3 = actions@;
+    halt_if_stopped(state, &mut actions);
+    // The handler of the process that runs in place of one that stopped.
+    let ghost n3 = *state;
+    let ghost acts4 = actions@;
+    deliver_caught(state, &mut actions);
     proof {
+        assert(halt_spec(n2, n3, acts3, acts4));
         assert(event_spec(*old(state), m, event, acts));
         assert(yield_spec(m, n, acts, acts2));
+        assert(caught_spec(n, n2, acts2, acts3));
         assert(!changes_cwd(*old(state), event) ==> m.cwd() == old(state).cwd());
         assert(!changes_files(*old(state), event) ==> m.files() == old(state).files());
     }
@@ -6143,6 +6196,62 @@ fn hear_waits(state: &mut KernelState)
     proof {
         lemma_waits_only(a, state.procs@);
         assert(a.but_procs(*state));
+    }
+}
+
+/// Stops the running process, on its way back to user code, by a stop
+/// signal that stops it, as [`halt_spec`] says.
+fn halt_if_stopped(state: &mut KernelState, actions: &mut Vec<Action>)
+    requires
+        old(state).wf(),
+    ensures
+        final(state).wf(),
+        same_fs(*old(state), *final(state)),
+        final(state).tty() == old(state).tty(),
+        halt_spec(*old(state), *final(state), old(actions)@, final(actions)@),
+{
+    let waits =
+        matches!(
+        actions.last(),
+        Some(Action::Block) | Some(Action::SleepUntil(_)) | Some(Action::Halt) | Some(Action::Exit(_))
+    );
+    if !(matches!(state.pending, Pending::Nothing) && !waits) {
+        return;
+    }
+    let ghost m = *state;
+    let init = state.pid == INIT;
+    let orphan = orphan_group_of(state, state.job.pgid);
+    let rest = unstopped_of(state.signals, state.blocked, &state.sigactions, orphan);
+    proof {
+        reveal(signals_ok);
+        lemma_settled_unstopped(m.signals, m.blocked, m.sigactions@, init, orphan);
+        lemma_signals_running(
+            m.signals,
+            m.blocked,
+            m.sigactions@,
+            m.pid,
+            m.procs@,
+            rest,
+            m.blocked,
+            m.sigactions@,
+        );
+    }
+    state.signals = rest;
+    let ghost e = *state;
+    if let Some(s) = stop_of_exec(rest, state.blocked, &state.sigactions, init) {
+        let ghost acts = actions@;
+        let mut more = stop_running(state, s);
+        let ghost t = more@;
+        actions.append(&mut more);
+        proof {
+            assert(actions@.take(acts.len() as int) =~= acts);
+            assert(actions@.skip(acts.len() as int) =~= t);
+            assert(but_signals(m, e));
+        }
+        return;
+    }
+    proof {
+        assert(but_signals(m, e));
     }
 }
 
@@ -18740,6 +18849,41 @@ mod tests {
     }
 
     #[test]
+    fn a_stop_signal_stops_its_process_once_unblocked() {
+        let tstp = 1u64 << (SIGTSTP - 1);
+        let unblock = |state: &mut KernelState| {
+            syscall(state, SYS_RT_SIGPROCMASK, [SIG_UNBLOCK, 0x1000, 0, 8, 0, 0]);
+            copied_in(state, &tstp.to_le_bytes())
+        };
+        // A job blocks SIGTSTP, which arrives: it stays pending; unblocked,
+        // it stops the job once its call returns, and its parent, whose
+        // wait runs again after its SIGCHLD handler, runs.
+        let mut state = state();
+        let (parent, job) = run_job(&mut state, true);
+        state.blocked = tstp;
+        state.signals = tstp;
+        let mut stops = vec![Action::Return(0)];
+        stops.extend(parent_told());
+        stops[1] = Action::Switch {
+            pid: parent,
+            save: true,
+        };
+        assert_eq!(unblock(&mut state), stops);
+        let stopped = state.procs.iter().find(|p| p.pid == job).unwrap();
+        assert_eq!(
+            (stopped.stopped.unwrap().sig, stopped.signals),
+            (SIGTSTP, 0)
+        );
+        // In an orphaned group, as a child of init, it is discarded.
+        let mut state = super::tests::state();
+        run_child(&mut state);
+        state.blocked = tstp;
+        state.signals = tstp;
+        assert_eq!(unblock(&mut state), [Action::Return(0)]);
+        assert_eq!(state.signals, 0);
+    }
+
+    #[test]
     fn a_tick_waits_for_the_slice_and_another_process() {
         let mut state = state();
         // Alone, the process runs on, its slice restarting.
@@ -20342,7 +20486,8 @@ mod tests {
         }
         assert_eq!(state.signals, term | chld | stop);
         // Unblocking SIGCHLD and SIGTSTP: the first, ignored by default,
-        // goes; the second stays, as no process stops yet.
+        // goes; the second too, as the child of init is in an orphaned
+        // group, where the terminal's stop signals stop nothing.
         let unblock = |state: &mut KernelState, set: u64| {
             assert_eq!(
                 syscall(state, SYS_RT_SIGPROCMASK, [SIG_UNBLOCK, 0x1000, 0, 8, 0, 0]),
@@ -20360,7 +20505,7 @@ mod tests {
             )
         };
         assert_eq!(unblock(&mut state, chld | stop), [Action::Return(0)]);
-        assert_eq!(state.signals, term | stop);
+        assert_eq!(state.signals, term);
         // Unblocking SIGTERM ends the process.
         assert_eq!(unblock(&mut state, term), collected(SIGTERM as u16));
     }
