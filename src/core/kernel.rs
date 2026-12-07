@@ -2655,9 +2655,9 @@ fn utsname() -> (r: Vec<u8>)
 /// `CLOCK_TAI`, whose offset Linux starts at 0), `Some(false)` for those of
 /// the time since boot (`CLOCK_MONOTONIC`, `_RAW`, `_COARSE`,
 /// `CLOCK_BOOTTIME`, `_ALARM`, and the CPU-time clocks), `None` for others.
-/// shortcut: the CPU-time clocks count the time since boot, as if the one
-/// process never waited; count each process's own time with step 6's
-/// scheduler.
+/// shortcut: the CPU-time clocks count the time since boot, as if the
+/// process never waited; count each process's own time when a program
+/// relies on it.
 pub open spec fn clock_kind(id: u64) -> Option<bool> {
     if id == 0 || id == 5 || id == 8 || id == 11 {
         Some(true)
@@ -3213,8 +3213,8 @@ pub open spec fn ignores(a: KernelState, sig: u64) -> bool {
 /// which Linux's `__tty_check_change` gives `EIO` rather than a signal that
 /// would stop it for good.
 /// shortcut: only init's group counts, as init's parent is outside its
-/// session; Linux counts any group whose members' parents are all in it or
-/// outside its session.
+/// session, until step 7d2c, which counts any group whose members, but
+/// init's children, have their parents in it or outside its session.
 pub open spec fn orphaned(a: KernelState) -> bool {
     a.pid() == INIT
 }
@@ -3511,7 +3511,7 @@ pub open spec fn stop_of(signals: u64, blocked: u64, actions: Seq<SigAction>, in
 /// stopped; otherwise, unless stopped, the signal [`stop_of`] says stops
 /// it, no longer pending.
 /// shortcut: a process in an orphaned process group stops too, where Linux
-/// discards `SIGTSTP`, `SIGTTIN`, and `SIGTTOU` for it.
+/// discards `SIGTSTP`, `SIGTTIN`, and `SIGTTOU` for it, until step 7d2c.
 pub open spec fn stop_cont(p: Proc, sig: u64, rest: u64) -> (Proc, bool) {
     if sig == SIGCONT {
         (Proc { signals: rest, stopped: None, ..p }, p.stopped is Some)
@@ -3913,9 +3913,8 @@ pub open spec fn stops(sig: u64) -> bool {
 /// `get_signal` takes them, lowest first, a signal it blocks stays; one it
 /// ignores, or whose default action ignores it, or init's with the default
 /// action, goes; the first other one with the default action ends it.
-/// shortcut: a signal with a handler stays pending, until step 7c2 runs
-/// handlers; one whose default action stops the process too, until step
-/// 7d.
+/// A signal with a handler stays, for [`caught_spec`]; one whose default
+/// action stops the process too, for [`stop_of`].
 pub open spec fn delivery(
     signals: u64,
     blocked: u64,
@@ -6150,8 +6149,8 @@ fn clock_syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> (actio
     } else if number == SYS_PPOLL {
         let (fds, nfds, tsp) = (args[0], args[1] & 0xffff_ffff, args[2]);
         // shortcut: the signal mask is checked for its size, then neither
-        // copied nor applied, as no signal is delivered yet; step 7c applies
-        // it while the call waits.
+        // copied nor applied; apply it while the call waits when a program
+        // relies on it.
         let bad = (args[3] != 0 && args[4] != 8) || nfds > MAX_FDS as u64;
         if tsp != 0 {
             if tsp > USER_LIMIT - 16 {
@@ -12083,8 +12082,8 @@ fn memory_op(state: &mut KernelState, number: u64, args: [u64; 6]) -> (actions: 
         // them.
         actions.push(Action::Return(-EINVAL));
     } else {
-        // shortcut: a shared anonymous mapping is private: there is one
-        // process to share it with; share it when `fork` comes.
+        // shortcut: a shared anonymous mapping is private, so a forked child
+        // gets a copy; share it when a program relies on it.
         let pages = (len + PAGE - 1) / PAGE;
         let mapping = if prot & (PROT_READ | PROT_WRITE | PROT_EXEC) == 0 {
             None
