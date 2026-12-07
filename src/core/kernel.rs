@@ -546,6 +546,10 @@ pub enum Pending {
     SigReturn,
     /// An `rt_sigsuspend` reading its mask.
     SuspendMask,
+    /// An `rt_sigsuspend` waiting, with no other process to run, until a
+    /// signal arrives; then the mask `saved` comes back once its handler
+    /// returns.
+    Suspended { saved: u64 },
     /// A `ppoll` writing back the returned events of entry `entry` of those at
     /// `fds`, which the state keeps with them, after which it writes the
     /// next entry's, or returns `count`.
@@ -2175,6 +2179,12 @@ pub open spec fn input_spec(
         Pending::Sleeping { deadline } => {
             // The sleep goes on.
             &&& actions == seq![actions[0], Action::SleepUntil(deadline)]
+            &&& b.pending() == a.pending()
+            &&& b.tty().typing() == typed && b.tty().taken() == t.taken()
+        },
+        Pending::Suspended { .. } => {
+            // The wait goes on: no typed byte signals yet.
+            &&& actions == seq![actions[0], Action::Block]
             &&& b.pending() == a.pending()
             &&& b.tty().typing() == typed && b.tty().taken() == t.taken()
         },
@@ -4605,6 +4615,17 @@ pub open spec fn copied_in_spec(
                     // ERESTARTNOHAND, then its handler.
                     &&& actions == seq![Action::Return((-EINTR) as i64)]
                     &&& b == a.with_mask(mask, rest).with_saved(Some(a.blocked()))
+                } else if forall|k: int|
+                    0 <= k < a.procs().len() ==> !procs::runnable(
+                        #[trigger] a.procs()[k],
+                        a.zombies(),
+                    ) {
+                    // With no other process to run, the kernel waits, the
+                    // process sleeping, as Linux's would, rather than stop.
+                    &&& actions == seq![Action::Block]
+                    &&& b == a.with_mask(mask, rest).with_pending(
+                        Pending::Suspended { saved: a.blocked() },
+                    )
                 } else {
                     // It waits for one, for no child, others running.
                     block_spec(
@@ -11616,6 +11637,11 @@ fn input(state: &mut KernelState, bytes: &[u8]) -> (actions: Vec<Action>)
         proof {
             assert(actions@ =~= seq![actions@[0], Action::SleepUntil(deadline)]);
         }
+    } else if let Pending::Suspended { .. } = state.pending {
+        actions.push(Action::Block);
+        proof {
+            assert(actions@ =~= seq![actions@[0], Action::Block]);
+        }
     } else if let Pending::Polling { fds, end } = state.pending {
         let mut more = poll_input(state, fds, end);
         let ghost goes_on = more@;
@@ -12481,6 +12507,11 @@ fn suspend_mask(state: &mut KernelState, bytes: &[u8]) -> (actions: Vec<Action>)
     if next_caught_of(rest, mask, &state.sigactions).is_some() {
         state.saved = Some(old_mask);
         actions.push(Action::Return(-EINTR));
+        return actions;
+    }
+    if procs::first_runnable(state.procs.as_slice(), state.zombies.as_slice()).is_none() {
+        state.pending = Pending::Suspended { saved: old_mask };
+        actions.push(Action::Block);
         return actions;
     }
     block(
@@ -16750,5 +16781,23 @@ mod tests {
         state.blocked = term;
         syscall(&mut state, SYS_KILL, [0, SIGTERM, 0, 0, 0, 0]);
         assert_eq!(sigsuspend(&mut state, 0), collected(SIGTERM as u16));
+    }
+
+    #[test]
+    fn rt_sigsuspend_alone_sleeps_rather_than_stop_the_kernel() {
+        let mut state = state();
+        // No other process to run, and no signal pending: the kernel waits,
+        // echoing typed bytes, the process sleeping.
+        assert_eq!(sigsuspend(&mut state, 0), [Action::Block]);
+        assert_eq!(state.pending, Pending::Suspended { saved: 0 });
+        assert_eq!(
+            step(
+                &mut state,
+                Event::Input {
+                    bytes: b"a".to_vec()
+                }
+            ),
+            [Action::Console(b"a".to_vec()), Action::Block]
+        );
     }
 }
