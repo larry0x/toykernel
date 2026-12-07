@@ -1065,6 +1065,7 @@ impl KernelState {
 
     /// What the running process keeps true, apart from the processes.
     closed spec fn base_wf(&self) -> bool {
+        &&& signals_ok(self.signals, self.blocked, self.sigactions@, self.pid, self.procs@)
         &&& self.memory.wf()
         &&& self.memory.fits(self.frames)
         &&& self.ticks < QUANTUM
@@ -1328,6 +1329,8 @@ impl KernelState {
                     || procs::owned_by(state.procs@, f) by {}
             assert forall|i: int| 0 <= i < MAX_FDS implies #[trigger] state.files.others(i)
                 == procs::shared(state.procs@, i) by {}
+            reveal(signals_ok);
+            lemma_settled_none(0, state.sigactions@, true);
         }
         state
     }
@@ -2969,16 +2972,323 @@ pub open spec fn kill_selects(a: KernelState, target: i32, pid: u32, pgid: u32) 
     }
 }
 
-/// Process `p`, once `kill(target, sig)` from the running process of `a`
-/// reaches it, if it selects it and may signal it.
-pub open spec fn signalled(a: KernelState, target: i32, sig: u64, p: Proc) -> Proc {
-    if kill_selects(a, target, p.pid, p.job.pgid) && may_signal(a, p.uid, p.euid) {
-        Proc {
-            signals: sent(p.signals, discards(p.blocked, p.sigactions@, p.pid == INIT, sig), sig),
-            ..p
+/// Whether handler `h` is a function of the program's: neither `SIG_DFL`
+/// nor `SIG_IGN`.
+pub open spec fn catches(h: u64) -> bool {
+    h != SIG_DFL.handler && h != SIG_IGN
+}
+
+/// Whether a process with pending `signals`, blocking `blocked`, with
+/// `actions`, init if `init`, has no pending signal delivery would end it
+/// by, or discard: each it does not block has a handler, or stops it by
+/// default, and it is not init.
+pub open spec fn settled(signals: u64, blocked: u64, actions: Seq<SigAction>, init: bool) -> bool {
+    forall|sig: u64|
+        1 <= sig <= NSIG && #[trigger] (signals & !blocked & sig_bit(sig)) != 0 ==> catches(
+            actions[sig - 1].handler,
+        ) || (actions[sig - 1].handler == SIG_DFL.handler && stops(sig) && !init)
+}
+
+/// Whether the running process, with pending `signals`, blocking
+/// `blocked`, with `actions`, as `pid`, and each process of `procs`, has its
+/// signals [`settled`].
+#[verifier::opaque]
+pub open spec fn signals_ok(
+    signals: u64,
+    blocked: u64,
+    actions: Seq<SigAction>,
+    pid: u32,
+    procs: Seq<Proc>,
+) -> bool {
+    &&& settled(signals, blocked, actions, pid == INIT)
+    &&& forall|k: int|
+        0 <= k < procs.len() ==> settled(
+            (#[trigger] procs[k]).signals,
+            procs[k].blocked,
+            procs[k].sigactions@,
+            procs[k].pid == INIT,
+        )
+}
+
+/// Processes with the same signals, masks, actions, and IDs, one for one,
+/// keep [`signals_ok`].
+proof fn lemma_signals_same(
+    signals: u64,
+    blocked: u64,
+    actions: Seq<SigAction>,
+    pid: u32,
+    procs: Seq<Proc>,
+    procs2: Seq<Proc>,
+)
+    requires
+        signals_ok(signals, blocked, actions, pid, procs),
+        procs2.len() == procs.len(),
+        forall|k: int|
+            0 <= k < procs.len() ==> (#[trigger] procs2[k]).signals == procs[k].signals
+                && procs2[k].blocked == procs[k].blocked && procs2[k].sigactions@
+                == procs[k].sigactions@ && procs2[k].pid == procs[k].pid,
+    ensures
+        signals_ok(signals, blocked, actions, pid, procs2),
+{
+    reveal(signals_ok);
+    assert forall|k: int| 0 <= k < procs2.len() implies settled(
+        (#[trigger] procs2[k]).signals,
+        procs2[k].blocked,
+        procs2[k].sigactions@,
+        procs2[k].pid == INIT,
+    ) by {
+        assert(settled(
+            procs[k].signals,
+            procs[k].blocked,
+            procs[k].sigactions@,
+            procs[k].pid == INIT,
+        ));
+    }
+}
+
+/// A new process with no pending signal keeps [`signals_ok`].
+proof fn lemma_signals_push(
+    signals: u64,
+    blocked: u64,
+    actions: Seq<SigAction>,
+    pid: u32,
+    procs: Seq<Proc>,
+    child: Proc,
+)
+    requires
+        signals_ok(signals, blocked, actions, pid, procs),
+        child.signals == 0,
+    ensures
+        signals_ok(signals, blocked, actions, pid, procs.push(child)),
+{
+    reveal(signals_ok);
+    lemma_settled_none(child.blocked, child.sigactions@, child.pid == INIT);
+    let p2 = procs.push(child);
+    assert forall|k: int| 0 <= k < p2.len() implies settled(
+        (#[trigger] p2[k]).signals,
+        p2[k].blocked,
+        p2[k].sigactions@,
+        p2[k].pid == INIT,
+    ) by {
+        if k < procs.len() {
+            assert(p2[k] == procs[k]);
         }
+    }
+}
+
+/// Process `k` running in place of the running process, which goes last
+/// among the others as `out`, with its signals, keeps [`signals_ok`].
+proof fn lemma_signals_switch(
+    signals: u64,
+    blocked: u64,
+    actions: Seq<SigAction>,
+    pid: u32,
+    procs: Seq<Proc>,
+    k: int,
+    out: Proc,
+)
+    requires
+        signals_ok(signals, blocked, actions, pid, procs),
+        0 <= k < procs.len(),
+        out.signals == signals && out.blocked == blocked && out.sigactions@ == actions && out.pid
+            == pid,
+    ensures
+        signals_ok(
+            procs[k].signals,
+            procs[k].blocked,
+            procs[k].sigactions@,
+            procs[k].pid,
+            procs.remove(k).push(out),
+        ),
+{
+    reveal(signals_ok);
+    let p2 = procs.remove(k).push(out);
+    assert(settled(procs[k].signals, procs[k].blocked, procs[k].sigactions@, procs[k].pid == INIT));
+    assert forall|j: int| 0 <= j < p2.len() implies settled(
+        (#[trigger] p2[j]).signals,
+        p2[j].blocked,
+        p2[j].sigactions@,
+        p2[j].pid == INIT,
+    ) by {
+        if j < k {
+            assert(p2[j] == procs[j]);
+        } else if j < procs.len() - 1 {
+            assert(p2[j] == procs[j + 1]);
+        }
+    }
+}
+
+/// Process `k` running in place of the running process, which ends, its
+/// children given to init, keeps [`signals_ok`].
+proof fn lemma_signals_retire(
+    signals: u64,
+    blocked: u64,
+    actions: Seq<SigAction>,
+    pid: u32,
+    procs: Seq<Proc>,
+    k: int,
+)
+    requires
+        signals_ok(signals, blocked, actions, pid, procs),
+        0 <= k < procs.len(),
+    ensures
+        ({
+            let rp = procs::adopt_procs(procs, pid);
+            signals_ok(rp[k].signals, rp[k].blocked, rp[k].sigactions@, rp[k].pid, rp.remove(k))
+        }),
+{
+    reveal(signals_ok);
+    let rp = procs::adopt_procs(procs, pid);
+    assert(settled(procs[k].signals, procs[k].blocked, procs[k].sigactions@, procs[k].pid == INIT));
+    let p2 = rp.remove(k);
+    assert forall|j: int| 0 <= j < p2.len() implies settled(
+        (#[trigger] p2[j]).signals,
+        p2[j].blocked,
+        p2[j].sigactions@,
+        p2[j].pid == INIT,
+    ) by {
+        let i = if j < k {
+            j
+        } else {
+            j + 1
+        };
+        assert(p2[j] == rp[i]);
+        assert(settled(
+            procs[i].signals,
+            procs[i].blocked,
+            procs[i].sigactions@,
+            procs[i].pid == INIT,
+        ));
+    }
+}
+
+/// Process `k` replaced by one whose signals are settled keeps
+/// [`signals_ok`].
+proof fn lemma_signals_update(
+    signals: u64,
+    blocked: u64,
+    actions: Seq<SigAction>,
+    pid: u32,
+    procs: Seq<Proc>,
+    k: int,
+    q: Proc,
+)
+    requires
+        signals_ok(signals, blocked, actions, pid, procs),
+        0 <= k < procs.len(),
+        settled(q.signals, q.blocked, q.sigactions@, q.pid == INIT),
+    ensures
+        signals_ok(signals, blocked, actions, pid, procs.update(k, q)),
+{
+    reveal(signals_ok);
+    let p2 = procs.update(k, q);
+    assert forall|j: int| 0 <= j < p2.len() implies settled(
+        (#[trigger] p2[j]).signals,
+        p2[j].blocked,
+        p2[j].sigactions@,
+        p2[j].pid == INIT,
+    ) by {
+        if j != k {
+            assert(p2[j] == procs[j]);
+        }
+    }
+}
+
+/// The running process with settled signals keeps [`signals_ok`].
+proof fn lemma_signals_running(
+    signals: u64,
+    blocked: u64,
+    actions: Seq<SigAction>,
+    pid: u32,
+    procs: Seq<Proc>,
+    signals2: u64,
+    blocked2: u64,
+    actions2: Seq<SigAction>,
+)
+    requires
+        signals_ok(signals, blocked, actions, pid, procs),
+        settled(signals2, blocked2, actions2, pid == INIT),
+    ensures
+        signals_ok(signals2, blocked2, actions2, pid, procs),
+{
+    reveal(signals_ok);
+}
+
+/// No pending signal is settled.
+proof fn lemma_settled_none(blocked: u64, actions: Seq<SigAction>, init: bool)
+    ensures
+        settled(0, blocked, actions, init),
+{
+    assert forall|sig: u64| 1 <= sig <= NSIG implies #[trigger] (0u64 & !blocked & sig_bit(sig))
+        == 0 by {
+        let y = sig_bit(sig);
+        assert(0u64 & !blocked & y == 0) by (bit_vector);
+    }
+}
+
+/// Clearing bit `f` leaves every other bit as it was, and clears bit `f`.
+proof fn lemma_bit_clear(s: u64, b: u64, f: u64, g: u64)
+    requires
+        1 <= f <= NSIG,
+        1 <= g <= NSIG,
+    ensures
+        ((s & !sig_bit(f)) & !b & sig_bit(g) == 0) == (f == g || s & !b & sig_bit(g) == 0),
+{
+    let (x, y) = ((f - 1) as u64, (g - 1) as u64);
+    assert(((s & !(1u64 << x)) & !b & (1u64 << y) == 0) == (x == y || s & !b & (1u64 << y) == 0))
+        by (bit_vector)
+        requires
+            x < 64,
+            y < 64,
+    ;
+}
+
+/// Delivery that ends no process leaves its signals settled, given that
+/// those below `from` were.
+proof fn lemma_delivery_settles(
+    signals: u64,
+    blocked: u64,
+    actions: Seq<SigAction>,
+    init: bool,
+    from: u64,
+)
+    requires
+        1 <= from <= NSIG + 1,
+        forall|sig: u64|
+            1 <= sig < from && #[trigger] (signals & !blocked & sig_bit(sig)) != 0 ==> catches(
+                actions[sig - 1].handler,
+            ) || (actions[sig - 1].handler == SIG_DFL.handler && stops(sig) && !init),
+    ensures
+        delivery(signals, blocked, actions, init, from).1 is None ==> settled(
+            delivery(signals, blocked, actions, init, from).0,
+            blocked,
+            actions,
+            init,
+        ),
+    decreases 65 - from as int,
+{
+    if from > NSIG {
+        assert forall|sig: u64|
+            1 <= sig <= NSIG && #[trigger] (signals & !blocked & sig_bit(sig)) != 0 implies catches(
+            actions[sig - 1].handler,
+        ) || (actions[sig - 1].handler == SIG_DFL.handler && stops(sig) && !init) by {}
+    } else if signals & !blocked & sig_bit(from) == 0 {
+        lemma_delivery_settles(signals, blocked, actions, init, (from + 1) as u64);
     } else {
-        p
+        let h = actions[from - 1].handler;
+        if h == SIG_IGN || (h == SIG_DFL.handler && (ignored_by_default(from) || init)) {
+            let s2 = signals & !sig_bit(from);
+            assert forall|sig: u64|
+                1 <= sig < from + 1 && #[trigger] (s2 & !blocked & sig_bit(sig))
+                    != 0 implies catches(actions[sig - 1].handler) || (actions[sig - 1].handler
+                == SIG_DFL.handler && stops(sig) && !init) by {
+                lemma_bit_clear(signals, blocked, from, sig);
+            }
+            lemma_delivery_settles(s2, blocked, actions, init, (from + 1) as u64);
+        } else if h == SIG_DFL.handler && !stops(from) {
+        } else {
+            lemma_delivery_settles(signals, blocked, actions, init, (from + 1) as u64);
+        }
     }
 }
 
@@ -3075,11 +3385,12 @@ pub open spec fn kill_spec(
         } else {
             a.signals()
         };
-        let procs2 = a.procs().map_values(|p: Proc| signalled(a, target, sig, p));
-        // The other processes a signal ends, end, each forgotten by the
-        // HAL.
-        let (procs3, zombies3, ppid3, ctty3, ended) = reap_from(
-            procs2,
+        // The other processes it ends, end, each forgotten by the HAL.
+        let (procs3, zombies3, ppid3, ctty3, ended) = kill_from(
+            a,
+            target,
+            sig,
+            a.procs(),
             a.zombies(),
             a.ppid(),
             a.ctty(),
@@ -3098,9 +3409,9 @@ pub open spec fn kill_spec(
             },
             // The caller ends, by the signal.
             Some(s) => exists|m: KernelState| #[trigger]
-                but_signals(a, m) && m.signals() == rest && m.procs() == procs3 && m.zombies()
-                    == zombies3 && m.ppid() == ppid3 && m.ctty() == ctty3 && m.pending()
-                    == Pending::Nothing && exit_spec(
+                but_signals(a, m) && m.signals() == a.signals() && m.procs() == procs3
+                    && m.zombies() == zombies3 && m.ppid() == ppid3 && m.ctty() == ctty3
+                    && m.pending() == Pending::Nothing && exit_spec(
                     m,
                     b,
                     s as u16,
@@ -3972,27 +4283,30 @@ pub open spec fn copied_in_spec(
             actions == seq![Action::Return((-EINVAL) as i64)] && b.pending() == Pending::Nothing
                 && b.sigactions() == a.sigactions()
         } else {
+            let acts2 = a.sigactions().update(sig - 1, sigaction_of(bytes));
             let h = sigaction_of(bytes).handler;
-            &&& b.sigactions() == a.sigactions().update(
-                sig - 1,
-                sigaction_of(bytes),
-            )
             // An action that ignores the signal discards it if pending,
             // blocked or not, as POSIX says and Linux's do_sigaction does.
-            &&& b.signals() == if h == SIG_IGN || (h == SIG_DFL.handler && ignored_by_default(
-                sig,
-            )) {
+            let signals2 = if h == SIG_IGN || (h == SIG_DFL.handler && ignored_by_default(sig)) {
                 a.signals() & !sig_bit(sig)
             } else {
                 a.signals()
-            }
-            &&& if oact != 0 {
-                &&& actions.len() == 1
-                &&& actions[0] matches Action::CopyToUser { address, bytes } && address == oact
-                    && bytes@ == sigaction_bytes(a.sigactions()[sig - 1])
-                &&& b.pending() == Pending::Fill { size: SIGACTION_SIZE }
-            } else {
-                actions == seq![Action::Return(0)] && b.pending() == Pending::Nothing
+            };
+            let (rest, fatal) = delivery(signals2, a.blocked(), acts2, a.pid() == INIT, 1);
+            match fatal {
+                // A signal the new action makes fatal ends the process.
+                Some(s) => exit_spec(a.with_mask(a.blocked(), a.signals()), b, s as u16, actions),
+                None => {
+                    &&& b.sigactions() == acts2 && b.signals() == rest
+                    &&& if oact != 0 {
+                        &&& actions.len() == 1
+                        &&& actions[0] matches Action::CopyToUser { address, bytes } && address
+                            == oact && bytes@ == sigaction_bytes(a.sigactions()[sig - 1])
+                        &&& b.pending() == Pending::Fill { size: SIGACTION_SIZE }
+                    } else {
+                        actions == seq![Action::Return(0)] && b.pending() == Pending::Nothing
+                    }
+                },
             }
         },
         Pending::SigmaskNew { how, oset } => if bytes.len() < 8 {
@@ -4013,7 +4327,12 @@ pub open spec fn copied_in_spec(
                     match fatal {
                         // A signal the new mask unblocks ends the process,
                         // which writes back no old mask.
-                        Some(s) => exit_spec(a.with_mask(mask, rest), b, s as u16, actions),
+                        Some(s) => exit_spec(
+                            a.with_mask(a.blocked(), a.signals()),
+                            b,
+                            s as u16,
+                            actions,
+                        ),
                         None => {
                             &&& b.blocked() == mask && b.signals() == rest
                             &&& if oset != 0 {
@@ -4212,7 +4531,7 @@ pub open spec fn changes_files(a: KernelState, event: Event) -> bool {
             || switches(number),
         Event::Copied { .. } => a.pending() is Read || a.pending() is Dents,
         Event::CopiedIn { .. } => a.pending() is OpenPath || a.pending() is ExecTable
-            || a.pending() is SigmaskNew,
+            || a.pending() is SigmaskNew || a.pending() is SigactionNew,
     }
 }
 
@@ -4242,7 +4561,8 @@ pub open spec fn changes_tty(a: KernelState, event: Event) -> bool {
 /// Whether `event`, with `a` waiting on what it was, may change the current
 /// directory: a `chdir` whose path arrives, or a switch to another process.
 pub open spec fn changes_cwd(a: KernelState, event: Event) -> bool {
-    ||| event is CopiedIn && (a.pending() is SigmaskNew || (a.pending() matches Pending::PathFor {
+    ||| event is CopiedIn && (a.pending() is SigmaskNew || a.pending() is SigactionNew
+        || a.pending() is ExecTable || (a.pending() matches Pending::PathFor {
         call: PathCall::Chdir,
         ..
     }))
@@ -5001,92 +5321,8 @@ fn kill(state: &mut KernelState, target: i32, sig: u64) -> (actions: Vec<Action>
     // A syscall has no copy pending.
 
     state.pending = Pending::Nothing;
-    if me {
-        let drop = sig != 0 && discards_of(
-            state.blocked,
-            &state.sigactions,
-            state.pid == INIT,
-            sig,
-        );
-        state.signals = sent_of(state.signals, drop, sig);
-    }
-    let ghost mid = *state;
-    let mut k = 0;
-    while k < state.procs.len()
-        invariant
-            k <= state.procs@.len(),
-            state.procs@.len() == a.procs().len(),
-            state.wf(),
-            state.pid == a.pid && state.ppid == a.ppid && state.job == a.job && state.uid == a.uid
-                && state.euid == a.euid,
-            state.zombies == mid.zombies && state.next_pid == mid.next_pid && state.frames
-                == mid.frames && state.memory == mid.memory && state.files == mid.files && state.fs
-                == mid.fs && state.kernel == mid.kernel,
-            state.pending == mid.pending && state.signals == mid.signals && state.blocked
-                == mid.blocked && state.sigactions == mid.sigactions && state.ctty == mid.ctty
-                && state.tty == mid.tty && state.cwd == mid.cwd && state.initramfs_len
-                == mid.initramfs_len && state.gid == mid.gid && state.egid == mid.egid
-                && state.ticks == mid.ticks,
-            sig <= NSIG,
-            forall|j: int|
-                0 <= j < k ==> #[trigger] state.procs@[j] == signalled(
-                    a,
-                    target,
-                    sig,
-                    a.procs()[j],
-                ),
-            forall|j: int| k <= j < a.procs().len() ==> #[trigger] state.procs@[j] == a.procs()[j],
-        decreases a.procs().len() - k,
-    {
-        let p = &state.procs[k];
-        if kill_selects_of(state, target, p.pid, p.job.pgid) && may_signal_of(
-            state,
-            p.uid,
-            p.euid,
-        ) {
-            let ghost before = state.procs@;
-            let mut q = state.procs.remove(k);
-            let drop = sig != 0 && discards_of(q.blocked, &q.sigactions, q.pid == INIT, sig);
-            q.signals = sent_of(q.signals, drop, sig);
-            let ghost r = q;
-            state.procs.insert(k, q);
-            proof {
-                assert(state.procs@ =~= before.update(k as int, r));
-                lemma_table_reshape(
-                    state.pid,
-                    state.ppid,
-                    before,
-                    state.zombies@,
-                    state.next_pid,
-                    state.frames,
-                    state.memory,
-                    state.files,
-                    state.fs,
-                    state.kernel@,
-                    state.procs@,
-                );
-            }
-        }
-        k += 1;
-    }
     proof {
-        assert(state.procs@ =~= a.procs().map_values(|p: Proc| signalled(a, target, sig, p)));
         assert(but_signals(a, *state));
-    }
-    // End the other processes a signal ends.
-    let ghost p2 = state.procs@;
-    let ghost z2 = state.zombies@;
-    let ghost pp2 = state.ppid;
-    let ghost c2 = state.ctty;
-    let ghost sig2 = state.signals;
-    proof {
-        assert(p2 == a.procs().map_values(|p: Proc| signalled(a, target, sig, p)));
-        assert(z2 == a.zombies() && pp2 == a.ppid() && c2 == a.ctty());
-        assert(sig2 == if me {
-            sent(a.signals(), discards(a.blocked(), a.sigactions(), a.pid() == INIT, sig), sig)
-        } else {
-            a.signals()
-        });
     }
     let mut ended: Vec<u32> = Vec::new();
     let mut k: usize = 0;
@@ -5097,10 +5333,14 @@ fn kill(state: &mut KernelState, target: i32, sig: u64) -> (actions: Vec<Action>
             same_fs(a, *state),
             state.tty() == a.tty(),
             but_signals(a, *state),
-            state.signals() == sig2,
+            state.signals() == a.signals(),
             sig <= NSIG,
             k <= state.procs@.len(),
-            reap_from(p2, z2, pp2, c2, 0, Seq::empty()) == reap_from(
+            kill_from(a, target, sig, a.procs(), a.zombies(), a.ppid(), a.ctty(), 0, Seq::empty())
+                == kill_from(
+                a,
+                target,
+                sig,
                 state.procs(),
                 state.zombies(),
                 state.ppid(),
@@ -5112,30 +5352,71 @@ fn kill(state: &mut KernelState, target: i32, sig: u64) -> (actions: Vec<Action>
         decreases state.procs@.len() - k,
     {
         let p = &state.procs[k];
-        let (_, fatal) = delivery_of(p.signals, p.blocked, &p.sigactions, p.pid == INIT);
-        match fatal {
-            None => {
-                k += 1;
-            },
-            Some(s) => {
-                let pid = p.pid;
-                let ghost before = *state;
-                let ghost done = ended@;
-                reap(state, k, s as u16);
-                ended.push(pid);
-                actions.push(Action::Reap(pid));
-                proof {
-                    assert(actions@ =~= ended@.map_values(|pid: u32| Action::Reap(pid)));
-                    assert(state.procs() == procs::adopt_procs(
-                        before.procs().remove(k as int),
-                        pid,
-                    ));
-                }
-            },
+        if kill_selects_of(state, target, p.pid, p.job.pgid) && may_signal_of(
+            state,
+            p.uid,
+            p.euid,
+        ) {
+            let init = p.pid == INIT;
+            let pid = p.pid;
+            let drop = sig != 0 && discards_of(p.blocked, &p.sigactions, init, sig);
+            let sent = sent_of(p.signals, drop, sig);
+            let (rest, fatal) = delivery_of(sent, p.blocked, &p.sigactions, init);
+            match fatal {
+                None => {
+                    let ghost before = *state;
+                    let mut q = state.procs.remove(k);
+                    q.signals = rest;
+                    let ghost r = q;
+                    state.procs.insert(k, q);
+                    proof {
+                        assert(state.procs@ =~= before.procs@.update(k as int, r));
+                        lemma_table_reshape(
+                            before.pid,
+                            before.ppid,
+                            before.procs@,
+                            before.zombies@,
+                            before.next_pid,
+                            before.frames,
+                            before.memory,
+                            before.files,
+                            before.fs,
+                            before.kernel@,
+                            state.procs@,
+                        );
+                        lemma_delivery_settles(sent, r.blocked, r.sigactions@, init, 1);
+                        lemma_signals_update(
+                            before.signals,
+                            before.blocked,
+                            before.sigactions@,
+                            before.pid,
+                            before.procs@,
+                            k as int,
+                            r,
+                        );
+                        assert(r == Proc { signals: rest, ..before.procs@[k as int] });
+                    }
+                    k += 1;
+                },
+                Some(s) => {
+                    let ghost before = *state;
+                    reap(state, k, s as u16);
+                    ended.push(pid);
+                    actions.push(Action::Reap(pid));
+                    proof {
+                        assert(actions@ =~= ended@.map_values(|pid: u32| Action::Reap(pid)));
+                    }
+                },
+            }
+        } else {
+            k += 1;
         }
     }
     proof {
-        assert(reap_from(
+        assert(kill_from(
+            a,
+            target,
+            sig,
             state.procs(),
             state.zombies(),
             state.ppid(),
@@ -5144,13 +5425,18 @@ fn kill(state: &mut KernelState, target: i32, sig: u64) -> (actions: Vec<Action>
             ended@,
         ) == (state.procs(), state.zombies(), state.ppid(), state.ctty(), ended@));
     }
-    let (rest, fatal) = delivery_of(
-        state.signals,
-        state.blocked,
-        &state.sigactions,
-        state.pid == INIT,
-    );
-    state.signals = rest;
+    let mine = if me {
+        let drop = sig != 0 && discards_of(
+            state.blocked,
+            &state.sigactions,
+            state.pid == INIT,
+            sig,
+        );
+        sent_of(state.signals, drop, sig)
+    } else {
+        state.signals
+    };
+    let (rest, fatal) = delivery_of(mine, state.blocked, &state.sigactions, state.pid == INIT);
     let ghost m = *state;
     if let Some(s) = fatal {
         proof {
@@ -5165,6 +5451,20 @@ fn kill(state: &mut KernelState, target: i32, sig: u64) -> (actions: Vec<Action>
             assert(actions@.skip(head.len() as int) =~= r);
         }
         return actions;
+    }
+    state.signals = rest;
+    proof {
+        lemma_delivery_settles(mine, m.blocked, m.sigactions@, m.pid == INIT, 1);
+        lemma_signals_running(
+            m.signals,
+            m.blocked,
+            m.sigactions@,
+            m.pid,
+            m.procs@,
+            rest,
+            m.blocked,
+            m.sigactions@,
+        );
     }
     let ghost head = actions@;
     actions.push(Action::Return(0));
@@ -5364,6 +5664,14 @@ fn setpgid(state: &mut KernelState, args: [u64; 6]) -> (actions: Vec<Action>)
                         state.kernel@,
                         k as int,
                         Job { pgid, ..c },
+                    );
+                    lemma_signals_same(
+                        state.signals,
+                        state.blocked,
+                        state.sigactions@,
+                        state.pid,
+                        before,
+                        state.procs@,
                     );
                 }
                 actions.push(Action::Return(0));
@@ -7448,6 +7756,7 @@ proof fn lemma_table_exit(
     );
 }
 
+#[verifier::spinoff_prover]
 fn fork(state: &mut KernelState, args: [u64; 6]) -> (actions: Vec<Action>)
     requires
         old(state).wf(),
@@ -7570,6 +7879,7 @@ fn fork(state: &mut KernelState, args: [u64; 6]) -> (actions: Vec<Action>)
                 assert(state.procs@.drop_last() =~= a.procs@);
                 assert(file::files_ok(state.fs, state.files));
                 assert(super::memory::pairs(a.memory, kid.memory, copies@));
+                lemma_signals_push(a.signals, a.blocked, a.sigactions@, a.pid, a.procs@, kid);
             }
             actions
         },
@@ -7769,6 +8079,7 @@ fn switch_to(state: &mut KernelState, k: usize, w: Option<WaitFor>) -> (r: (u32,
         assert forall|i: int| 0 <= i < MAX_FDS implies #[trigger] state.files.file(i)
             == a.files.file(i) by {}
         assert(file::files_ok(state.fs, state.files));
+        lemma_signals_switch(a.signals, a.blocked, a.sigactions@, a.pid, a.procs@, k as int, o);
     }
     (pid, wait)
 }
@@ -7905,11 +8216,17 @@ pub open spec fn fatal_of(p: Proc) -> Option<u64> {
     delivery(p.signals, p.blocked, p.sigactions@, p.pid == INIT, 1).1
 }
 
-/// What ending, from process `k` on, each process of `procs` that a
-/// signal ends leaves: the processes, the zombies, the running process's
-/// parent, the console's session, and the IDs of those ended, after
-/// `done`; each ends as [`reaped`] says.
-pub open spec fn reap_from(
+/// What `kill(target, sig)` from the running process of `a` does, from
+/// process `k` on, to each process of `procs` it selects and may signal:
+/// the signal is sent, as [`sent`] says, and delivered, as [`delivery`]
+/// says; a process it ends ends there, as [`reaped`] says, and the others
+/// keep what delivery leaves pending. Returns the processes, the zombies,
+/// the running process's parent, the console's session, and the IDs of
+/// those ended, after `done`.
+pub open spec fn kill_from(
+    a: KernelState,
+    target: i32,
+    sig: u64,
     procs: Seq<Proc>,
     zombies: Seq<Zombie>,
     ppid: u32,
@@ -7923,26 +8240,51 @@ pub open spec fn reap_from(
         (procs, zombies, ppid, ctty, done)
     } else {
         let p = procs[k];
-        match fatal_of(p) {
-            None => reap_from(procs, zombies, ppid, ctty, k + 1, done),
-            Some(s) => reap_from(
-                procs::adopt_procs(procs.remove(k), p.pid),
-                procs::adopt_zombies(zombies, p.pid).push(
-                    Zombie { pid: p.pid, ppid: p.ppid, status: s as u16, pgid: p.job.pgid },
+        if !(kill_selects(a, target, p.pid, p.job.pgid) && may_signal(a, p.uid, p.euid)) {
+            kill_from(a, target, sig, procs, zombies, ppid, ctty, k + 1, done)
+        } else {
+            let init = p.pid == INIT;
+            let (rest, fatal) = delivery(
+                sent(p.signals, discards(p.blocked, p.sigactions@, init, sig), sig),
+                p.blocked,
+                p.sigactions@,
+                init,
+                1,
+            );
+            match fatal {
+                None => kill_from(
+                    a,
+                    target,
+                    sig,
+                    procs.update(k, Proc { signals: rest, ..p }),
+                    zombies,
+                    ppid,
+                    ctty,
+                    k + 1,
+                    done,
                 ),
-                if ppid == p.pid {
-                    INIT
-                } else {
-                    ppid
-                },
-                if ctty matches Some(c) && c.sid == p.pid && p.job.sid == p.pid {
-                    None
-                } else {
-                    ctty
-                },
-                k,
-                done.push(p.pid),
-            ),
+                Some(s) => kill_from(
+                    a,
+                    target,
+                    sig,
+                    procs::adopt_procs(procs.remove(k), p.pid),
+                    procs::adopt_zombies(zombies, p.pid).push(
+                        Zombie { pid: p.pid, ppid: p.ppid, status: s as u16, pgid: p.job.pgid },
+                    ),
+                    if ppid == p.pid {
+                        INIT
+                    } else {
+                        ppid
+                    },
+                    if ctty matches Some(c) && c.sid == p.pid && p.job.sid == p.pid {
+                        None
+                    } else {
+                        ctty
+                    },
+                    k,
+                    done.push(p.pid),
+                ),
+            }
         }
     }
 }
@@ -8121,6 +8463,7 @@ fn retire(state: &mut KernelState, k: usize, status: u16) -> (w: Option<WaitFor>
         assert(rp[k as int] == procs::adopted(a.procs@[k as int], a.pid));
         assert(wait == a.procs@[k as int].wait && pid == a.procs@[k as int].pid);
         assert(file::files_ok(state.fs, state.files));
+        lemma_signals_retire(a.signals, a.blocked, a.sigactions@, a.pid, a.procs@, k as int);
     }
     proof {
         let rps = procs::adopt_procs(a.procs@, a.pid);
@@ -8355,12 +8698,15 @@ pub open spec fn exec_progress(a: KernelState, b: KernelState, actions: Seq<Acti
     }
 }
 
-/// Whether `b` and `actions` start the program of the `execve` of `a`: a
-/// new memory, into whose frames alone the actions load the file's bytes
-/// and write the stack; the descriptors close-on-exec closed; the process
-/// otherwise as it was; and the new program's start, with the stack pointer
-/// in the stack.
-pub open spec fn exec_started(a: KernelState, b: KernelState, actions: Seq<Action>) -> bool {
+/// The actions `execve` gives the signals of a process with `actions`, as
+/// [`exec_action`] says.
+pub open spec fn exec_reset(actions: Seq<SigAction>) -> Seq<SigAction> {
+    Seq::new(64, |i: int| exec_action(actions[i]))
+}
+
+/// Whether `b` and `actions` load the program of the `execve` of `a`, as
+/// [`exec_started`] says, but for the signals.
+pub open spec fn exec_loaded(a: KernelState, b: KernelState, actions: Seq<Action>) -> bool {
     let n = a.fs().inode(a.exec_file());
     &&& b.pending() == Pending::Nothing
     &&& actions.len() >= 1
@@ -8376,11 +8722,40 @@ pub open spec fn exec_started(a: KernelState, b: KernelState, actions: Seq<Actio
     &&& forall|d: int|
         0 <= d < MAX_FDS ==> #[trigger] b.files().fd(d) == file::exec_fd(a.files(), d)
     &&& b.ids() == a.ids() && b.blocked() == a.blocked() && b.cwd() == a.cwd()
-    &&& forall|i: int|
-        0 <= i < 64 ==> #[trigger] b.sigactions()[i] == exec_action(a.sigactions()[i])
     &&& b.job() == (Job { execed: true, ..a.job() })
     &&& b.pid() == a.pid() && b.ppid() == a.ppid() && b.procs() == a.procs()
     &&& b.zombies() == a.zombies() && b.next_pid() == a.next_pid()
+}
+
+/// Whether `b` and `actions` start the program of the `execve` of `a`: a
+/// signal the actions it gives make fatal ends it instead, as
+/// [`exec_ended`] says; otherwise the signals get those actions, and
+/// delivery leaves those pending it leaves.
+pub open spec fn exec_started(a: KernelState, b: KernelState, actions: Seq<Action>) -> bool {
+    let (rest, fatal) = delivery(
+        a.signals(),
+        a.blocked(),
+        exec_reset(a.sigactions()),
+        a.pid() == INIT,
+        1,
+    );
+    &&& exec_loaded(a, b, actions)
+    &&& fatal is None
+    &&& forall|i: int|
+        0 <= i < 64 ==> #[trigger] b.sigactions()[i] == exec_action(a.sigactions()[i])
+    &&& b.signals() == rest
+}
+
+/// Whether `b` and `actions` end the process of the `execve` of `a`, its
+/// program loaded, by a signal the actions `execve` gives its signals make
+/// fatal.
+pub open spec fn exec_ended(a: KernelState, b: KernelState, actions: Seq<Action>) -> bool {
+    match delivery(a.signals(), a.blocked(), exec_reset(a.sigactions()), a.pid() == INIT, 1).1 {
+        None => false,
+        Some(s) => exists|m: KernelState, loads: Seq<Action>| #[trigger]
+            exec_loaded(a, m, loads) && m.sigactions() == a.sigactions() && m.signals()
+                == a.signals() && exit_spec(m, b, s as u16, actions),
+    }
 }
 
 /// What the bytes an `execve` asked for do: it goes on, or, once it has its
@@ -8391,7 +8766,8 @@ pub open spec fn exec_copied_spec(
     bytes: Seq<u8>,
     actions: Seq<Action>,
 ) -> bool {
-    exec_progress(a, b, actions) || (a.pending() is ExecTable && exec_started(a, b, actions))
+    exec_progress(a, b, actions) || (a.pending() is ExecTable && (exec_started(a, b, actions)
+        || exec_ended(a, b, actions)))
 }
 
 /// Whether `b` keeps `a`'s process and processes, but for the `execve`
@@ -8575,11 +8951,13 @@ fn exec_copied(state: &mut KernelState, bytes: &[u8]) -> (actions: Vec<Action>)
         same_fs(*old(state), *final(state)),
         final(state).tty() == old(state).tty(),
         !(old(state).pending() is ExecTable) ==> exec_frame(*old(state), *final(state)),
-        final(state).pid() == old(state).pid(),
-        final(state).ppid() == old(state).ppid(),
-        final(state).procs() == old(state).procs(),
-        final(state).zombies() == old(state).zombies(),
-        final(state).cwd() == old(state).cwd(),
+        // Unless a signal ended the process once its program loaded.
+        !exec_ended(*old(state), *final(state), actions@) ==> final(state).pid() == old(state).pid()
+            && final(state).ppid() == old(state).ppid() && final(state).procs() == old(
+            state,
+        ).procs() && final(state).zombies() == old(state).zombies() && final(state).cwd() == old(
+            state,
+        ).cwd(),
         exec_copied_spec(*old(state), *final(state), bytes@, actions@),
 {
     match state.pending {
@@ -8896,16 +9274,11 @@ fn exec_load(
         final(state).wf(),
         same_fs(*old(state), *final(state)),
         final(state).tty() == old(state).tty(),
-        final(state).pid() == old(state).pid(),
-        final(state).ppid() == old(state).ppid(),
-        final(state).procs() == old(state).procs(),
-        final(state).zombies() == old(state).zombies(),
-        final(state).cwd() == old(state).cwd(),
-        exec_progress(*old(state), *final(state), actions@) || exec_started(
+        exec_progress(*old(state), *final(state), actions@) || exec_ended(
             *old(state),
             *final(state),
             actions@,
-        ),
+        ) || exec_started(*old(state), *final(state), actions@),
 {
     // The heap starts on the page after the last segment's end.
     let mut end: u64 = 0;
@@ -9074,7 +9447,10 @@ fn exec_load(
     }
     let ghost files = state.files;
     file::close_cloexec(&state.fs, &mut state.files);
-    state.sigactions = exec_actions(&state.sigactions);
+    let reset = exec_actions(&state.sigactions);
+    proof {
+        assert(reset@ =~= exec_reset(a.sigactions()));
+    }
     state.job.execed = true;
     proof {
         lemma_table_files(
@@ -9118,7 +9494,36 @@ fn exec_load(
         assert(state.ids() == a.ids() && state.blocked() == a.blocked() && state.cwd() == a.cwd());
         assert(state.pid() == a.pid() && state.ppid() == a.ppid() && state.procs() == a.procs());
         assert(state.zombies() == a.zombies() && state.next_pid() == a.next_pid());
-        assert(exec_started(a, *state, actions@));
+        assert(exec_loaded(a, *state, actions@));
+    }
+    let (rest, fatal) = delivery_of(state.signals, state.blocked, &reset, state.pid == INIT);
+    if let Some(s) = fatal {
+        // The program loaded, a signal its actions make fatal ends it.
+        let ghost m = *state;
+        let ghost loads = actions@;
+        let ended = exit_process(state, s as u16);
+        proof {
+            assert(exec_loaded(a, m, loads) && m.sigactions() == a.sigactions() && m.signals()
+                == a.signals());
+        }
+        return ended;
+    }
+    let ghost m = *state;
+    state.sigactions = reset;
+    state.signals = rest;
+    proof {
+        lemma_delivery_settles(m.signals, m.blocked, reset@, m.pid == INIT, 1);
+        lemma_signals_running(
+            m.signals,
+            m.blocked,
+            m.sigactions@,
+            m.pid,
+            m.procs@,
+            rest,
+            m.blocked,
+            reset@,
+        );
+        assert(exec_loaded(a, *state, actions@));
     }
     actions
 }
@@ -11352,6 +11757,150 @@ fn timespec_of(bytes: &[u8]) -> (r: Option<u64>)
     Some(ns)
 }
 
+/// `rt_sigaction`'s new action, in `bytes`, for signal `sig`, writing the
+/// old one to `oact` unless null, as [`copied_in_spec`] says.
+fn sigaction_new(state: &mut KernelState, sig: u64, oact: u64, bytes: &[u8]) -> (actions: Vec<
+    Action,
+>)
+    requires
+        old(state).wf(),
+        old(state).pending() == (Pending::SigactionNew { sig, oact }),
+    ensures
+        final(state).wf(),
+        same_fs(*old(state), *final(state)),
+        final(state).tty() == old(state).tty(),
+        copied_in_spec(*old(state), *final(state), bytes@, actions@),
+{
+    let ghost a = *old(state);
+    state.pending = Pending::Nothing;
+    let mut actions = Vec::new();
+    if (bytes.len() as u64) < SIGACTION_SIZE {
+        actions.push(Action::Return(-EFAULT));
+        return actions;
+    }
+    if sig < 1 || sig > 64 || sig == 9 || sig == 19 {
+        actions.push(Action::Return(-EINVAL));
+        return actions;
+    }
+    let previous = state.sigactions[(sig - 1) as usize];
+    let new = SigAction {
+        handler: read_u64(bytes, 0),
+        flags: read_u64(bytes, 8),
+        restorer: read_u64(bytes, 16),
+        mask: read_u64(bytes, 24) & !UNBLOCKABLE,
+    };
+    let mut acts2 = state.sigactions;
+    acts2[(sig - 1) as usize] = new;
+    proof {
+        assert(new == sigaction_of(bytes@));
+        assert(acts2@ =~= a.sigactions().update(sig - 1, sigaction_of(bytes@)));
+    }
+    let h = new.handler;
+    let signals2 = if h == SIG_IGN || (h == SIG_DFL.handler && (sig == SIGCHLD || sig == SIGCONT
+        || sig == SIGURG || sig == SIGWINCH)) {
+        state.signals & !(1u64 << (sig - 1))
+    } else {
+        state.signals
+    };
+    let (rest, fatal) = delivery_of(signals2, state.blocked, &acts2, state.pid == INIT);
+    if let Some(s) = fatal {
+        proof {
+            assert(*state == a.with_mask(a.blocked(), a.signals()));
+        }
+        return exit_process(state, s as u16);
+    }
+    let ghost m = *state;
+    state.sigactions = acts2;
+    state.signals = rest;
+    proof {
+        lemma_delivery_settles(signals2, m.blocked, acts2@, m.pid == INIT, 1);
+        lemma_signals_running(
+            m.signals,
+            m.blocked,
+            m.sigactions@,
+            m.pid,
+            m.procs@,
+            rest,
+            m.blocked,
+            acts2@,
+        );
+    }
+    if oact != 0 {
+        state.pending = Pending::Fill { size: SIGACTION_SIZE };
+        actions.push(Action::CopyToUser { address: oact, bytes: sigaction_bytes_of(previous) });
+    } else {
+        actions.push(Action::Return(0));
+    }
+    actions
+}
+
+/// `rt_sigprocmask`'s new set, in `bytes`, changing the mask the way `how`
+/// says, then writing the old one to `oset` unless null, as
+/// [`copied_in_spec`] says.
+fn sigmask_new(state: &mut KernelState, how: u64, oset: u64, bytes: &[u8]) -> (actions: Vec<Action>)
+    requires
+        old(state).wf(),
+        old(state).pending() == (Pending::SigmaskNew { how, oset }),
+    ensures
+        final(state).wf(),
+        same_fs(*old(state), *final(state)),
+        final(state).tty() == old(state).tty(),
+        copied_in_spec(*old(state), *final(state), bytes@, actions@),
+{
+    let ghost a = *old(state);
+    state.pending = Pending::Nothing;
+    let mut actions = Vec::new();
+    if bytes.len() < 8 {
+        actions.push(Action::Return(-EFAULT));
+        return actions;
+    }
+    let set = (bytes[0] as u64) | ((bytes[1] as u64) << 8u64) | ((bytes[2] as u64) << 16u64) | ((
+    bytes[3] as u64) << 24u64) | ((bytes[4] as u64) << 32u64) | ((bytes[5] as u64) << 40u64) | ((
+    bytes[6] as u64) << 48u64) | ((bytes[7] as u64) << 56u64);
+    let old_mask = state.blocked;
+    let set = set & !UNBLOCKABLE;
+    let mask = if how == SIG_BLOCK {
+        old_mask | set
+    } else if how == SIG_UNBLOCK {
+        old_mask & !set
+    } else if how == SIG_SETMASK {
+        set
+    } else {
+        actions.push(Action::Return(-EINVAL));
+        return actions;
+    };
+    let (rest, fatal) = delivery_of(state.signals, mask, &state.sigactions, state.pid == INIT);
+    if let Some(s) = fatal {
+        proof {
+            assert(*state == a.with_mask(a.blocked(), a.signals()));
+        }
+        return exit_process(state, s as u16);
+    }
+    let ghost m = *state;
+    state.blocked = mask;
+    state.signals = rest;
+    proof {
+        lemma_delivery_settles(m.signals, mask, m.sigactions@, m.pid == INIT, 1);
+        lemma_signals_running(
+            m.signals,
+            m.blocked,
+            m.sigactions@,
+            m.pid,
+            m.procs@,
+            rest,
+            mask,
+            m.sigactions@,
+        );
+    }
+    if oset != 0 {
+        state.pending = Pending::SigmaskOld;
+        actions.push(Action::CopyToUser { address: oset, bytes: le_bytes_of(old_mask) });
+    } else {
+        actions.push(Action::Return(0));
+    }
+    actions
+}
+
 fn copied_in(state: &mut KernelState, bytes: &[u8]) -> (actions: Vec<Action>)
     requires
         old(state).wf(),
@@ -11360,10 +11909,13 @@ fn copied_in(state: &mut KernelState, bytes: &[u8]) -> (actions: Vec<Action>)
         same_fs(*old(state), *final(state)),
         !((old(state).pending() matches Pending::PathFor { call: PathCall::Chdir, .. }) || old(
             state,
-        ).pending() is SigmaskNew) ==> final(state).cwd() == old(state).cwd(),
+        ).pending() is SigmaskNew || old(state).pending() is SigactionNew || old(
+            state,
+        ).pending() is ExecTable) ==> final(state).cwd() == old(state).cwd(),
         !(old(state).pending() is OpenPath || old(state).pending() is ExecTable || old(
             state,
-        ).pending() is SigmaskNew) ==> final(state).files() == old(state).files(),
+        ).pending() is SigmaskNew || old(state).pending() is SigactionNew) ==> final(state).files()
+            == old(state).files(),
         !(old(state).pending() is TermiosIn || old(state).pending() is WinsizeIn || old(
             state,
         ).pending() is Write || old(state).pending() is WritevData) ==> final(state).tty() == old(
@@ -11564,78 +12116,10 @@ fn copied_in(state: &mut KernelState, bytes: &[u8]) -> (actions: Vec<Action>)
         return start_writev(state, bytes, count);
     }
     if let Pending::SigactionNew { sig, oact } = state.pending {
-        state.pending = Pending::Nothing;
-        if (bytes.len() as u64) < SIGACTION_SIZE {
-            actions.push(Action::Return(-EFAULT));
-            return actions;
-        }
-        if sig < 1 || sig > 64 || sig == 9 || sig == 19 {
-            actions.push(Action::Return(-EINVAL));
-            return actions;
-        }
-        let ghost before = state.sigactions@;
-        let previous = state.sigactions[(sig - 1) as usize];
-        let new = SigAction {
-            handler: read_u64(bytes, 0),
-            flags: read_u64(bytes, 8),
-            restorer: read_u64(bytes, 16),
-            mask: read_u64(bytes, 24) & !UNBLOCKABLE,
-        };
-        state.sigactions[(sig - 1) as usize] = new;
-        proof {
-            assert(new == sigaction_of(bytes@));
-            assert(state.sigactions@ =~= before.update(sig - 1, sigaction_of(bytes@)));
-        }
-        let h = new.handler;
-        if h == SIG_IGN || (h == SIG_DFL.handler && (sig == SIGCHLD || sig == SIGCONT || sig
-            == SIGURG || sig == SIGWINCH)) {
-            state.signals &= !(1u64 << (sig - 1));
-        }
-        if oact != 0 {
-            state.pending = Pending::Fill { size: SIGACTION_SIZE };
-            actions.push(Action::CopyToUser { address: oact, bytes: sigaction_bytes_of(previous) });
-        } else {
-            actions.push(Action::Return(0));
-        }
-        return actions;
+        return sigaction_new(state, sig, oact, bytes);
     }
     if let Pending::SigmaskNew { how, oset } = state.pending {
-        state.pending = Pending::Nothing;
-        if bytes.len() < 8 {
-            actions.push(Action::Return(-EFAULT));
-            return actions;
-        }
-        let set = (bytes[0] as u64) | ((bytes[1] as u64) << 8u64) | ((bytes[2] as u64) << 16u64) | (
-        (bytes[3] as u64) << 24u64) | ((bytes[4] as u64) << 32u64) | ((bytes[5] as u64) << 40u64)
-            | ((bytes[6] as u64) << 48u64) | ((bytes[7] as u64) << 56u64);
-        let old_mask = state.blocked;
-        let set = set & !UNBLOCKABLE;
-        if how == SIG_BLOCK {
-            state.blocked = old_mask | set;
-        } else if how == SIG_UNBLOCK {
-            state.blocked = old_mask & !set;
-        } else if how == SIG_SETMASK {
-            state.blocked = set;
-        } else {
-            actions.push(Action::Return(-EINVAL));
-            return actions;
-        }
-        let (rest, fatal) = delivery_of(
-            state.signals,
-            state.blocked,
-            &state.sigactions,
-            state.pid == INIT,
-        );
-        state.signals = rest;
-        if let Some(s) = fatal {
-            return exit_process(state, s as u16);
-        }
-        if oset != 0 {
-            state.pending = Pending::SigmaskOld;
-            actions.push(Action::CopyToUser { address: oset, bytes: le_bytes_of(old_mask) });
-        } else {
-            actions.push(Action::Return(0));
-        }
+        return sigmask_new(state, how, oset, bytes);
     }
     actions
 }
@@ -15072,5 +15556,43 @@ mod tests {
             [Action::Return(0)]
         );
         assert_ne!(state.pid, 1);
+    }
+
+    #[test]
+    fn restoring_the_default_action_of_a_pending_signal_ends_the_process() {
+        let mut state = state();
+        run_child(&mut state);
+        // A handled signal, pending, not yet delivered.
+        state.sigactions[(SIGTERM - 1) as usize].handler = 0x40_1234;
+        state.signals = 1 << (SIGTERM - 1);
+        syscall(&mut state, SYS_RT_SIGACTION, [SIGTERM, 0x1000, 0, 8, 0, 0]);
+        let bytes = action_bytes(0, 0, 0, 0);
+        assert_eq!(copied_in(&mut state, &bytes), collected(SIGTERM as u16));
+    }
+
+    #[test]
+    fn execve_resetting_a_handler_ends_the_process_by_a_pending_signal() {
+        let (mut state, _) = exec_state();
+        let program = elf();
+        let run = |state: &mut KernelState| {
+            execve(state, b"/bin/prog", 0, 0);
+            copied_in(state, &program[..64]);
+            copied_in(state, &program[64..120])
+        };
+        // A process other than init ends by it, its program loaded.
+        run_child(&mut state);
+        state.sigactions[(SIGTERM - 1) as usize].handler = 0x40_1234;
+        state.signals = 1 << (SIGTERM - 1);
+        assert_eq!(run(&mut state), collected(SIGTERM as u16));
+        // Init discards the signal, which the reset leaves with the default
+        // action, and starts the program.
+        state.sigactions[(SIGTERM - 1) as usize].handler = 0x40_1234;
+        state.signals = 1 << (SIGTERM - 1);
+        let actions = run(&mut state);
+        assert!(
+            matches!(actions.last(), Some(Action::Exec { .. })),
+            "{actions:?}"
+        );
+        assert_eq!(state.signals, 0);
     }
 }
