@@ -140,6 +140,8 @@ pub const SYS_TGKILL: u64 = 131;
 
 pub const SYS_RT_SIGRETURN: u64 = 139;
 
+pub const SYS_RT_SIGSUSPEND: u64 = 133;
+
 /// Signals the kernel treats apart, and the highest signal.
 pub const SIGKILL: u64 = 9;
 
@@ -542,6 +544,8 @@ pub enum Pending {
     Frame,
     /// An `rt_sigreturn` restoring the registers of a signal frame.
     SigReturn,
+    /// An `rt_sigsuspend` reading its mask.
+    SuspendMask,
     /// A `ppoll` writing back the returned events of entry `entry` of those at
     /// `fds`, which the state keeps with them, after which it writes the
     /// next entry's, or returns `count`.
@@ -613,6 +617,9 @@ pub struct KernelState {
     ctty: Option<Ctty>,
     /// The running process's pending signals: bit `n - 1` for signal `n`.
     signals: u64,
+    /// The mask to restore once the handler about to run returns, after
+    /// `rt_sigsuspend`, as Linux's `saved_sigmask`.
+    saved: Option<u64>,
     /// The ticks of its time slice the running process has used.
     ticks: u64,
 }
@@ -1256,6 +1263,16 @@ impl KernelState {
         self.signals
     }
 
+    /// The mask to restore once the handler about to run returns.
+    pub closed spec fn saved(&self) -> Option<u64> {
+        self.saved
+    }
+
+    /// This state, with `saved` the mask to restore.
+    pub closed spec fn with_saved(self, saved: Option<u64>) -> KernelState {
+        KernelState { saved, ..self }
+    }
+
     /// The session the console controls, and its foreground process group.
     pub closed spec fn ctty(&self) -> Option<Ctty> {
         self.ctty
@@ -1353,6 +1370,7 @@ impl KernelState {
             // as on Linux.
             ctty: None,
             signals: 0,
+            saved: None,
             ticks: 0,
             exec: ExecCopy {
                 ino: 0,
@@ -1569,8 +1587,8 @@ pub open spec fn resumed(
             // ERESTARTSYS: the call runs again once the handler returns if
             // its action has SA_RESTART, or returns EINTR.
             let s = next_caught(b.signals(), b.blocked(), b.sigactions(), 1).unwrap();
-            &&& b.zombies() == zs && b.pending() == Pending::Nothing
-            &&& actions == if b.sigactions()[s - 1].flags & SA_RESTART != 0 {
+            &&& b.zombies() == zs && b.pending() == Pending::Nothing && b.saved() == w.saved
+            &&& actions == if w.restart && b.sigactions()[s - 1].flags & SA_RESTART != 0 {
                 seq![Action::Restart]
             } else {
                 seq![Action::Return((-EINTR) as i64)]
@@ -1646,7 +1664,12 @@ pub open spec fn wait4_spec(
     } else if options & WNOHANG != 0 {
         actions == seq![Action::Return(0)] && b == a
     } else {
-        block_spec(a, b, Some(WaitFor { want, status, rusage }), actions)
+        block_spec(
+            a,
+            b,
+            Some(WaitFor { want, status, rusage, restart: true, saved: None }),
+            actions,
+        )
     }
 }
 
@@ -3478,10 +3501,15 @@ pub open spec fn caught_spec(
                 sig: s,
                 handler: act.handler,
                 restorer: act.restorer,
-                mask: m.blocked(),
+                // The mask rt_sigsuspend saved, if it did.
+                mask: match m.saved() {
+                    Some(o) => o,
+                    None => m.blocked(),
+                },
                 info: act.flags & SA_SIGINFO != 0,
             },
         )
+        &&& b.saved() is None
         &&& b.signals() == m.signals() & !sig_bit(s)
         &&& b.blocked() == handler_mask(m.blocked(), act, s)
         &&& b.sigactions() == if act.flags & SA_RESETHAND != 0 {
@@ -3590,6 +3618,14 @@ pub open spec fn signal_spec(
 ) -> bool {
     if number == SYS_RT_SIGRETURN {
         actions == seq![Action::SigReturn] && b == a.with_pending(Pending::SigReturn)
+    } else if number == SYS_RT_SIGSUSPEND {
+        // EINVAL for a set of a size not 8; it reads the set.
+        if args[1] != 8 {
+            refused(a, b, EINVAL, actions)
+        } else {
+            &&& actions == seq![Action::CopyFromUser { address: args[0], len: 8, to: Sink::Kernel }]
+            &&& b == a.with_pending(Pending::SuspendMask)
+        }
     } else if number == SYS_KILL {
         kill_spec(a, b, args[0] as i32, args[1] & 0xffff_ffff, actions)
     } else if number == SYS_TKILL {
@@ -3736,7 +3772,7 @@ pub open spec fn syscall_spec(
         == SYS_GETSID {
         job_spec(a, b, number, args, actions)
     } else if number == SYS_KILL || number == SYS_TKILL || number == SYS_TGKILL || number
-        == SYS_RT_SIGRETURN {
+        == SYS_RT_SIGRETURN || number == SYS_RT_SIGSUSPEND {
         signal_spec(a, b, number, args, actions)
     } else if number == SYS_CLOCK_GETTIME || number == SYS_GETTIMEOFDAY || number == SYS_NANOSLEEP
         || number == SYS_CLOCK_NANOSLEEP || number == SYS_PPOLL {
@@ -4548,6 +4584,46 @@ pub open spec fn copied_in_spec(
             }
         },
         Pending::PgrpIn => pgrp_in_spec(a, b, bytes, actions),
+        Pending::SuspendMask => if bytes.len() < 8 {
+            actions == seq![Action::Return((-EFAULT) as i64)] && b == a.with_pending(
+                Pending::Nothing,
+            )
+        } else {
+            // The mask, but SIGKILL and SIGSTOP, applies until a handler
+            // runs, which restores the mask it replaced, as Linux's
+            // sigsuspend saves it.
+            let mask = le_value(bytes) & !UNBLOCKABLE;
+            match delivery(a.signals(), mask, a.sigactions(), a.pid() == INIT, 1) {
+                (_, Some(s)) => exit_spec(
+                    a.with_mask(a.blocked(), a.signals()),
+                    b,
+                    s as u16,
+                    actions,
+                ),
+                (rest, None) => if next_caught(rest, mask, a.sigactions(), 1) is Some {
+                    // A caught signal is pending: EINTR at once, as
+                    // ERESTARTNOHAND, then its handler.
+                    &&& actions == seq![Action::Return((-EINTR) as i64)]
+                    &&& b == a.with_mask(mask, rest).with_saved(Some(a.blocked()))
+                } else {
+                    // It waits for one, for no child, others running.
+                    block_spec(
+                        a.with_mask(mask, rest),
+                        b,
+                        Some(
+                            WaitFor {
+                                want: procs::Want::Nothing,
+                                status: 0,
+                                rusage: 0,
+                                restart: false,
+                                saved: Some(a.blocked()),
+                            },
+                        ),
+                        actions,
+                    )
+                },
+            }
+        },
         Pending::SigReturn => if bytes.len() < 8 {
             // The frame was unreadable or invalid: SIGSEGV ends the process,
             // as Linux's badframe does; init too, which stops the kernel.
@@ -4723,7 +4799,8 @@ pub open spec fn changes_files(a: KernelState, event: Event) -> bool {
             || switches(number),
         Event::Copied { .. } => a.pending() is Read || a.pending() is Dents || a.pending() is Frame,
         Event::CopiedIn { .. } => a.pending() is OpenPath || a.pending() is ExecTable
-            || a.pending() is SigmaskNew || a.pending() is SigactionNew || a.pending() is SigReturn,
+            || a.pending() is SigmaskNew || a.pending() is SigactionNew || a.pending() is SigReturn
+            || a.pending() is SuspendMask,
     }
 }
 
@@ -4754,7 +4831,7 @@ pub open spec fn changes_tty(a: KernelState, event: Event) -> bool {
 /// directory: a `chdir` whose path arrives, or a switch to another process.
 pub open spec fn changes_cwd(a: KernelState, event: Event) -> bool {
     ||| event is CopiedIn && (a.pending() is SigmaskNew || a.pending() is SigactionNew
-        || a.pending() is ExecTable || a.pending() is SigReturn || (
+        || a.pending() is ExecTable || a.pending() is SigReturn || a.pending() is SuspendMask || (
     a.pending() matches Pending::PathFor { call: PathCall::Chdir, .. }))
     ||| event matches Event::Syscall { number, .. } && switches(number)
     ||| event is Tick
@@ -4919,12 +4996,17 @@ fn deliver_caught(state: &mut KernelState, actions: &mut Vec<Action>)
         1u64 << (s - 1)
     };
     let mask = state.blocked | act.mask | defer;
+    let restore = match state.saved {
+        Some(o) => o,
+        None => state.blocked,
+    };
+    state.saved = None;
     actions.push(
         Action::Deliver {
             sig: s,
             handler: act.handler,
             restorer: act.restorer,
-            mask: state.blocked,
+            mask: restore,
             info: act.flags & SA_SIGINFO != 0,
         },
     );
@@ -5107,7 +5189,7 @@ fn syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> (actions: Ve
     } else if number == SYS_GETPPID {
         actions.push(Action::Return(state.ppid as i64));
     } else if number == SYS_KILL || number == SYS_TKILL || number == SYS_TGKILL || number
-        == SYS_RT_SIGRETURN {
+        == SYS_RT_SIGRETURN || number == SYS_RT_SIGSUSPEND {
         return signal_syscall(state, number, args);
     } else if number == SYS_SETPGID || number == SYS_SETSID || number == SYS_GETPGID || number
         == SYS_GETSID {
@@ -5573,13 +5655,14 @@ fn signal_syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> (acti
     requires
         old(state).wf(),
         number == SYS_KILL || number == SYS_TKILL || number == SYS_TGKILL || number
-            == SYS_RT_SIGRETURN,
+            == SYS_RT_SIGRETURN || number == SYS_RT_SIGSUSPEND,
     ensures
         final(state).wf(),
         same_fs(*old(state), *final(state)),
         final(state).tty() == old(state).tty(),
-        number == SYS_RT_SIGRETURN ==> final(state).cwd() == old(state).cwd()
-            && final(state).files() == old(state).files(),
+        (number == SYS_RT_SIGRETURN || number == SYS_RT_SIGSUSPEND) ==> final(state).cwd() == old(
+            state,
+        ).cwd() && final(state).files() == old(state).files(),
         signal_spec(*old(state), *final(state), number, args, actions@),
 {
     reveal(signal_spec);
@@ -5587,6 +5670,15 @@ fn signal_syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> (acti
     if number == SYS_RT_SIGRETURN {
         state.pending = Pending::SigReturn;
         actions.push(Action::SigReturn);
+        return actions;
+    }
+    if number == SYS_RT_SIGSUSPEND {
+        if args[1] != 8 {
+            actions.push(Action::Return(-EINVAL));
+        } else {
+            state.pending = Pending::SuspendMask;
+            actions.push(Action::CopyFromUser { address: args[0], len: 8, to: Sink::Kernel });
+        }
         return actions;
     }
     if number == SYS_KILL {
@@ -8330,8 +8422,9 @@ fn resume(state: &mut KernelState, wait: Option<WaitFor>) -> (actions: Vec<Actio
             Some(j) => collect(state, j, w.status, w.rusage),
             None => {
                 let mut actions = Vec::new();
+                state.saved = w.saved;
                 if let Some(s) = next_caught_of(state.signals, state.blocked, &state.sigactions) {
-                    if state.sigactions[(s - 1) as usize].flags & SA_RESTART != 0 {
+                    if w.restart && state.sigactions[(s - 1) as usize].flags & SA_RESTART != 0 {
                         actions.push(Action::Restart);
                     } else {
                         actions.push(Action::Return(-EINTR));
@@ -8549,7 +8642,7 @@ fn wait4(state: &mut KernelState, args: [u64; 6]) -> (actions: Vec<Action>)
         actions.push(Action::Return(0));
         return actions;
     }
-    block(state, Some(WaitFor { want, status, rusage }))
+    block(state, Some(WaitFor { want, status, rusage, restart: true, saved: None }))
 }
 
 /// The pending signals `signals` of a process that blocks `blocked`, with
@@ -12344,6 +12437,66 @@ fn timespec_of(bytes: &[u8]) -> (r: Option<u64>)
     Some(ns)
 }
 
+/// `rt_sigsuspend`'s mask, in `bytes`, as [`copied_in_spec`] says.
+fn suspend_mask(state: &mut KernelState, bytes: &[u8]) -> (actions: Vec<Action>)
+    requires
+        old(state).wf(),
+        old(state).pending() == Pending::SuspendMask,
+    ensures
+        final(state).wf(),
+        same_fs(*old(state), *final(state)),
+        final(state).tty() == old(state).tty(),
+        copied_in_spec(*old(state), *final(state), bytes@, actions@),
+{
+    let ghost a = *old(state);
+    state.pending = Pending::Nothing;
+    let mut actions = Vec::new();
+    if bytes.len() < 8 {
+        actions.push(Action::Return(-EFAULT));
+        return actions;
+    }
+    let mask = read_u64(bytes, 0) & !UNBLOCKABLE;
+    let (rest, fatal) = delivery_of(state.signals, mask, &state.sigactions, state.pid == INIT);
+    if let Some(s) = fatal {
+        return exit_process(state, s as u16);
+    }
+    let ghost m = *state;
+    let old_mask = state.blocked;
+    state.blocked = mask;
+    state.signals = rest;
+    proof {
+        lemma_delivery_settles(m.signals, mask, m.sigactions@, m.pid == INIT, 1);
+        lemma_signals_running(
+            m.signals,
+            m.blocked,
+            m.sigactions@,
+            m.pid,
+            m.procs@,
+            rest,
+            mask,
+            m.sigactions@,
+        );
+        assert(*state == a.with_mask(mask, rest));
+    }
+    if next_caught_of(rest, mask, &state.sigactions).is_some() {
+        state.saved = Some(old_mask);
+        actions.push(Action::Return(-EINTR));
+        return actions;
+    }
+    block(
+        state,
+        Some(
+            WaitFor {
+                want: procs::Want::Nothing,
+                status: 0,
+                rusage: 0,
+                restart: false,
+                saved: Some(old_mask),
+            },
+        ),
+    )
+}
+
 /// The mask a signal frame saved, in `bytes`, for `rt_sigreturn`, as
 /// [`copied_in_spec`] says.
 fn sig_return(state: &mut KernelState, bytes: &[u8]) -> (actions: Vec<Action>)
@@ -12545,13 +12698,15 @@ fn copied_in(state: &mut KernelState, bytes: &[u8]) -> (actions: Vec<Action>)
             state,
         ).pending() is SigmaskNew || old(state).pending() is SigactionNew || old(
             state,
-        ).pending() is ExecTable || old(state).pending() is SigReturn) ==> final(state).cwd()
-            == old(state).cwd(),
+        ).pending() is ExecTable || old(state).pending() is SigReturn || old(
+            state,
+        ).pending() is SuspendMask) ==> final(state).cwd() == old(state).cwd(),
         !(old(state).pending() is OpenPath || old(state).pending() is ExecTable || old(
             state,
         ).pending() is SigmaskNew || old(state).pending() is SigactionNew || old(
             state,
-        ).pending() is SigReturn) ==> final(state).files() == old(state).files(),
+        ).pending() is SigReturn || old(state).pending() is SuspendMask) ==> final(state).files()
+            == old(state).files(),
         !(old(state).pending() is TermiosIn || old(state).pending() is WinsizeIn || old(
             state,
         ).pending() is Write || old(state).pending() is WritevData) ==> final(state).tty() == old(
@@ -12584,6 +12739,9 @@ fn copied_in(state: &mut KernelState, bytes: &[u8]) -> (actions: Vec<Action>)
     }
     if let Pending::SigReturn = state.pending {
         return sig_return(state, bytes);
+    }
+    if let Pending::SuspendMask = state.pending {
+        return suspend_mask(state, bytes);
     }
     if let Pending::PollTimeout { fds, nfds, bad } = state.pending {
         state.pending = Pending::Nothing;
@@ -16506,5 +16664,91 @@ mod tests {
             step(&mut state, Event::Copied { len: 4 }).as_slice(),
             [Action::Return(r), Action::Deliver { sig: SIGUSR1, .. }] if *r == child as i64
         ));
+    }
+
+    /// Starts `rt_sigsuspend` with mask `mask`, and returns what it does once
+    /// it has the mask.
+    fn sigsuspend(state: &mut KernelState, mask: u64) -> Vec<Action> {
+        assert_eq!(
+            syscall(state, SYS_RT_SIGSUSPEND, [0x1000, 8, 0, 0, 0, 0]),
+            [Action::CopyFromUser {
+                address: 0x1000,
+                len: 8,
+                to: Sink::Kernel
+            }]
+        );
+        copied_in(state, &mask.to_le_bytes())
+    }
+
+    #[test]
+    fn rt_sigsuspend_returns_eintr_once_a_caught_signal_arrives() {
+        let mut state = state();
+        // A set of the wrong size; one not all copied.
+        assert_eq!(
+            syscall(&mut state, SYS_RT_SIGSUSPEND, [0x1000, 4, 0, 0, 0, 0]),
+            [Action::Return(-EINVAL)]
+        );
+        syscall(&mut state, SYS_RT_SIGSUSPEND, [0x1000, 8, 0, 0, 0, 0]);
+        assert_eq!(copied_in(&mut state, &[0; 7]), [Action::Return(-EFAULT)]);
+        // A caught signal the mask blocks is pending: a mask that does not
+        // block it returns EINTR at once, then its handler runs, to restore
+        // the mask it replaced.
+        set_action(&mut state, SIGUSR1, 0x40_1234, SA_RESTART, 0);
+        let usr1 = 1u64 << (SIGUSR1 - 1);
+        state.blocked = usr1;
+        syscall(&mut state, SYS_KILL, [1, SIGUSR1, 0, 0, 0, 0]);
+        assert_eq!(
+            sigsuspend(&mut state, 0),
+            [
+                Action::Return(-EINTR),
+                Action::Deliver {
+                    sig: SIGUSR1,
+                    handler: 0x40_1234,
+                    restorer: 0x40_5678,
+                    mask: usr1,
+                    info: false
+                }
+            ]
+        );
+        assert_eq!(state.blocked, usr1);
+        step(&mut state, Event::Copied { len: SIGFRAME_SIZE });
+        syscall(&mut state, SYS_RT_SIGRETURN, [0; 6]);
+        copied_in(&mut state, &usr1.to_le_bytes());
+        // None pending: it waits, and its child runs, which signals it; once
+        // the child's time slice ends, it returns EINTR, though the action
+        // has SA_RESTART, as Linux's ERESTARTNOHAND.
+        let child = fork(&mut state);
+        assert_eq!(
+            sigsuspend(&mut state, 0),
+            [Action::Switch {
+                pid: child,
+                save: true
+            }]
+        );
+        syscall(&mut state, SYS_KILL, [1, SIGUSR1, 0, 0, 0, 0]);
+        assert_eq!(
+            slice(&mut state),
+            [
+                Action::Switch { pid: 1, save: true },
+                Action::Return(-EINTR),
+                Action::Deliver {
+                    sig: SIGUSR1,
+                    handler: 0x40_1234,
+                    restorer: 0x40_5678,
+                    mask: usr1,
+                    info: false
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn rt_sigsuspend_unblocking_a_fatal_signal_ends_the_process() {
+        let mut state = state();
+        run_child(&mut state);
+        let term = 1u64 << (SIGTERM - 1);
+        state.blocked = term;
+        syscall(&mut state, SYS_KILL, [0, SIGTERM, 0, 0, 0, 0]);
+        assert_eq!(sigsuspend(&mut state, 0), collected(SIGTERM as u16));
     }
 }

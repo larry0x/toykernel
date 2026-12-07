@@ -69,12 +69,17 @@ pub(in crate::core) fn want_of(target: i32, pgid: u32) -> (r: Want)
 }
 
 /// Which children a `wait4` that blocked waits for, and where it writes the
-/// status and the resource usage, unless null.
+/// status and the resource usage, unless null; whether a caught signal that
+/// interrupts it lets it run again, with `SA_RESTART`, as `wait4`'s does;
+/// and the mask to restore once the handler returns, which
+/// `rt_sigsuspend`'s wait, for no child, saves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WaitFor {
     pub want: Want,
     pub status: u64,
     pub rusage: u64,
+    pub restart: bool,
+    pub saved: Option<u64>,
 }
 
 /// A signal's action, as `rt_sigaction` reads and writes it: the handler,
