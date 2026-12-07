@@ -1727,7 +1727,7 @@ pub open spec fn stopped_to(a: KernelState, b: KernelState, np: Seq<Proc>, k: in
     &&& (o.uid, o.euid, o.gid, o.egid) == a.ids() && o.blocked == a.blocked()
     &&& o.memory == a.memory() && o.cwd == a.cwd() && o.sigactions@ == a.sigactions()
     &&& o.job == a.job() && o.signals == a.signals() & !sig_bit(s)
-    &&& o.stopped == Some(procs::Stop { sig: s, waited: false })
+    &&& o.stopped == Some(procs::Stop { sig: s, waited: false, held: 0 })
     &&& forall|d: int| 0 <= d < MAX_FDS ==> #[trigger] o.fds.fd(d) == a.files().fd(d)
     &&& b.next_pid() == a.next_pid() && b.ctty() == a.ctty()
 }
@@ -3399,7 +3399,7 @@ pub open spec fn stop_cont(p: Proc, sig: u64, rest: u64) -> (Proc, bool) {
         (
             Proc {
                 signals: rest & !sig_bit(s),
-                stopped: Some(procs::Stop { sig: s, waited: false }),
+                stopped: Some(procs::Stop { sig: s, waited: false, held: 0 }),
                 ..p
             },
             true,
@@ -6329,7 +6329,55 @@ fn send_to(
             let init = p.pid == INIT;
             let pid = p.pid;
             let drop = sig != 0 && discards_of(p.blocked, &p.sigactions, init, sig);
-            let sent = sent_of(p.signals, drop, sig);
+            let (hold, pending) = match p.stopped {
+                Some(st) => (
+                    sig != SIGKILL && sig != SIGCONT,
+                    if sig == SIGCONT {
+                        p.signals | st.held
+                    } else {
+                        p.signals
+                    },
+                ),
+                None => (false, p.signals),
+            };
+            if hold {
+                // A stopped process holds it until it continues.
+                let ghost before = *state;
+                let mut q = state.procs.remove(k);
+                let st = q.stopped.unwrap();
+                q.stopped = Some(procs::Stop { held: sent_of(st.held, drop, sig), ..st });
+                let ghost r = q;
+                state.procs.insert(k, q);
+                proof {
+                    assert(state.procs@ =~= before.procs@.update(k as int, r));
+                    lemma_table_reshape(
+                        before.pid,
+                        before.ppid,
+                        before.procs@,
+                        before.zombies@,
+                        before.next_pid,
+                        before.frames,
+                        before.memory,
+                        before.files,
+                        before.fs,
+                        before.kernel@,
+                        state.procs@,
+                    );
+                    reveal(signals_ok);
+                    lemma_signals_update(
+                        before.signals,
+                        before.blocked,
+                        before.sigactions@,
+                        before.pid,
+                        before.procs@,
+                        k as int,
+                        r,
+                    );
+                }
+                k += 1;
+                continue;
+            }
+            let sent = sent_of(pending, drop, sig);
             let (rest, fatal) = delivery_of(sent, p.blocked, &p.sigactions, init);
             match fatal {
                 None => {
@@ -6344,7 +6392,7 @@ fn send_to(
                     } else if q.stopped.is_none() {
                         if let Some(s) = stop_of_exec(rest, q.blocked, &q.sigactions, init) {
                             q.signals = rest & !(1u64 << (s - 1));
-                            q.stopped = Some(procs::Stop { sig: s, waited: false });
+                            q.stopped = Some(procs::Stop { sig: s, waited: false, held: 0 });
                             tell = true;
                         }
                     }
@@ -6477,7 +6525,7 @@ fn stop_running(state: &mut KernelState, s: u64) -> (actions: Vec<Action>)
     let ghost m = *state;
     let j = state.procs.len() - 1;
     let mut o = state.procs.remove(j);
-    o.stopped = Some(procs::Stop { sig: s, waited: false });
+    o.stopped = Some(procs::Stop { sig: s, waited: false, held: 0 });
     let ghost r = o;
     state.procs.push(o);
     proof {
@@ -9728,10 +9776,32 @@ pub open spec fn kill_from(
         let p = procs[k];
         if !(who_selects(a, who, p.pid, p.job.pgid) && who_allows(a, who, p.uid, p.euid)) {
             kill_from(a, who, sig, procs, zombies, ppid, ctty, signals, k + 1, done)
+        } else if p.stopped is Some && sig != SIGKILL && sig != SIGCONT {
+            // A stopped process holds it until it continues.
+            let st = p.stopped.unwrap();
+            let held = sent(st.held, discards(p.blocked, p.sigactions@, p.pid == INIT, sig), sig);
+            kill_from(
+                a,
+                who,
+                sig,
+                procs.update(k, Proc { stopped: Some(procs::Stop { held, ..st }), ..p }),
+                zombies,
+                ppid,
+                ctty,
+                signals,
+                k + 1,
+                done,
+            )
         } else {
             let init = p.pid == INIT;
+            // SIGCONT gives a stopped process what it held.
+            let pending = if sig == SIGCONT && p.stopped is Some {
+                p.signals | p.stopped.unwrap().held
+            } else {
+                p.signals
+            };
             let (rest, fatal) = delivery(
-                sent(p.signals, discards(p.blocked, p.sigactions@, init, sig), sig),
+                sent(pending, discards(p.blocked, p.sigactions@, init, sig), sig),
                 p.blocked,
                 p.sigactions@,
                 init,
@@ -17318,6 +17388,7 @@ mod tests {
         state.procs[0].stopped = Some(procs::Stop {
             sig: SIGSTOP,
             waited: false,
+            held: 0,
         });
         // Its parent waits for it: no process can run.
         assert_eq!(
@@ -17332,7 +17403,13 @@ mod tests {
         let child = fork(&mut state);
         let c = child as u64;
         let kill = |state: &mut KernelState, sig| syscall(state, SYS_KILL, [c, sig, 0, 0, 0, 0]);
-        let stop = |sig| Some(procs::Stop { sig, waited: false });
+        let stop = |sig| {
+            Some(procs::Stop {
+                sig,
+                waited: false,
+                held: 0,
+            })
+        };
         let bit = |sig: u64| 1u64 << (sig - 1);
         // The caller catches SIGCHLD, which a stop and a continue send it;
         // the handler's frame is written at once.
@@ -17356,9 +17433,9 @@ mod tests {
             (state.procs[0].stopped, state.procs[0].signals),
             (stop(SIGTSTP), 0)
         );
-        // Another stop signal stays pending while it is stopped.
+        // Another stop signal is held while it is stopped.
         assert_eq!(kill(&mut state, SIGSTOP), [Action::Return(0)]);
-        assert_eq!(state.procs[0].signals, bit(SIGSTOP));
+        assert_eq!(state.procs[0].stopped.unwrap().held, bit(SIGSTOP));
         // SIGCONT continues it, flushing the stop signal, though it ignores
         // SIGCONT by default.
         told_by(&mut state, SIGCONT);
@@ -17491,7 +17568,8 @@ mod tests {
                 child,
                 Some(procs::Stop {
                     sig: SIGTSTP,
-                    waited: false
+                    waited: false,
+                    held: 0
                 }),
                 0
             )
@@ -17540,7 +17618,8 @@ mod tests {
             state.procs[0].stopped,
             Some(procs::Stop {
                 sig: SIGTSTP,
-                waited: false
+                waited: false,
+                held: 0
             })
         );
     }

@@ -112,11 +112,14 @@ pub struct Job {
 }
 
 /// How a process that is not running stopped: by signal `sig`; `waited`
-/// once a `wait4` with `WUNTRACED` reported it.
+/// once a `wait4` with `WUNTRACED` reported it; with the signals sent to it
+/// since, but `SIGKILL` and `SIGCONT`, `held` until it continues, as
+/// Linux's `wants_signal` leaves them pending for a stopped process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Stop {
     pub sig: u64,
     pub waited: bool,
+    pub held: u64,
 }
 
 /// A process that is not running: ready to run, or blocked in `wait4` if
