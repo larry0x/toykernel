@@ -2377,6 +2377,12 @@ pub open spec fn raised_spec(
         let reaps = ended.map_values(|pid: u32| Action::Reap(pid));
         let n = reaps.len() as int;
         let (rest, fatal) = delivery(signals, m.blocked(), m.sigactions(), init, 1);
+        let rest = unstopped(
+            rest,
+            m.blocked(),
+            m.sigactions(),
+            orphan_group(m.pid(), ppid3, m.job(), procs3, m.job().pgid),
+        );
         &&& actions.len() >= n && actions.take(n) == reaps
         &&& match fatal {
             None => {
@@ -3294,6 +3300,12 @@ pub open spec fn bg_spec(a: KernelState, b: KernelState, sig: u64, actions: Seq<
     let reaps = ended.map_values(|pid: u32| Action::Reap(pid));
     let n = reaps.len() as int;
     let (rest, fatal) = delivery(signals, a.blocked(), a.sigactions(), init, 1);
+    let rest = unstopped(
+        rest,
+        a.blocked(),
+        a.sigactions(),
+        orphan_group(a.pid(), ppid3, a.job(), procs3, a.job().pgid),
+    );
     &&& actions.len() >= n && actions.take(n) == reaps
     &&& match fatal {
         Some(s) => exists|e: KernelState| #[trigger]
@@ -3538,14 +3550,48 @@ pub open spec fn stop_of(signals: u64, blocked: u64, actions: Seq<SigAction>, in
     }
 }
 
+/// Signal `sig`'s bit if it [`halts`] a process with pending `signals`,
+/// blocking `blocked`, with `actions`, or none.
+pub open spec fn halt_bit(signals: u64, blocked: u64, actions: Seq<SigAction>, sig: u64) -> u64 {
+    if halts(signals, blocked, actions, sig) {
+        sig_bit(sig)
+    } else {
+        0
+    }
+}
+
+/// The pending `signals` of a process blocking `blocked`, with `actions`,
+/// in an orphaned process group if `orphan`, once the terminal's stop
+/// signals that would stop it are discarded, as Linux's `get_signal`
+/// discards `SIGTSTP`, `SIGTTIN`, and `SIGTTOU` for an orphaned group;
+/// `SIGSTOP` still stops it.
+pub open spec fn unstopped(
+    signals: u64,
+    blocked: u64,
+    actions: Seq<SigAction>,
+    orphan: bool,
+) -> u64 {
+    if orphan {
+        signals & !(halt_bit(signals, blocked, actions, SIGTSTP) | halt_bit(
+            signals,
+            blocked,
+            actions,
+            SIGTTIN,
+        ) | halt_bit(signals, blocked, actions, SIGTTOU))
+    } else {
+        signals
+    }
+}
+
 /// Process `p`, not running, sent `sig`, once delivery leaves it pending
 /// signals `rest`, and whether its parent hears of it, as Linux's
 /// `prepare_signal` and `do_signal_stop` say: `SIGCONT` continues it if
 /// stopped; otherwise, unless stopped, the signal [`stop_of`] says stops
 /// it, no longer pending.
-/// shortcut: a process in an orphaned process group stops too, where Linux
-/// discards `SIGTSTP`, `SIGTTIN`, and `SIGTTOU` for it, until step 7d2c.
-pub open spec fn stop_cont(p: Proc, sig: u64, rest: u64) -> (Proc, bool) {
+/// In an orphaned process group if `orphan`, the terminal's stop signals
+/// are discarded first, as [`unstopped`] says.
+pub open spec fn stop_cont(p: Proc, sig: u64, pending: u64, orphan: bool) -> (Proc, bool) {
+    let rest = unstopped(pending, p.blocked, p.sigactions@, orphan);
     if sig == SIGCONT {
         (Proc { signals: rest, stopped: None, ..p }, p.stopped is Some)
     } else if p.stopped is None && stop_of(rest, p.blocked, p.sigactions@, p.pid == INIT) is Some {
@@ -4138,6 +4184,12 @@ pub open spec fn kill_spec(
         };
         let reaps = ended.map_values(|pid: u32| Action::Reap(pid));
         let (rest, fatal) = delivery(signals, a.blocked(), a.sigactions(), a.pid() == INIT, 1);
+        let rest = unstopped(
+            rest,
+            a.blocked(),
+            a.sigactions(),
+            orphan_group(a.pid(), ppid3, a.job(), procs3, a.job().pgid),
+        );
         &&& actions.len() >= reaps.len() && actions.take(reaps.len() as int) == reaps
         &&& match fatal {
             None => {
@@ -6288,6 +6340,79 @@ fn stop_of_exec(signals: u64, blocked: u64, actions: &SigActions, init: bool) ->
     }
 }
 
+/// [`unstopped`], computed.
+fn unstopped_of(signals: u64, blocked: u64, actions: &SigActions, orphan: bool) -> (r: u64)
+    ensures
+        r == unstopped(signals, blocked, actions@, orphan),
+{
+    if !orphan {
+        return signals;
+    }
+    let a = if halts_of(signals, blocked, actions, SIGTSTP) {
+        1u64 << (SIGTSTP - 1)
+    } else {
+        0
+    };
+    let b = if halts_of(signals, blocked, actions, SIGTTIN) {
+        1u64 << (SIGTTIN - 1)
+    } else {
+        0
+    };
+    let c = if halts_of(signals, blocked, actions, SIGTTOU) {
+        1u64 << (SIGTTOU - 1)
+    } else {
+        0
+    };
+    signals & !(a | b | c)
+}
+
+/// Discarding pending signals keeps the signals settled.
+proof fn lemma_settled_mask(signals: u64, blocked: u64, actions: Seq<SigAction>, init: bool, m: u64)
+    requires
+        settled(signals, blocked, actions, init),
+    ensures
+        settled(signals & !m, blocked, actions, init),
+{
+    assert forall|g: u64|
+        1 <= g <= NSIG && #[trigger] ((signals & !m) & !blocked & sig_bit(g)) != 0 implies catches(
+        actions[g - 1].handler,
+    ) || (actions[g - 1].handler == SIG_DFL.handler && stops(g) && !init) by {
+        let y = (g - 1) as u64;
+        assert(sig_bit(g) == 1u64 << y);
+        assert(((signals & !m) & !blocked & (1u64 << y)) != 0 ==> (signals & !blocked & (1u64 << y))
+            != 0) by (bit_vector);
+    }
+}
+
+/// [`unstopped`] keeps the signals settled.
+proof fn lemma_settled_unstopped(
+    signals: u64,
+    blocked: u64,
+    actions: Seq<SigAction>,
+    init: bool,
+    orphan: bool,
+)
+    requires
+        settled(signals, blocked, actions, init),
+    ensures
+        settled(unstopped(signals, blocked, actions, orphan), blocked, actions, init),
+{
+    if orphan {
+        lemma_settled_mask(
+            signals,
+            blocked,
+            actions,
+            init,
+            halt_bit(signals, blocked, actions, SIGTSTP) | halt_bit(
+                signals,
+                blocked,
+                actions,
+                SIGTTIN,
+            ) | halt_bit(signals, blocked, actions, SIGTTOU),
+        );
+    }
+}
+
 /// Clearing a pending signal keeps the signals settled.
 proof fn lemma_settled_clear(
     signals: u64,
@@ -6568,9 +6693,12 @@ fn send_to(
             let (rest, fatal) = delivery_of(sent, p.blocked, &p.sigactions, init);
             match fatal {
                 None => {
+                    let orphan = orphan_group_of(state, p.job.pgid);
                     let ghost before = *state;
                     let mut q = state.procs.remove(k);
                     let ppid = q.ppid;
+                    let rest0 = rest;
+                    let rest = unstopped_of(rest0, q.blocked, &q.sigactions, orphan);
                     q.signals = rest;
                     let mut tell = false;
                     if sig == SIGCONT {
@@ -6601,6 +6729,7 @@ fn send_to(
                             state.procs@,
                         );
                         lemma_delivery_settles(sent, r.blocked, r.sigactions@, init, 1);
+                        lemma_settled_unstopped(rest0, r.blocked, r.sigactions@, init, orphan);
                         if r.signals != rest {
                             lemma_settled_clear(
                                 rest,
@@ -6619,7 +6748,7 @@ fn send_to(
                             k as int,
                             r,
                         );
-                        assert((r, tell) == stop_cont(before.procs@[k as int], sig, rest));
+                        assert((r, tell) == stop_cont(before.procs@[k as int], sig, rest0, orphan));
                     }
                     if tell {
                         notify_parent(state, ppid, true);
@@ -6796,9 +6925,13 @@ fn bg_signal(state: &mut KernelState, sig: u64) -> (actions: Vec<Action>)
         }
         return actions;
     }
+    let orphan = orphan_group_of(state, state.job.pgid);
+    let rest0 = rest;
+    let rest = unstopped_of(rest0, state.blocked, &state.sigactions, orphan);
     state.signals = rest;
     proof {
         lemma_delivery_settles(mine, m.blocked, m.sigactions@, init, 1);
+        lemma_settled_unstopped(rest0, m.blocked, m.sigactions@, init, orphan);
         lemma_signals_running(
             m.signals,
             m.blocked,
@@ -7063,9 +7196,13 @@ fn kill(state: &mut KernelState, target: i32, sig: u64) -> (actions: Vec<Action>
         }
         return actions;
     }
+    let orphan = orphan_group_of(state, state.job.pgid);
+    let rest0 = rest;
+    let rest = unstopped_of(rest0, state.blocked, &state.sigactions, orphan);
     state.signals = rest;
     proof {
         lemma_delivery_settles(mine, m.blocked, m.sigactions@, m.pid == INIT, 1);
+        lemma_settled_unstopped(rest0, m.blocked, m.sigactions@, m.pid == INIT, orphan);
         lemma_signals_running(
             m.signals,
             m.blocked,
@@ -10215,7 +10352,12 @@ pub open spec fn kill_from(
             match fatal {
                 // It may stop or continue, its parent told.
                 None => {
-                    let (q, tell) = stop_cont(p, sig, rest);
+                    let (q, tell) = stop_cont(
+                        p,
+                        sig,
+                        rest,
+                        orphan_group(a.pid(), ppid, a.job(), procs, p.job.pgid),
+                    );
                     kill_from(
                         a,
                         who,
@@ -13070,9 +13212,13 @@ fn input(state: &mut KernelState, bytes: &[u8]) -> (actions: Vec<Action>)
         }
         return reaps;
     }
+    let orphan = orphan_group_of(state, state.job.pgid);
+    let rest0 = rest;
+    let rest = unstopped_of(rest0, state.blocked, &state.sigactions, orphan);
     state.signals = rest;
     proof {
         lemma_delivery_settles(mine, e.blocked, e.sigactions@, init, 1);
+        lemma_settled_unstopped(rest0, e.blocked, e.sigactions@, init, orphan);
         lemma_signals_running(
             e.signals,
             e.blocked,
@@ -17847,10 +17993,14 @@ mod tests {
             assert_eq!(kill(state, sig), told);
             step(state, Event::Copied { len: SIGFRAME_SIZE });
         };
-        told_by(&mut state, SIGTSTP);
+        // The child, of init, is in an orphaned group: the terminal's stop
+        // signals are discarded; SIGSTOP stops it.
+        assert_eq!(kill(&mut state, SIGTSTP), [Action::Return(0)]);
+        assert_eq!((state.procs[0].stopped, state.procs[0].signals), (None, 0));
+        told_by(&mut state, SIGSTOP);
         assert_eq!(
             (state.procs[0].stopped, state.procs[0].signals),
-            (stop(SIGTSTP), 0)
+            (stop(SIGSTOP), 0)
         );
         // Another stop signal is held while it is stopped.
         assert_eq!(kill(&mut state, SIGSTOP), [Action::Return(0)]);
@@ -17884,9 +18034,13 @@ mod tests {
         kill(&mut state, SIGCONT);
         assert_eq!(state.procs[0].signals, bit(SIGCONT));
         kill(&mut state, SIGTTOU);
+        assert_eq!((state.procs[0].stopped, state.procs[0].signals), (None, 0));
+        state.procs[0].blocked = bit(SIGCONT);
+        kill(&mut state, SIGCONT);
+        kill(&mut state, SIGSTOP);
         assert_eq!(
             (state.procs[0].stopped, state.procs[0].signals),
-            (stop(SIGTTOU), 0)
+            (stop(SIGSTOP), 0)
         );
         // With SA_NOCLDSTOP, the caller hears of neither.
         set_action(&mut state, SIGCHLD, 0x40_1234, SA_NODEFER | SA_NOCLDSTOP, 0);
@@ -17935,7 +18089,7 @@ mod tests {
         let mut state = state();
         let child = fork(&mut state);
         let c = child as u64;
-        syscall(&mut state, SYS_KILL, [c, SIGTSTP, 0, 0, 0, 0]);
+        syscall(&mut state, SYS_KILL, [c, SIGSTOP, 0, 0, 0, 0]);
         let wait = |state: &mut KernelState, options| {
             syscall(state, SYS_WAIT4, [c, 0x7f00, options, 0, 0, 0])
         };
@@ -17946,7 +18100,7 @@ mod tests {
             wait(&mut state, WUNTRACED),
             [Action::CopyToUser {
                 address: 0x7f00,
-                bytes: vec![0x7f, SIGTSTP as u8, 0, 0]
+                bytes: vec![0x7f, SIGSTOP as u8, 0, 0]
             }]
         );
         assert_eq!(
@@ -18020,19 +18174,24 @@ mod tests {
     #[test]
     fn a_process_that_signals_itself_to_stop_stops_once_its_call_returns() {
         let mut state = state();
-        let child = run_stoppable_child(&mut state);
+        let (parent, child) = run_job(&mut state, true);
         let mut stops = vec![Action::Return(0)];
         stops.extend(parent_told());
+        stops[1] = Action::Switch {
+            pid: parent,
+            save: true,
+        };
         assert_eq!(
             syscall(&mut state, SYS_KILL, [child as u64, SIGTSTP, 0, 0, 0, 0]),
             stops
         );
-        assert_eq!(state.pid, 1);
+        assert_eq!(state.pid, parent);
+        let k = state.procs.iter().position(|p| p.pid == child).unwrap();
         assert_eq!(
             (
-                state.procs[0].pid,
-                state.procs[0].stopped,
-                state.procs[0].signals
+                state.procs[k].pid,
+                state.procs[k].stopped,
+                state.procs[k].signals
             ),
             (
                 child,
@@ -18055,7 +18214,7 @@ mod tests {
     #[test]
     fn a_typed_suspend_stops_the_running_process_its_wait_run_again_later() {
         let mut state = state();
-        let child = run_stoppable_child(&mut state);
+        let (parent, child) = run_job(&mut state, true);
         state.ctty = Some(Ctty {
             sid: 1,
             pgrp: state.job.pgid,
@@ -18080,12 +18239,17 @@ mod tests {
         // discards SIGTSTP.
         let mut stops = vec![Action::Console(b"^Z".to_vec()), Action::Restart];
         stops.extend(parent_told());
+        stops[2] = Action::Switch {
+            pid: parent,
+            save: true,
+        };
         assert_eq!(type_in(&mut state, &[0x1a]), stops);
-        assert_eq!(state.pid, 1);
-        assert_eq!(state.procs[0].pid, child);
+        assert_eq!(state.pid, parent);
+        let k = state.procs.iter().position(|p| p.pid == child).unwrap();
+        assert_eq!(state.procs[k].pid, child);
         assert_eq!(state.signals, 0);
         assert_eq!(
-            state.procs[0].stopped,
+            state.procs[k].stopped,
             Some(procs::Stop {
                 sig: SIGTSTP,
                 waited: false,
@@ -18095,9 +18259,26 @@ mod tests {
     }
 
     #[test]
+    fn a_typed_suspend_stops_nothing_in_an_orphaned_group() {
+        // A child of init, in the foreground: its group is orphaned, as its
+        // parent is init, so Ctrl-Z stops nothing.
+        let mut state = state();
+        let child = run_child(&mut state);
+        state.ctty = Some(Ctty {
+            sid: state.job.sid,
+            pgrp: state.job.pgid,
+        });
+        assert_eq!(
+            type_in(&mut state, &[0x1a]),
+            [Action::Console(b"^Z".to_vec())]
+        );
+        assert_eq!((state.pid, state.signals), (child, 0));
+    }
+
+    #[test]
     fn a_process_alone_in_rt_sigsuspend_keeps_a_typed_stop_signal_pending() {
         let mut state = state();
-        run_child(&mut state);
+        run_job(&mut state, false);
         state.ctty = Some(Ctty {
             sid: 1,
             pgrp: state.job.pgid,
