@@ -5597,6 +5597,19 @@ pub open spec fn copied_in_spec(
                     // ERESTARTNOHAND, then its handler.
                     &&& actions == seq![Action::Return((-EINTR) as i64)]
                     &&& b == a.with_mask(mask, rest).with_saved(Some(a.blocked()))
+                } else if stop_of(
+                    unstopped(rest, mask, a.sigactions(), orphaned(a)),
+                    mask,
+                    a.sigactions(),
+                    a.pid() == INIT,
+                ) is Some {
+                    // A stop signal the mask unblocks stops it, its mask
+                    // restored, and its call run again once it continues,
+                    // as Linux's ERESTARTNOHAND does with no handler.
+                    let rest2 = unstopped(rest, mask, a.sigactions(), orphaned(a));
+                    let s = stop_of(rest2, mask, a.sigactions(), a.pid() == INIT).unwrap();
+                    &&& actions.len() >= 1 && actions[0] == Action::Restart
+                    &&& stop_spec(a.with_mask(a.blocked(), rest2), b, s, actions.drop_first())
                 } else if forall|k: int|
                     0 <= k < a.procs().len() ==> !procs::runnable(
                         #[trigger] a.procs()[k],
@@ -7220,6 +7233,80 @@ fn unstopped_of(signals: u64, blocked: u64, actions: &SigActions, orphan: bool) 
         0
     };
     signals & !(a | b | c)
+}
+
+/// Delivery only takes pending signals away.
+proof fn lemma_delivery_subset(
+    signals: u64,
+    blocked: u64,
+    actions: Seq<SigAction>,
+    init: bool,
+    from: u64,
+)
+    ensures
+        delivery(signals, blocked, actions, init, from).0 & !signals == 0,
+    decreases 65 - from as int,
+{
+    if from == 0 || from > NSIG {
+        assert(signals & !signals == 0) by (bit_vector);
+    } else if signals & !blocked & sig_bit(from) == 0 {
+        lemma_delivery_subset(signals, blocked, actions, init, (from + 1) as u64);
+    } else {
+        let h = actions[from - 1].handler;
+        let b = sig_bit(from);
+        let s2 = signals & !b;
+        if h == SIG_IGN || (h == SIG_DFL.handler && (ignored_by_default(from) || init)) {
+            lemma_delivery_subset(s2, blocked, actions, init, (from + 1) as u64);
+            let r = delivery(s2, blocked, actions, init, (from + 1) as u64).0;
+            assert(r & !(signals & !b) == 0 ==> r & !signals == 0) by (bit_vector);
+        } else if h == SIG_DFL.handler && !stops(from) {
+            assert((signals & !b) & !signals == 0) by (bit_vector);
+        } else {
+            lemma_delivery_subset(signals, blocked, actions, init, (from + 1) as u64);
+        }
+    }
+}
+
+/// Some of settled signals, with the same mask, are settled.
+proof fn lemma_settled_subset(
+    sub: u64,
+    signals: u64,
+    blocked: u64,
+    actions: Seq<SigAction>,
+    init: bool,
+)
+    requires
+        settled(signals, blocked, actions, init),
+        sub & !signals == 0,
+    ensures
+        settled(sub, blocked, actions, init),
+{
+    assert forall|g: u64|
+        1 <= g <= NSIG && #[trigger] (sub & !blocked & sig_bit(g)) != 0 implies catches(
+        actions[g - 1].handler,
+    ) || (actions[g - 1].handler == SIG_DFL.handler && stops(g) && !init) by {
+        let b = sig_bit(g);
+        assert((sub & !signals == 0 && (sub & !blocked & b) != 0) ==> (signals & !blocked & b) != 0)
+            by (bit_vector);
+    }
+}
+
+/// [`unstopped`] only takes pending signals away.
+proof fn lemma_unstopped_subset(signals: u64, blocked: u64, actions: Seq<SigAction>, orphan: bool)
+    ensures
+        unstopped(signals, blocked, actions, orphan) & !signals == 0,
+{
+    if orphan {
+        let m = halt_bit(signals, blocked, actions, SIGTSTP) | halt_bit(
+            signals,
+            blocked,
+            actions,
+            SIGTTIN,
+        ) | halt_bit(signals, blocked, actions, SIGTTOU);
+        assert((signals & !m) & !signals == 0) by (bit_vector);
+    } else {
+        assert(signals & !signals == 0) by (bit_vector);
+    }
 }
 
 /// Discarding pending signals keeps the signals settled.
@@ -15703,6 +15790,41 @@ fn suspend_mask(state: &mut KernelState, bytes: &[u8]) -> (actions: Vec<Action>)
         actions.push(Action::Return(-EINTR));
         return actions;
     }
+    let orphan = orphan_group_of(state, state.job.pgid);
+    let rest2 = unstopped_of(rest, mask, &state.sigactions, orphan);
+    if let Some(s) = stop_of_exec(rest2, mask, &state.sigactions, state.pid == INIT) {
+        proof {
+            reveal(signals_ok);
+            lemma_delivery_subset(m.signals, mask, m.sigactions@, m.pid == INIT, 1);
+            lemma_unstopped_subset(rest, mask, m.sigactions@, orphan);
+            let ms = m.signals;
+            assert(rest2 & !rest == 0 && rest & !ms == 0 ==> rest2 & !ms == 0) by (bit_vector);
+            lemma_settled_subset(rest2, m.signals, m.blocked, m.sigactions@, m.pid == INIT);
+            lemma_signals_running(
+                m.signals,
+                m.blocked,
+                m.sigactions@,
+                m.pid,
+                m.procs@,
+                rest2,
+                m.blocked,
+                m.sigactions@,
+            );
+        }
+        state.blocked = old_mask;
+        state.signals = rest2;
+        proof {
+            assert(*state == a.with_mask(a.blocked(), rest2));
+        }
+        actions.push(Action::Restart);
+        let mut tail = stop_running(state, s);
+        let ghost t = tail@;
+        actions.append(&mut tail);
+        proof {
+            assert(actions@.drop_first() =~= t);
+        }
+        return actions;
+    }
     if procs::first_runnable(state.procs.as_slice(), state.zombies.as_slice()).is_none() {
         state.pending = Pending::Suspended { saved: old_mask };
         actions.push(Action::Block);
@@ -19040,6 +19162,24 @@ mod tests {
         assert_eq!(
             (stopped.stopped.unwrap().sig, stopped.signals),
             (SIGTSTP, 0)
+        );
+        // rt_sigsuspend's mask unblocking it stops the job too, its call
+        // run again once it continues, the mask it replaced restored.
+        let mut state = super::tests::state();
+        let (parent, job) = run_job(&mut state, true);
+        state.blocked = tstp;
+        state.signals = tstp;
+        let mut stops = vec![Action::Restart];
+        stops.extend(parent_told());
+        stops[1] = Action::Switch {
+            pid: parent,
+            save: true,
+        };
+        assert_eq!(sigsuspend(&mut state, 0), stops);
+        let stopped = state.procs.iter().find(|p| p.pid == job).unwrap();
+        assert_eq!(
+            (stopped.stopped.unwrap().sig, stopped.blocked),
+            (SIGTSTP, tstp)
         );
         // In an orphaned group, as a child of init, it is discarded.
         let mut state = super::tests::state();
