@@ -19264,6 +19264,316 @@ mod tests {
         }
     }
 
+    /// Makes a pipe with `flags`, its descriptors written at `0x3000`, and
+    /// returns its read end and its write end.
+    fn pipe(state: &mut KernelState, flags: u64) -> (u64, u64) {
+        let [
+            Action::CopyToUser {
+                address: 0x3000,
+                ref bytes,
+            },
+        ] = syscall(state, SYS_PIPE2, [0x3000, flags, 0, 0, 0, 0])[..]
+        else {
+            panic!()
+        };
+        let rd = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as u64;
+        let wr = u32::from_le_bytes(bytes[4..].try_into().unwrap()) as u64;
+        assert_eq!(step(state, Event::Copied { len: 8 }), [Action::Return(0)]);
+        (rd, wr)
+    }
+
+    /// Writes `bytes` to descriptor `fd`, all copied in, and returns what
+    /// the call does once they are.
+    fn write_all(state: &mut KernelState, fd: u64, bytes: &[u8]) -> Vec<Action> {
+        let mut actions = syscall(
+            state,
+            SYS_WRITE,
+            [fd, 0x10_0000, bytes.len() as u64, 0, 0, 0],
+        );
+        let mut done = 0;
+        while let [Action::CopyFromUser { address, len, .. }] = actions[..] {
+            let from = (address - 0x10_0000) as usize;
+            assert_eq!(from, done);
+            done += len as usize;
+            actions = copied_in(state, &bytes[from..done]);
+        }
+        actions
+    }
+
+    /// Reads up to `count` bytes of descriptor `fd`, all copied out, and
+    /// returns them, or what the call returned instead.
+    fn read_all(state: &mut KernelState, fd: u64, count: u64) -> Result<Vec<u8>, Vec<Action>> {
+        match &syscall(state, SYS_READ, [fd, 0x2000, count, 0, 0, 0])[..] {
+            [
+                Action::CopyToUser {
+                    address: 0x2000,
+                    bytes,
+                },
+            ] => {
+                let bytes = bytes.clone();
+                assert_eq!(
+                    step(
+                        state,
+                        Event::Copied {
+                            len: bytes.len() as u64
+                        }
+                    ),
+                    [Action::Return(bytes.len() as i64)]
+                );
+                Ok(bytes)
+            },
+            other => Err(other.to_vec()),
+        }
+    }
+
+    #[test]
+    fn pipe2_opens_a_read_end_and_a_write_end() {
+        let mut state = state();
+        assert_eq!(pipe(&mut state, 0), (3, 4));
+        let getfl = |state: &mut KernelState, fd| {
+            syscall(state, SYS_FCNTL, [fd, file::F_GETFL, 0, 0, 0, 0])
+        };
+        let getfd = |state: &mut KernelState, fd| {
+            syscall(state, SYS_FCNTL, [fd, file::F_GETFD, 0, 0, 0, 0])
+        };
+        assert_eq!(
+            getfl(&mut state, 3),
+            [Action::Return(file::O_RDONLY as i64)]
+        );
+        assert_eq!(
+            getfl(&mut state, 4),
+            [Action::Return(file::O_WRONLY as i64)]
+        );
+        assert_eq!(getfd(&mut state, 4), [Action::Return(0)]);
+        // O_NONBLOCK stays as F_GETFL reports it; O_CLOEXEC is the
+        // descriptors'.
+        let (rd, wr) = pipe(&mut state, file::O_NONBLOCK | file::O_CLOEXEC);
+        assert_eq!((rd, wr), (5, 6));
+        assert_eq!(
+            getfl(&mut state, wr),
+            [Action::Return((file::O_WRONLY | file::O_NONBLOCK) as i64)]
+        );
+        assert_eq!(
+            getfd(&mut state, rd),
+            [Action::Return(file::FD_CLOEXEC as i64)]
+        );
+        // Another flag, such as O_DIRECT, gives EINVAL.
+        assert_eq!(
+            syscall(&mut state, SYS_PIPE2, [0x3000, 0o40000, 0, 0, 0, 0]),
+            [Action::Return(-EINVAL)]
+        );
+        // A fault writing the descriptors leaves none open.
+        syscall(&mut state, SYS_PIPE2, [0x3000, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            step(&mut state, Event::Copied { len: 4 }),
+            [Action::Return(-EFAULT)]
+        );
+        assert_eq!(getfl(&mut state, 7), [Action::Return(-EBADF)]);
+        assert_eq!(getfl(&mut state, 8), [Action::Return(-EBADF)]);
+        assert_eq!(pipe(&mut state, 0), (7, 8));
+    }
+
+    #[test]
+    fn a_pipe_gives_what_was_written_in_order() {
+        let mut state = state();
+        let (rd, wr) = pipe(&mut state, 0);
+        // Written bytes go to the pipe, not the console.
+        assert_eq!(write_all(&mut state, wr, b"hello"), [Action::Return(5)]);
+        assert_eq!(write_all(&mut state, wr, b", world"), [Action::Return(7)]);
+        assert_eq!(read_all(&mut state, rd, 3), Ok(b"hel".to_vec()));
+        assert_eq!(read_all(&mut state, rd, 100), Ok(b"lo, world".to_vec()));
+        // A copy that faults takes nothing.
+        write_all(&mut state, wr, b"abc");
+        syscall(&mut state, SYS_READ, [rd, 0x2000, 10, 0, 0, 0]);
+        assert_eq!(
+            step(&mut state, Event::Copied { len: 0 }),
+            [Action::Return(-EFAULT)]
+        );
+        // A short one takes what it copied.
+        syscall(&mut state, SYS_READ, [rd, 0x2000, 10, 0, 0, 0]);
+        assert_eq!(
+            step(&mut state, Event::Copied { len: 1 }),
+            [Action::Return(1)]
+        );
+        assert_eq!(read_all(&mut state, rd, 10), Ok(b"bc".to_vec()));
+        // Nothing to read for none.
+        assert_eq!(read_all(&mut state, rd, 0), Err(vec![Action::Return(0)]));
+        // Empty, with a write end open: EAGAIN, for now.
+        assert_eq!(
+            read_all(&mut state, rd, 10),
+            Err(vec![Action::Return(-EAGAIN)])
+        );
+        // With none, the end of the file.
+        syscall(&mut state, SYS_CLOSE, [wr, 0, 0, 0, 0, 0]);
+        assert_eq!(read_all(&mut state, rd, 10), Err(vec![Action::Return(0)]));
+    }
+
+    #[test]
+    fn writev_to_a_pipe_writes_every_segment() {
+        let mut state = state();
+        let (rd, wr) = pipe(&mut state, 0);
+        assert_eq!(
+            syscall(&mut state, SYS_WRITEV, [wr, 0x1000, 2, 0, 0, 0]),
+            [Action::CopyFromUser {
+                address: 0x1000,
+                len: 32,
+                to: Sink::Kernel
+            }]
+        );
+        let mut iov = Vec::new();
+        for (base, len) in [(0x2000u64, 3u64), (0x3000, 2)] {
+            iov.extend(base.to_le_bytes());
+            iov.extend(len.to_le_bytes());
+        }
+        assert_eq!(
+            copied_in(&mut state, &iov),
+            [Action::CopyFromUser {
+                address: 0x2000,
+                len: 3,
+                to: Sink::Kernel
+            }]
+        );
+        assert_eq!(
+            copied_in(&mut state, b"abc"),
+            [Action::CopyFromUser {
+                address: 0x3000,
+                len: 2,
+                to: Sink::Kernel
+            }]
+        );
+        assert_eq!(copied_in(&mut state, b"de"), [Action::Return(5)]);
+        assert_eq!(read_all(&mut state, rd, 10), Ok(b"abcde".to_vec()));
+    }
+
+    #[test]
+    fn a_pipe_holds_64_kib_and_writes_up_to_pipe_buf_go_whole() {
+        let mut state = state();
+        let (rd, wr) = pipe(&mut state, 0);
+        let full = vec![b'x'; 65536];
+        assert_eq!(write_all(&mut state, wr, &full), [Action::Return(65536)]);
+        assert_eq!(write_all(&mut state, wr, b"y"), [Action::Return(-EAGAIN)]);
+        // Room for 100: a write of more than PIPE_BUF puts as many.
+        assert_eq!(read_all(&mut state, rd, 100), Ok(vec![b'x'; 100]));
+        assert_eq!(
+            write_all(&mut state, wr, &[b'y'; 5000]),
+            [Action::Return(100)]
+        );
+        // Room for 10: a write of 20, at most PIPE_BUF, waits for room for
+        // all.
+        assert_eq!(read_all(&mut state, rd, 10), Ok(vec![b'x'; 10]));
+        assert_eq!(
+            write_all(&mut state, wr, &[b'z'; 20]),
+            [Action::Return(-EAGAIN)]
+        );
+        assert_eq!(write_all(&mut state, wr, &[b'z'; 10]), [Action::Return(10)]);
+    }
+
+    #[test]
+    fn a_write_with_no_read_end_raises_sigpipe() {
+        // Init ignores SIGPIPE's default action: EPIPE alone.
+        let mut state = state();
+        let (rd, wr) = pipe(&mut state, 0);
+        syscall(&mut state, SYS_CLOSE, [rd, 0, 0, 0, 0, 0]);
+        assert_eq!(write_all(&mut state, wr, b"a"), [Action::Return(-EPIPE)]);
+        // Caught, it runs the handler after EPIPE.
+        set_action(&mut state, SIGPIPE, 0x40_1000, 0, 0);
+        assert_eq!(
+            write_all(&mut state, wr, b"a"),
+            [
+                Action::Return(-EPIPE),
+                Action::Deliver {
+                    sig: SIGPIPE,
+                    handler: 0x40_1000,
+                    restorer: 0x40_5678,
+                    mask: 0,
+                    info: false
+                }
+            ]
+        );
+        // A child it ends, by default; its parent collects it.
+        let mut state = super::tests::state();
+        let (rd, wr) = pipe(&mut state, 0);
+        syscall(&mut state, SYS_CLOSE, [rd, 0, 0, 0, 0, 0]);
+        run_child(&mut state);
+        assert_eq!(
+            syscall(&mut state, SYS_WRITE, [wr, 0x1000, 1, 0, 0, 0]),
+            collected(SIGPIPE as u16)
+        );
+    }
+
+    #[test]
+    fn sendfile_to_a_pipe_puts_the_file_in_it() {
+        let mut state = state();
+        let (rd, wr) = pipe(&mut state, 0);
+        let fd = open(&mut state, b"/etc/passwd", file::O_RDONLY) as u64;
+        let [Action::ReadFile { len: 30, .. }] =
+            syscall(&mut state, SYS_SENDFILE, [wr, fd, 0, 100, 0, 0])[..]
+        else {
+            panic!()
+        };
+        assert_eq!(
+            copied_in(&mut state, b"root:x:0:0:root:/root:/bin/sh\n"),
+            [Action::Return(30)]
+        );
+        assert_eq!(
+            read_all(&mut state, rd, 100),
+            Ok(b"root:x:0:0:root:/root:/bin/sh\n".to_vec())
+        );
+        // From a pipe: EINVAL, or ESPIPE with an offset.
+        assert_eq!(
+            syscall(&mut state, SYS_SENDFILE, [1, rd, 0, 10, 0, 0]),
+            [Action::Return(-EINVAL)]
+        );
+        assert_eq!(
+            syscall(&mut state, SYS_SENDFILE, [1, rd, 0x3000, 10, 0, 0]),
+            [Action::Return(-file::ESPIPE)]
+        );
+        // With no read end: EPIPE, even for nothing.
+        syscall(&mut state, SYS_CLOSE, [rd, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            syscall(&mut state, SYS_SENDFILE, [wr, fd, 0, 0, 0, 0]),
+            [Action::Return(-EPIPE)]
+        );
+    }
+
+    #[test]
+    fn a_pipe_is_no_file_of_the_tree() {
+        let mut state = state();
+        let (rd, wr) = pipe(&mut state, 0);
+        // Each end is open one way.
+        assert_eq!(
+            syscall(&mut state, SYS_READ, [wr, 0x2000, 1, 0, 0, 0]),
+            [Action::Return(-EBADF)]
+        );
+        assert_eq!(
+            syscall(&mut state, SYS_WRITE, [rd, 0x1000, 1, 0, 0, 0]),
+            [Action::Return(-EBADF)]
+        );
+        assert_eq!(
+            syscall(&mut state, SYS_LSEEK, [rd, 0, file::SEEK_SET, 0, 0, 0]),
+            [Action::Return(-file::ESPIPE)]
+        );
+        assert_eq!(
+            syscall(&mut state, SYS_GETDENTS64, [rd, 0x2000, 1000, 0, 0, 0]),
+            [Action::Return(-ENOTDIR)]
+        );
+        assert_eq!(
+            fstatat(&mut state, rd, b"etc", 0),
+            [Action::Return(-ENOTDIR)]
+        );
+        assert_eq!(ioctl(&mut state, rd, TCGETS, 0x2000), -ENOTTY);
+        // fstat, and newfstatat with AT_EMPTY_PATH, report a FIFO.
+        let stat = &syscall(&mut state, SYS_FSTAT, [wr, 0x3000, 0, 0, 0, 0]);
+        assert_eq!(mode(stat), 0o10600);
+        step(
+            &mut state,
+            Event::Copied {
+                len: STAT_SIZE as u64,
+            },
+        );
+        assert_eq!(&fstatat(&mut state, rd, b"", AT_EMPTY_PATH), stat);
+    }
+
     #[test]
     fn open_refuses_as_linux_does() {
         let mut state = state();
