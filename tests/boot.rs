@@ -271,14 +271,19 @@ fn linux(cmdline: &str) -> Command {
 }
 
 /// The initramfs, written once for the tests that boot Linux, as build.rs
-/// writes it for the kernel.
+/// writes it for the kernel: in Cargo's directory for the tests' files,
+/// under the target directory, rather than a shared one; under a name of
+/// its own first, then renamed, so that another run never reads half of it.
 fn initramfs() -> &'static Path {
     static PATH: OnceLock<PathBuf> = OnceLock::new();
     PATH.get_or_init(|| {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let archive = archive::initramfs(&root.join("initramfs/initramfs.list"), &mut |_| {});
-        let path = env::temp_dir().join(format!("toykernel-initramfs-{}.cpio", process::id()));
-        std::fs::write(&path, archive).expect("the temporary directory is writable");
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
+        let partial = dir.join(format!("initramfs.cpio.{}", process::id()));
+        let path = dir.join("initramfs.cpio");
+        std::fs::write(&partial, archive).expect("the target directory is writable");
+        std::fs::rename(&partial, &path).expect("the target directory is writable");
         path
     })
 }
