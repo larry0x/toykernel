@@ -777,3 +777,23 @@ fn ctrl_z_stops_the_foreground_job_and_fg_continues_it() {
     );
     assert!(!output.contains("unimplemented syscall"), "{output:?}");
 }
+
+#[test]
+#[ignore = "needs the kernel image; run `just kernel-boot-test`"]
+fn a_background_job_that_reads_the_console_stops() {
+    // `cat`, in the background, runs while the shell waits for `sleep`: it
+    // reads the console, which SIGTTIN stops it for, and the shell reports
+    // it stopped. The shell refuses to exit once with a stopped job.
+    let (output, _) = boot_dialogue(
+        "",
+        &[
+            ("# ", b"cat & sleep 1\r"),
+            ("[1]+  Stopped (tty input)", b"exit\r"),
+            ("You have stopped jobs.\n", b"exit\r"),
+        ],
+    );
+    assert!(
+        output.contains("toykernel: init exited with status"),
+        "{output:?}"
+    );
+}
