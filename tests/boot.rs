@@ -730,3 +730,22 @@ fn ctrl_c_ends_the_foreground_job() {
     );
     assert!(!output.contains("unimplemented syscall"), "{output:?}");
 }
+
+#[test]
+#[ignore = "needs the kernel image; run `just kernel-boot-test`"]
+fn ctrl_c_ends_a_busy_foreground_job() {
+    // Init, a shell without job control, waits in wait4 for a child that
+    // took the console for a session of its own, so only the child is in
+    // the foreground. Ctrl-C arrives while the child runs: its parent's
+    // wait4, which the child's end completes, returns it, and the shell
+    // reports 130, 128 and SIGINT.
+    let (output, _) = boot_dialogue(
+        "init=/bin/sh -c \"/bin/setsid -c /bin/sh -c 'while :; do :; done'; echo B$?\"",
+        &[("inodes\n", b"\x03")],
+    );
+    assert!(output.contains("^CB130\n"), "{output:?}");
+    assert!(
+        output.contains("toykernel: init exited with status 0"),
+        "{output:?}"
+    );
+}
