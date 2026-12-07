@@ -265,7 +265,12 @@ pub fn interrupt(frame: &mut arch::TrapFrame) {
         arch::timer::next_tick();
         // A tick may resume a process whose wait4 completes as it does:
         // its return value goes to x0, as a syscall's does.
-        if let Some(value) = run(Event::Tick, Some(frame)) {
+        if let Some(value) = run(
+            Event::Tick {
+                monotonic: arch::timer::now(),
+            },
+            Some(frame),
+        ) {
             frame.x[0] = value;
         }
     }

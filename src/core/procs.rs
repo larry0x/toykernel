@@ -106,6 +106,73 @@ pub(in crate::core) fn woken_of(on: On) -> (r: bool)
     }
 }
 
+/// Process `p`, once input left the console with a line if `line`: a wait
+/// for a line, or for a `ppoll`'s entries, is ready, as Linux wakes the
+/// tty's readers.
+pub open spec fn heard(p: Proc, line: bool) -> Proc {
+    match p.wait {
+        Some(w) => if !line {
+            p
+        } else {
+            match w.on {
+                On::Console { buf, count, .. } => Proc {
+                    wait: Some(WaitFor { on: On::Console { buf, count, ready: true }, ..w }),
+                    ..p
+                },
+                On::Poll { fds, nfds, end, expired, .. } => if nfds > 0 {
+                    Proc {
+                        wait: Some(
+                            WaitFor { on: On::Poll { fds, nfds, end, ready: true, expired }, ..w },
+                        ),
+                        ..p
+                    }
+                } else {
+                    p
+                },
+                _ => p,
+            }
+        },
+        None => p,
+    }
+}
+
+/// `procs`, once input left the console with a line if `line`, as
+/// [`heard`] says.
+pub open spec fn hear(procs: Seq<Proc>, line: bool) -> Seq<Proc> {
+    procs.map_values(|p: Proc| heard(p, line))
+}
+
+/// Process `p`, once the time since boot is `now`: a sleep, or a `ppoll`,
+/// whose end passed has expired.
+pub open spec fn timed(p: Proc, now: u64) -> Proc {
+    match p.wait {
+        Some(w) => match w.on {
+            On::Sleep { deadline, .. } => if deadline <= now {
+                Proc { wait: Some(WaitFor { on: On::Sleep { deadline, expired: true }, ..w }), ..p }
+            } else {
+                p
+            },
+            On::Poll { fds, nfds, end, ready, .. } => if end matches Some(d) && d <= now {
+                Proc {
+                    wait: Some(
+                        WaitFor { on: On::Poll { fds, nfds, end, ready, expired: true }, ..w },
+                    ),
+                    ..p
+                }
+            } else {
+                p
+            },
+            _ => p,
+        },
+        None => p,
+    }
+}
+
+/// `procs`, once the time since boot is `now`, as [`timed`] says.
+pub open spec fn time_all(procs: Seq<Proc>, now: u64) -> Seq<Proc> {
+    procs.map_values(|p: Proc| timed(p, now))
+}
+
 /// What a process that is not running waits on, as [`On`] says. For
 /// children: which a `wait4` that blocked waits for, and where it writes
 /// the status and the resource usage, unless null; whether a caught signal
