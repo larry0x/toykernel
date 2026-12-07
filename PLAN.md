@@ -282,7 +282,7 @@ Prove that the MMU's four-level walk over the descriptors the HAL writes to the 
   - `openat` opens `/dev/null` to read; to write, it gives `ENXIO`.
 - **Boot test:** with `init=/bin/sh -c "/bin/echo child & set -- 0; while [ $1 -lt 50000 ]; do set -- $(($1 + 1)); done; echo parent"`, `child` appears before `parent`: the shell counts without a syscall, and the child runs only if the timer preempts it.
 - **Checks:** unit tests tick a process alone, tick while a syscall waits, take three processes round robin, skip one blocked in `wait4`, and open and read `/dev/null`. As controls, a slice that never ends, or a preempted process put back as blocked in `wait4`, makes Verus reject the code; and the HAL ignoring the tick makes the boot test fail.
-- **Shortcuts:** a process blocked in a syscall (reading the console, or sleeping) keeps the CPU: the kernel waits in the HAL, and other processes run only once it returns. `/dev/null` cannot be written yet.
+- **Shortcuts:** a process blocked in a syscall (reading the console, or sleeping) keeps the CPU: the kernel waits in the HAL, and other processes run only once it returns, until step 7d2c. `/dev/null` cannot be written yet.
 - **Not done from the earlier plan:** the boot test `sh -c "sleep 1; echo done"` passes without preemption, as the shell waits in `wait4` while `sleep` runs; the test above needs it.
 
 ### Step 7a: non-canonical mode and `ppoll`
@@ -296,7 +296,7 @@ Prove that the MMU's four-level walk over the descriptors the HAL writes to the 
   - With an entry ready, or a timeout of 0, `ppoll` returns at once the number of entries with events; otherwise it waits, and returns once typed bytes make an entry ready, or 0 once the time since boot reaches its deadline.
 - **Boot test:** with `init=/bin/sh`, typing `echo X$((6*8`, DEL, `7))`, Enter, then `exit 4`, Enter, prints `X42`, then `toykernel: init exited with status 4`, and reports no unimplemented syscall.
 - **Checks:** unit tests read each byte at once in non-canonical mode, read with `VMIN` 0 without waiting, report each kind of entry, wait for a line or a byte on the console, time out, return at once with a timeout of 0, and check `ppoll`'s errors in order. As controls, `ppoll` reporting no event for a closed descriptor, waiting with a timeout of 0, not failing a short write back, writing back an entry's other bytes, or checking the address of no entries before the wait; new settings leaving the line being edited; or Enter echoing as `^J`, makes Verus reject the code; the console always having input makes a unit test fail; and `ppoll` unimplemented makes the boot test fail.
-- **Shortcuts:** a `VMIN` above 1 counts as 1, and `VTIME` is ignored. With `MAX_LINES` lines already, new settings leave the line being edited until a read makes room. `ppoll`'s signal mask is checked for its size only, neither read nor applied: step 7c applies it while the call waits. `ISIG`'s characters were ordinary bytes until step 7d1.
+- **Shortcuts:** a `VMIN` above 1 counts as 1, and `VTIME` is ignored. With `MAX_LINES` lines already, new settings leave the line being edited until a read makes room. `ppoll`'s signal mask is checked for its size only, neither read nor applied (see [Known divergences from Linux](#known-divergences-from-linux)). `ISIG`'s characters were ordinary bytes until step 7d1.
 
 ### Step 7b: process groups, sessions, and the controlling terminal
 
@@ -369,7 +369,7 @@ Prove that the MMU's four-level walk over the descriptors the HAL writes to the 
   - `wait4` with `WUNTRACED` reports the first stopped child it selects that no `wait4` reported, after the zombies, and only once.
 - **Boot tests:** without `init=`, at the prompt, `sleep 100`, then `^Z`: the shell prints `[1]+  Stopped` and its prompt within 2 seconds; `fg`, then `^C`: the prompt returns within 2 seconds; `exit` prints `toykernel: init exited with status 130`, the status of the `sleep` `SIGINT` ended.
 - **Checks:** unit tests stop a process with `SIGTSTP`, keep another stop signal pending while it is stopped, continue it with `SIGCONT` (flushing that signal), keep a blocked stop signal pending until `SIGCONT` flushes it, keep a caught one pending, flush a blocked `SIGCONT` with a stop signal, silence the parent with `SA_NOCLDSTOP`, end a stopped process with `SIGKILL`, and hold `SIGTERM` until `SIGCONT`, which then ends it; report a stopped child with `WUNTRACED` once, and again after it continues and stops; stop a process that signals itself, once its call returns, and a sleeping one by `^Z`, its sleep run again later, its parent's wait run again after its `SIGCHLD` handler; keep a typed stop signal pending for a process alone in `rt_sigsuspend`; and never run a stopped process. As controls, each of these makes Verus reject the code and a unit test fail: `first_runnable` choosing a stopped process; `SIGCONT` not continuing; `SIGCONT` not flushing the stop signals; `SIGCONT` not giving back what a stopped process held; a report not marked as waited; a typed stop not running the sleep again; the running process not marked stopped. Typed stops disabled makes the boot test fail.
-- **Shortcuts:** a process in an orphaned process group stops too, where Linux discards `SIGTSTP`, `SIGTTIN`, and `SIGTTOU` for it. A stopped sleep starts over once it continues, where Linux's goes on for the time left. A process alone in `rt_sigsuspend` does not stop, its stop signal pending. A stop signal that arrives with a caught one, while the running process waits, stays pending after the handler's interruption. A blocked stop signal stops nobody once unblocked. Zombies come before stopped children in `wait4`, where Linux looks at each child in turn; a blocked `wait4` does not wake for a child that stops: the `SIGCHLD` of the stop interrupts it, if caught, and it finds the child once it runs again. `WCONTINUED` reports nothing.
+- **Shortcuts:** a process in an orphaned process group stops too, where Linux discards `SIGTSTP`, `SIGTTIN`, and `SIGTTOU` for it, until step 7d2c. A stopped sleep starts over once it continues, where Linux's goes on for the time left. A process alone in `rt_sigsuspend` does not stop, its stop signal pending. A stop signal that arrives with a caught one, while the running process waits, stays pending after the handler's interruption. A blocked stop signal stops nobody once unblocked, until step 7d2c. Zombies come before stopped children in `wait4`, where Linux looks at each child in turn; a blocked `wait4` does not wake for a child that stops, until step 7d2c: the `SIGCHLD` of the stop interrupts it, if caught, and it finds the child once it runs again. `WCONTINUED` reports nothing, until step 7d2c.
 - **Manual check:** run `just kernel-run`. Type `sleep 100`, press Enter, press `Ctrl-Z`, and check for `[1]+  Stopped` and the prompt. Type `fg`, press Enter, press `Ctrl-C`, and check that the prompt returns.
 
 ### Step 7d2b: background use of the terminal
@@ -378,14 +378,18 @@ Prove that the MMU's four-level walk over the descriptors the HAL writes to the 
 - **Proofs:** a background read raises `SIGTTIN` or fails with `EIO` before it reads anything; a background change, with `SIGTTOU` neither blocked nor ignored, raises it before it changes anything; the signal reaches exactly the caller's group (`bg_spec`, through `kill_from`).
 - **Boot test:** without `init=`, at the prompt, `cat & sleep 1`: `cat` runs while the shell waits for `sleep`, reads the console, and stops; the shell prints `[1]+  Stopped (tty input)`; `exit` gives `You have stopped jobs.`, and a second `exit` ends it.
 - **Checks:** unit tests read the console in the foreground, with another session's console, from init in the background (`EIO`), blocking `SIGTTIN` (`EIO`), catching it with and without `SA_RESTART`, and with the default action, which stops the reader, its read run again later; change the settings, the foreground group, and, with `TOSTOP`, write and `writev` from the background, raising `SIGTTOU`; read the settings, and write without `TOSTOP`, without it; ignore it, letting each go on; give init `EIO` and `ENOTTY`; and return `EINTR` when the first handler to run, `SIGCHLD`'s for a member the signal stopped, lacks `SA_RESTART`, though `SIGTTOU`'s has it. As controls, the background check ignoring the process group, `TIOCSPGRP` skipping the check, a write ignoring `TOSTOP`, or the restart following the raised signal's action rather than the first handler's, makes Verus reject the code and a unit test fail; background reads never raising `SIGTTIN` makes the boot test fail.
-- **Shortcuts:** only init's process group counts as orphaned, where Linux counts any group whose members' parents are all in it or outside its session.
+- **Shortcuts:** only init's process group counts as orphaned, until step 7d2c, which counts any group whose members, but init's children, have their parents in it or outside its session.
 - **Manual check:** run `just kernel-run`. Type `cat & sleep 1`, press Enter, and check for `[1]+  Stopped (tty input)` and the prompt. Type `exit`, press Enter, and check for `You have stopped jobs.`.
 
-### Step 7d2c: hang-ups, and waits that give way
+### Step 7d2c: orphaned process groups, hang-ups, and waits that give way
 
-- **Delivers:** a process waiting on the console, sleeping, or in `ppoll` gives way to the other processes that may run, so a background job runs while the shell waits at its prompt (today it keeps the CPU, as step 7c2b left it); `SIGHUP` and `SIGCONT` to the foreground process group when a session leader exits; `wait4`'s `WCONTINUED`; a blocked `wait4` with `WUNTRACED` woken by a child that stops; a stop signal that stops its process once unblocked.
-- **Proofs:** a process waiting on the console runs again once input completes its read, a signal interrupts it, or the scheduler picks it; no runnable process waits while another holds the CPU in a wait.
-- **Boot test:** at the prompt, `cat &`, then Enter: the shell reports the job stopped by `SIGTTIN`, with no foreground command to wait for.
+- **Delivers:**
+  - Orphaned process groups as Linux's `will_become_orphaned_pgrp` defines them: a group is orphaned unless one of its members, whose parent is not init, has its parent in another group of the same session. An orphaned group's members get `EIO` for a background use of the console, as `__tty_check_change` gives it (replacing step 7d2b's rule that only init's group counts), and `SIGTSTP`, `SIGTTIN`, and `SIGTTOU` stop none of them, as `get_signal` discards them (`SIGSTOP` still does). A group that becomes orphaned while one of its members is stopped gets `SIGHUP`, then `SIGCONT`, as `kill_orphaned_pgrp` sends them.
+  - Without `init=`, the kernel runs `/bin/sh -c "/bin/setsid -c /bin/sh"`, so that the interactive shell is not init: on Linux, the jobs of a shell that is init are in orphaned groups, as their parent is init, so Ctrl-Z stops none of them.
+  - A process waiting on the console, sleeping, or in `ppoll` gives way to the other processes that may run, so a background job runs while the shell waits at its prompt (today it keeps the CPU, as step 7c2b left it).
+  - `SIGHUP` and `SIGCONT` to the foreground process group when a session leader exits; `wait4`'s `WCONTINUED`; a blocked `wait4` with `WUNTRACED` woken by a child that stops; a stop signal that stops its process once unblocked.
+- **Proofs:** a group is orphaned exactly as Linux's rule says; a terminal stop signal never stops a member of an orphaned group; a process waiting on the console runs again once input completes its read, a signal interrupts it, or the scheduler picks it; no runnable process waits while another holds the CPU in a wait.
+- **Boot tests:** without `init=`, at the prompt, `cat &`, then Enter: the shell reports the job stopped by `SIGTTIN`, with no foreground command to wait for; step 7d2a's and 7d2b's boot tests still pass. With `init=/bin/setsid -c /bin/sh`, the shell as init: `sleep 100`, then Ctrl-Z, which stops nothing, then Ctrl-C, which ends it, as on Linux.
 - **Manual check:** run `just kernel-run`. Type `cat &`, press Enter, press Enter again, and check for `[1]+  Stopped (tty input)`.
 
 ### Step 8: target utilities, pipes, and differential testing
@@ -394,6 +398,35 @@ Prove that the MMU's four-level walk over the descriptors the HAL writes to the 
 - **Proofs:** bytes read from a pipe are a prefix of the bytes written to it, with nothing lost or duplicated.
 - **Boot and differential tests:** at the prompt, each of these must match Linux's output: `whoami` (prints `root`), `pwd` (prints `/`), `cd /etc` then `pwd` (prints `/etc`), `ls /`, `ls -l /etc`, `cat /etc/passwd`, `ls / | cat`.
 - **Manual check:** run `just kernel-run`. At the prompt, type each command above, pressing Enter after each, and compare with the outputs listed.
+
+## Known divergences from Linux
+
+Where the kernel knowingly behaves otherwise than Linux, and no step above brings it in line. Each has a `shortcut:` comment where the code makes it. Shortcuts with no effect a program can see, such as a linear scan, stay as code comments only.
+
+- **Processes:**
+  - No threads: `clone` forks a process, and `vfork` is `fork`.
+  - No resource accounting: `wait4` writes a `struct rusage` of zeros, the CPU-time clocks count the time since boot, and no sleep waits on `CLOCK_PROCESS_CPUTIME_ID`.
+  - `execve` runs static programs only: no dynamic linking, which gives `ENOEXEC`, and no `#!` scripts; `AT_RANDOM` points at fixed bytes.
+  - A zombie keeps only its process group: `kill`, `getpgid`, and `getsid` do not find it, and it leaves its group and session at once.
+  - A parent that ignores `SIGCHLD`, or asks `SA_NOCLDWAIT`, still gets zombies, which Linux reaps at once.
+  - `wait4` looks at zombies before stopped children, where Linux looks at each child in turn.
+- **Credentials:** root has every capability, as none is modelled; no supplementary groups; no saved user ID, the effective one standing for it in `kill`'s permission.
+- **Signals:**
+  - A real-time signal sent again while pending is not queued again.
+  - The siginfo holds the signal alone, not who sent it.
+  - No alternate signal stack; a handler without `SA_RESTORER` returns to address 0, as there is no vDSO.
+  - `ppoll`'s signal mask is checked for its size, then neither read nor applied.
+  - Typed signals are lost while the running process writes a result to user memory, or waits on anything but the console, a sleep, `ppoll`, or `rt_sigsuspend`.
+  - An interrupted sleep does not write the time left to `nanosleep`'s `rem`, and a stopped one starts over once it continues.
+  - A process alone in `rt_sigsuspend` does not stop, its stop signal pending; a stop signal that arrives with a caught one, while the running process waits, stays pending after the handler's interruption.
+- **Memory:** no `MAP_FIXED`; a shared anonymous mapping is private, so a forked child gets a copy; `mprotect` has no `PROT_GROWSDOWN` nor `PROT_GROWSUP`, which give `EINVAL`, and a failure changes no page, where Linux may have changed the first ones.
+- **Files:**
+  - The file tree is read-only: opening a regular file to write gives `EROFS`, and `O_CREAT` on a missing file too; `/dev/null` opens only to read, opening it to write giving `ENXIO`; hard links in the initramfs are refused.
+  - The archive's `.` entry does not set the root's mode and owner; every file is on device 0.
+  - No `SEEK_DATA` nor `SEEK_HOLE`; as many open files system-wide as one process's descriptors.
+  - No `/dev/tty`: the shell finds the terminal on descriptor 2.
+- **Terminal:** a `VMIN` above 1 counts as 1, and `VTIME` is ignored; with `MAX_LINES` lines already, new settings leave the line being edited until a read makes room; no tab expansion (`XTABS`); a tab's backspaces are not capped at the output column, which agrees with Linux unless output interleaves with typing.
+- **Hardware:** the UART, the real-time clock, and the GIC are at the fixed addresses of QEMU's `virt` machine, not read from the device tree.
 
 ## Progress
 
