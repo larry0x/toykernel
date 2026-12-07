@@ -1696,8 +1696,8 @@ pub open spec fn resumed(
 
 /// `exit(code)`: init's ends the kernel. Another process becomes a zombie
 /// with the low byte of `code`; its children, zombies too, go to init; and
-/// the first process that may run runs, collecting a zombie if it was
-/// blocked in `wait4`.
+/// the next process runs, as [`procs::picked`] says, collecting a zombie if
+/// it was blocked in `wait4`.
 #[verifier::opaque]
 pub open spec fn exit_spec(
     a: KernelState,
@@ -1714,11 +1714,11 @@ pub open spec fn exit_spec(
         // Its parent gets SIGCHLD, which may let it run.
         let np = notify(a.procs(), a.ppid(), false);
         let rp = procs::adopt_procs(np, a.pid());
-        if forall|k: int| 0 <= k < np.len() ==> !procs::runnable(#[trigger] np[k], zs) {
+        if procs::none_picked(np, zs) {
             actions == seq![Action::Halt] && b.procs() == np && b.pid() == a.pid()
         } else {
             exists|k: int| #[trigger]
-                procs::chosen(np, zs, k) && runs(b, rp[k]) && b.procs() == rp.remove(k)
+                procs::picked(np, zs, k) && runs(b, rp[k]) && b.procs() == rp.remove(k)
                     && b.next_pid() == a.next_pid() && b.ctty() == released(a) && actions.len() >= 1
                     && actions[0] == Action::Switch { pid: rp[k].pid, save: false } && resumed(
                     zs,
@@ -1825,16 +1825,17 @@ pub open spec fn stopped_to(a: KernelState, b: KernelState, np: Seq<Proc>, k: in
 
 /// What stopping the running process by signal `s` does, as Linux's
 /// `do_signal_stop`: its parent hears of it, as [`told`] says; then the
-/// first process that may run runs in its place, as [`stopped_to`] says,
-/// the stopped one saved; with none, the kernel halts.
+/// next process runs in its place, as [`procs::picked`] says and
+/// [`stopped_to`] describes, the stopped one saved; with none, the kernel
+/// halts.
 #[verifier::opaque]
 pub open spec fn stop_spec(a: KernelState, b: KernelState, s: u64, actions: Seq<Action>) -> bool {
     let np = notify(a.procs(), a.ppid(), true);
-    if forall|k: int| 0 <= k < np.len() ==> !procs::runnable(#[trigger] np[k], a.zombies()) {
+    if procs::none_picked(np, a.zombies()) {
         actions == seq![Action::Halt] && b.procs() == np && b.pid() == a.pid()
     } else {
         exists|k: int| #[trigger]
-            procs::chosen(np, a.zombies(), k) && stopped_to(a, b, np, k, s) && actions.len() >= 1
+            procs::picked(np, a.zombies(), k) && stopped_to(a, b, np, k, s) && actions.len() >= 1
                 && actions[0] == Action::Switch { pid: np[k].pid, save: true } && resumed(
                 a.zombies(),
                 np[k].pid,
@@ -1868,21 +1869,22 @@ pub open spec fn stop_report(p: Proc) -> Zombie {
     }
 }
 
-/// What blocking the running process in `wait4` on `w` does: the first
-/// process that may run runs, and the blocked one waits at the end of the
-/// processes; with none, the kernel halts.
+/// What blocking the running process on `w` does: the next process runs, as
+/// [`procs::picked`] says: the first that may run, or, with none, the first
+/// that waits on the console, a sleep, or a `ppoll`, to wait in the HAL;
+/// the blocked one waits at the end of the processes. With neither, the
+/// kernel halts.
 pub open spec fn block_spec(
     a: KernelState,
     b: KernelState,
     w: Option<WaitFor>,
     actions: Seq<Action>,
 ) -> bool {
-    if forall|k: int|
-        0 <= k < a.procs().len() ==> !procs::runnable(#[trigger] a.procs()[k], a.zombies()) {
+    if procs::none_picked(a.procs(), a.zombies()) {
         actions == seq![Action::Halt] && b == a
     } else {
         exists|k: int| #[trigger]
-            procs::chosen(a.procs(), a.zombies(), k) && runs(b, a.procs()[k]) && b.procs().len()
+            procs::picked(a.procs(), a.zombies(), k) && runs(b, a.procs()[k]) && b.procs().len()
                 == a.procs().len() && b.procs().drop_last() == a.procs().remove(k)
                 && b.procs().last().pid == a.pid() && b.procs().last().wait == w
                 && b.procs().last().memory == a.memory() && b.next_pid() == a.next_pid()
@@ -7174,7 +7176,7 @@ fn stop_running(state: &mut KernelState, s: u64) -> (actions: Vec<Action>)
     let ppid = state.ppid;
     notify_parent(state, ppid, true);
     let ghost n = *state;
-    let k = match procs::first_runnable(state.procs.as_slice(), state.zombies.as_slice()) {
+    let k = match procs::pick(state.procs.as_slice(), state.zombies.as_slice()) {
         Some(k) => k,
         None => {
             let mut actions = Vec::new();
@@ -7220,7 +7222,7 @@ fn stop_running(state: &mut KernelState, s: u64) -> (actions: Vec<Action>)
         let np = notify(a.procs(), a.ppid(), true);
         assert(n.procs() == np && n.zombies() == a.zombies());
         assert(actions@.drop_first() =~= t);
-        assert(procs::chosen(np, a.zombies(), k as int));
+        assert(procs::picked(np, a.zombies(), k as int));
         assert(state.procs().drop_last() =~= np.remove(k as int));
         assert(stopped_to(a, *state, np, k as int, s));
     }
@@ -10387,7 +10389,7 @@ fn block(state: &mut KernelState, w: Option<WaitFor>) -> (actions: Vec<Action>)
             )) ==> final(state).ticks() == 0,
 {
     reveal(procs::caught);
-    let k = match procs::first_runnable(state.procs.as_slice(), state.zombies.as_slice()) {
+    let k = match procs::pick(state.procs.as_slice(), state.zombies.as_slice()) {
         Some(k) => k,
         None => {
             let mut actions = Vec::new();
@@ -10407,10 +10409,9 @@ fn block(state: &mut KernelState, w: Option<WaitFor>) -> (actions: Vec<Action>)
     proof {
         assert(actions@.drop_first() =~= r);
         assert(wait == p.wait && pid == p.pid);
-        assert(procs::chosen(a.procs(), a.zombies(), k as int));
-        assert(!(forall|j: int|
-            0 <= j < a.procs().len() ==> !procs::runnable(#[trigger] a.procs()[j], a.zombies())));
-        assert(procs::chosen(a.procs(), a.zombies(), k as int) && runs(*state, a.procs()[k as int])
+        assert(procs::picked(a.procs(), a.zombies(), k as int));
+        assert(!procs::none_picked(a.procs(), a.zombies()));
+        assert(procs::picked(a.procs(), a.zombies(), k as int) && runs(*state, a.procs()[k as int])
             && state.procs().len() == a.procs().len() && state.procs().drop_last()
             == a.procs().remove(k as int) && state.procs().last().pid == a.pid()
             && state.procs().last().wait == w && state.procs().last().memory == a.memory()
@@ -11057,7 +11058,7 @@ fn exit_process(state: &mut KernelState, status: u16) -> (actions: Vec<Action>)
     }
     let mut zs = procs::adopt_zombies_of(state.zombies.as_slice(), state.pid);
     zs.push(Zombie { pid: state.pid, ppid: state.ppid, status, pgid: state.job.pgid });
-    let k = match procs::first_runnable(state.procs.as_slice(), zs.as_slice()) {
+    let k = match procs::pick(state.procs.as_slice(), zs.as_slice()) {
         Some(k) => k,
         None => {
             let mut actions = Vec::new();
@@ -11088,10 +11089,10 @@ fn exit_process(state: &mut KernelState, status: u16) -> (actions: Vec<Action>)
         assert(zs@ == zsa);
         assert(actions@.drop_first() =~= r);
         assert(rpa[k as int].pid == np[k as int].pid && rpa[k as int].wait == np[k as int].wait);
-        assert(procs::chosen(np, zsa, k as int));
-        assert(!(forall|j: int| 0 <= j < np.len() ==> !procs::runnable(#[trigger] np[j], zsa)));
+        assert(procs::picked(np, zsa, k as int));
+        assert(!procs::none_picked(np, zsa));
         assert(released(n) == released(a));
-        assert(procs::chosen(np, zsa, k as int) && runs(*state, rpa[k as int]) && state.procs()
+        assert(procs::picked(np, zsa, k as int) && runs(*state, rpa[k as int]) && state.procs()
             == rpa.remove(k as int) && state.next_pid() == a.next_pid() && state.ctty() == released(
             a,
         ) && actions@.len() >= 1 && actions@[0] == Action::Switch {
@@ -17790,6 +17791,37 @@ mod tests {
             step(&mut state, tick(101)),
             [switch(child), Action::Return(0)]
         );
+    }
+
+    #[test]
+    fn with_no_process_to_run_one_that_waits_on_the_time_waits_in_the_hal() {
+        // Init waits for its child, which sleeps: the child runs, to sleep
+        // on in the HAL, rather than the kernel halting.
+        let mut state = state();
+        let child = waiting_child(
+            &mut state,
+            procs::On::Sleep {
+                deadline: 100,
+                expired: false,
+            },
+        );
+        assert_eq!(
+            syscall(&mut state, SYS_WAIT4, [child as u64, 0, 0, 0, 0, 0]),
+            [
+                Action::Switch {
+                    pid: child,
+                    save: true
+                },
+                Action::SleepUntil(100)
+            ]
+        );
+        assert_eq!(state.pending, Pending::Sleeping { deadline: 100 });
+        // Once its sleep ends, it returns 0, and runs on.
+        let now = Event::Time {
+            monotonic: 100,
+            realtime: 0,
+        };
+        assert_eq!(step(&mut state, now), [Action::Return(0)]);
     }
 
     #[test]

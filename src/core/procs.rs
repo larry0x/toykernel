@@ -359,6 +359,64 @@ pub open spec fn chosen(procs: Seq<Proc>, zombies: Seq<Zombie>, k: int) -> bool 
     &&& forall|j: int| 0 <= j < k ==> !runnable(#[trigger] procs[j], zombies)
 }
 
+/// Whether process `p`, not stopped, waits on the console, a sleep, or a
+/// `ppoll`: when no process may run, one such runs, to wait in the HAL.
+pub open spec fn idle(p: Proc) -> bool {
+    &&& p.stopped is None
+    &&& p.wait matches Some(w) && !(w.on is Children)
+}
+
+/// Whether process `k` of `procs` runs next, with `zombies`: the first that
+/// may run, as [`chosen`] says; or, with none, the first [`idle`] one.
+pub open spec fn picked(procs: Seq<Proc>, zombies: Seq<Zombie>, k: int) -> bool {
+    ||| chosen(procs, zombies, k)
+    ||| {
+        &&& forall|j: int| 0 <= j < procs.len() ==> !runnable(#[trigger] procs[j], zombies)
+        &&& 0 <= k < procs.len() && idle(procs[k])
+        &&& forall|j: int| 0 <= j < k ==> !idle(#[trigger] procs[j])
+    }
+}
+
+/// Whether no process of `procs` runs next, with `zombies`: none may run,
+/// and none is [`idle`].
+pub open spec fn none_picked(procs: Seq<Proc>, zombies: Seq<Zombie>) -> bool {
+    forall|j: int|
+        0 <= j < procs.len() ==> !runnable(#[trigger] procs[j], zombies) && !idle(procs[j])
+}
+
+/// The process of `procs` that runs next, with `zombies`, as [`picked`]
+/// says.
+pub(in crate::core) fn pick(procs: &[Proc], zombies: &[Zombie]) -> (r: Option<usize>)
+    ensures
+        match r {
+            Some(k) => picked(procs@, zombies@, k as int),
+            None => none_picked(procs@, zombies@),
+        },
+{
+    if let Some(k) = first_runnable(procs, zombies) {
+        return Some(k);
+    }
+    let mut k = 0;
+    while k < procs.len()
+        invariant
+            k <= procs@.len(),
+            forall|j: int| 0 <= j < procs@.len() ==> !runnable(#[trigger] procs@[j], zombies@),
+            forall|j: int| 0 <= j < k ==> !idle(#[trigger] procs@[j]),
+        decreases procs@.len() - k,
+    {
+        let p = &procs[k];
+        let waits = match p.wait {
+            Some(w) => !matches!(w.on, On::Children),
+            None => false,
+        };
+        if p.stopped.is_none() && waits {
+            return Some(k);
+        }
+        k += 1;
+    }
+    None
+}
+
 /// Zombie `z`, given to init if its parent is `pid`.
 pub open spec fn adopted_zombie(z: Zombie, pid: u32) -> Zombie {
     if z.ppid == pid {
