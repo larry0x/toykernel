@@ -18682,6 +18682,64 @@ mod tests {
     }
 
     #[test]
+    fn an_exit_hangs_up_the_groups_it_leaves_orphaned_with_a_stopped_member() {
+        // A child of init forks a grandchild into a group of its own, in its
+        // session, then exits: the grandchild's group is orphaned.
+        let run = |stop: bool| {
+            let mut state = state();
+            let child = run_child(&mut state);
+            let grandchild = fork(&mut state);
+            syscall(&mut state, SYS_SETPGID, [grandchild as u64, 0, 0, 0, 0, 0]);
+            if stop {
+                syscall(
+                    &mut state,
+                    SYS_KILL,
+                    [grandchild as u64, SIGSTOP, 0, 0, 0, 0],
+                );
+            }
+            let actions = syscall(&mut state, SYS_EXIT, [0; 6]);
+            (state, child, grandchild, actions)
+        };
+        // Stopped, it gets SIGHUP, then SIGCONT, which gives it SIGHUP: it
+        // ends, before init collects its parent.
+        let (state, _, grandchild, actions) = run(true);
+        assert_eq!(actions[0], Action::Reap(grandchild));
+        assert_eq!(actions[1..], collected(0));
+        assert!(
+            state
+                .zombies
+                .iter()
+                .any(|z| z.pid == grandchild && z.status == SIGHUP as u16)
+        );
+        // Not stopped, it is left alone.
+        let (state, _, grandchild, actions) = run(false);
+        assert_eq!(actions, collected(0));
+        assert!(state.procs.iter().any(|p| p.pid == grandchild));
+    }
+
+    #[test]
+    fn a_session_leader_s_exit_hangs_up_the_console_s_foreground_group() {
+        // A child of init leads a session, with the console, and forks a
+        // grandchild, in its group, the foreground one; then it exits.
+        let mut state = state();
+        let child = run_child(&mut state);
+        assert_eq!(
+            syscall(&mut state, SYS_SETSID, [0; 6]),
+            [Action::Return(child as i64)]
+        );
+        state.ctty = Some(Ctty {
+            sid: child,
+            pgrp: child,
+        });
+        let grandchild = fork(&mut state);
+        let actions = syscall(&mut state, SYS_EXIT, [0; 6]);
+        // The grandchild gets SIGHUP, and ends; the console has no session.
+        assert_eq!(actions[0], Action::Reap(grandchild));
+        assert_eq!(actions[1..], collected(0));
+        assert_eq!(state.ctty, None);
+    }
+
+    #[test]
     fn a_tick_waits_for_the_slice_and_another_process() {
         let mut state = state();
         // Alone, the process runs on, its slice restarting.
