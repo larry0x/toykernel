@@ -369,7 +369,7 @@ Prove that the MMU's four-level walk over the descriptors the HAL writes to the 
   - `wait4` with `WUNTRACED` reports the first stopped child it selects that no `wait4` reported, after the zombies, and only once.
 - **Boot tests:** without `init=`, at the prompt, `sleep 100`, then `^Z`: the shell prints `[1]+  Stopped` and its prompt within 2 seconds; `fg`, then `^C`: the prompt returns within 2 seconds; `exit` prints `toykernel: init exited with status 130`, the status of the `sleep` `SIGINT` ended.
 - **Checks:** unit tests stop a process with `SIGTSTP`, keep another stop signal pending while it is stopped, continue it with `SIGCONT` (flushing that signal), keep a blocked stop signal pending until `SIGCONT` flushes it, keep a caught one pending, flush a blocked `SIGCONT` with a stop signal, silence the parent with `SA_NOCLDSTOP`, end a stopped process with `SIGKILL`, and hold `SIGTERM` until `SIGCONT`, which then ends it; report a stopped child with `WUNTRACED` once, and again after it continues and stops; stop a process that signals itself, once its call returns, and a sleeping one by `^Z`, its sleep run again later, its parent's wait run again after its `SIGCHLD` handler; keep a typed stop signal pending for a process alone in `rt_sigsuspend`; and never run a stopped process. As controls, each of these makes Verus reject the code and a unit test fail: `first_runnable` choosing a stopped process; `SIGCONT` not continuing; `SIGCONT` not flushing the stop signals; `SIGCONT` not giving back what a stopped process held; a report not marked as waited; a typed stop not running the sleep again; the running process not marked stopped. Typed stops disabled makes the boot test fail.
-- **Shortcuts:** a process in an orphaned process group stops too, where Linux discards `SIGTSTP`, `SIGTTIN`, and `SIGTTOU` for it, until step 7d2c1. A stopped sleep starts over once it continues, where Linux's goes on for the time left. A process alone in `rt_sigsuspend` does not stop, its stop signal pending. A stop signal that arrives with a caught one, while the running process waits, stays pending after the handler's interruption. A blocked stop signal stops nobody once unblocked, until step 7f. Zombies come before stopped children in `wait4`, where Linux looks at each child in turn; a blocked `wait4` does not wake for a child that stops, until step 7f: the `SIGCHLD` of the stop interrupts it, if caught, and it finds the child once it runs again. `WCONTINUED` reports nothing, until step 7f.
+- **Shortcuts:** a process in an orphaned process group stops too, where Linux discards `SIGTSTP`, `SIGTTIN`, and `SIGTTOU` for it, until step 7d2c1. A stopped sleep starts over once it continues, where Linux's goes on for the time left. A process alone in `rt_sigsuspend` does not stop, its stop signal pending. A stop signal that arrives with a caught one, while the running process waits, stays pending after the handler's interruption. A blocked stop signal stops nobody once unblocked, until step 7g. Zombies come before stopped children in `wait4`, where Linux looks at each child in turn; a blocked `wait4` does not wake for a child that stops, until step 7g: the `SIGCHLD` of the stop interrupts it, if caught, and it finds the child once it runs again. `WCONTINUED` reports nothing, until step 7g.
 - **Manual check:** run `just kernel-run`. Type `sleep 100`, press Enter, press `Ctrl-Z`, and check for `[1]+  Stopped` and the prompt. Type `fg`, press Enter, press `Ctrl-C`, and check that the prompt returns.
 
 ### Step 7d2b: background use of the terminal
@@ -404,12 +404,21 @@ Prove that the MMU's four-level walk over the descriptors the HAL writes to the 
 - **Shortcuts:** a stored sleep or `ppoll` whose end passes while another process runs expires at the next tick, every 10 ms, and a woken process waits for the running one's time slice to end, where Linux's high-resolution timers and wakeup preemption may run it sooner. A read of the console woken by a line, with a caught signal pending, runs again after the handler, where Linux would return the line first.
 - **Manual check:** run `just kernel-run`. Type `cat &`, press Enter, press Enter again, and check for `[1]+  Stopped (tty input)`.
 
-### Step 7f: hang-ups, and the rest of job control
+### Step 7f: hang-ups
 
-- **Delivers:** a group that becomes orphaned while one of its members is stopped gets `SIGHUP`, then `SIGCONT`, as Linux's `kill_orphaned_pgrp` sends them; what Linux does to the console's session when its leader exits (its `disassociate_ctty`, which hangs the console up), checked against Linux's source first; `wait4`'s `WCONTINUED`; a blocked `wait4` with `WUNTRACED` woken by a child that stops; a stop signal that stops its process once unblocked.
-- **Proofs:** a group that becomes orphaned with a stopped member gets exactly `SIGHUP` and `SIGCONT`; a child that stops wakes a parent waiting for it with `WUNTRACED`.
-- **Boot test:** at the prompt, a second interactive shell, in which `sleep 100`, then Ctrl-Z, then `exit` twice: the stopped `sleep` gets `SIGHUP` and ends, as its group is orphaned once that shell exits, and the first shell's prompt returns.
-- **Manual check:** run `just kernel-run`. Type `setsid -c sh`, press Enter, type `sleep 100`, press Enter, press `Ctrl-Z`, type `exit`, press Enter, type `exit` again, press Enter, and check that the first shell's prompt returns.
+- **Delivers:** the exit of a process that is not init first sends what Linux's `do_exit` sends (`hangups`, in `exit_spec`; checked against Linux's source: `disassociate_ctty`, `tty_signal_session_leader`, `__tty_hangup`, `kill_orphaned_pgrp`): as the console's session leader, `SIGHUP` to its foreground process group, as `disassociate_ctty` hangs the console up (files opened through `/dev/console`, as all are here, are not hung up, as `__tty_hangup` skips them); then, as `kill_orphaned_pgrp` does, `SIGHUP` and `SIGCONT` to each child's group, in its session but outside its group, and to its own group, if its parent is in another group of its session, when the exit leaves that group orphaned (`orphan_among`, the exiting process aside) with a stopped member (`stopped_in`). The signals go as `kill`'s fold sends them (`send_group`, `hang_up`, `hang_up_children`), before the parent's `SIGCHLD` and the choice of the next process (`exit_after`, `leave`).
+- **Proofs:** the signals reach exactly the groups `hangups` names, in its order; a group gets them only if the exit leaves it orphaned with a stopped member.
+- **Boot test:** at the prompt, a second shell, in which a job that traps `SIGHUP` (`sh -c 'trap "echo HUP; exit" HUP; sleep 100'`), stopped by Ctrl-Z; `exit` twice: the job's group, orphaned, gets `SIGHUP` and `SIGCONT`, and the trap prints `HUP`.
+- **Checks:** unit tests have an exit hang up a stopped grandchild's group, which ends by `SIGHUP` before init collects its parent, and leave one not stopped alone; and have a session leader's exit send `SIGHUP` to the console's foreground group. As controls, the hang-up without `SIGCONT`, or no `SIGHUP` on a session leader's exit, makes Verus reject the code and a unit test fail; no hang-ups makes the boot test fail. `syscall`, `stop_running`, and `lemma_table_block_memory` are proved in separate solver instances, which the new definitions in scope made necessary.
+- **Shortcuts:** the console's typed input stays, where Linux's hang-up discards it; a process that ends while not running, by a signal, hangs up nothing; a process the hang-up's signals end hangs up nothing in turn.
+- **Manual check:** run `just kernel-run`. Type `sh`, press Enter, type `sh -c 'trap "echo HUP; exit" HUP; sleep 100'`, press Enter, press `Ctrl-Z`, type `exit`, press Enter, type `exit` again, press Enter, and check for `HUP`.
+
+### Step 7g: the rest of job control
+
+- **Delivers:** `wait4`'s `WCONTINUED`; a blocked `wait4` with `WUNTRACED` woken by a child that stops; a stop signal that stops its process once unblocked.
+- **Proofs:** a child that stops wakes a parent waiting for it with `WUNTRACED`; a continued child is reported once to `WCONTINUED`.
+- **Boot test:** at the prompt, `sleep 100`, then Ctrl-Z, then `bg`, then `jobs`: the job shows as running.
+- **Manual check:** run `just kernel-run`. Type `sleep 100`, press Enter, press `Ctrl-Z`, type `bg`, press Enter, type `jobs`, press Enter, and check that the job runs.
 
 ### Step 8: target utilities, pipes, and differential testing
 
@@ -428,6 +437,7 @@ Where the kernel knowingly behaves otherwise than Linux, and no step above bring
   - `execve` runs static programs only: no dynamic linking, which gives `ENOEXEC`, and no `#!` scripts; `AT_RANDOM` points at fixed bytes.
   - A zombie keeps only its process group: `kill`, `getpgid`, and `getsid` do not find it, and it leaves its group and session at once.
   - A parent that ignores `SIGCHLD`, or asks `SA_NOCLDWAIT`, still gets zombies, which Linux reaps at once.
+  - A process that ends while not running, by a signal, hangs up nothing, where its exit could orphan a group with a stopped member or end a session; a process the hang-up's signals end hangs up nothing in turn.
   - `wait4` looks at zombies before stopped children, where Linux looks at each child in turn.
   - A stored sleep or `ppoll` whose end passes while another process runs expires at the next tick, every 10 ms, and a woken process waits for the running one's time slice to end, where Linux's high-resolution timers and wakeup preemption may run it sooner.
 - **Credentials:** root has every capability, as none is modelled; no supplementary groups; no saved user ID, the effective one standing for it in `kill`'s permission.
@@ -446,7 +456,7 @@ Where the kernel knowingly behaves otherwise than Linux, and no step above bring
   - The archive's `.` entry does not set the root's mode and owner; every file is on device 0.
   - No `SEEK_DATA` nor `SEEK_HOLE`; as many open files system-wide as one process's descriptors.
   - No `/dev/tty`: the shell finds the terminal on descriptor 2.
-- **Terminal:** a `VMIN` above 1 counts as 1, and `VTIME` is ignored; with `MAX_LINES` lines already, new settings leave the line being edited until a read makes room; no tab expansion (`XTABS`); a tab's backspaces are not capped at the output column, which agrees with Linux unless output interleaves with typing.
+- **Terminal:** the console's typed input stays when its session leader exits, where Linux's hang-up discards it; a `VMIN` above 1 counts as 1, and `VTIME` is ignored; with `MAX_LINES` lines already, new settings leave the line being edited until a read makes room; no tab expansion (`XTABS`); a tab's backspaces are not capped at the output column, which agrees with Linux unless output interleaves with typing.
 - **Hardware:** the UART, the real-time clock, and the GIC are at the fixed addresses of QEMU's `virt` machine, not read from the device tree.
 
 ## Progress
@@ -488,5 +498,6 @@ Where the kernel knowingly behaves otherwise than Linux, and no step above bring
 | 7d2b: background use of the terminal | done |
 | 7d2c1: orphaned process groups | done |
 | 7e: waits that give way | done |
-| 7f: hang-ups, and the rest of job control | not started |
+| 7f: hang-ups | done |
+| 7g: the rest of job control | not started |
 | 8: target utilities and differential testing | not started |

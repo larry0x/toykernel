@@ -83,7 +83,7 @@ pub const SIGCHLD: u64 = 17;
 
 /// `wait4`'s options: `WNOHANG`, `WUNTRACED`, and those the kernel accepts
 /// and ignores: `WCONTINUED`, `__WNOTHREAD`, `__WCLONE`, and `__WALL`.
-/// shortcut: `WCONTINUED` reports nothing; step 7f reports a child that
+/// shortcut: `WCONTINUED` reports nothing; step 7g reports a child that
 /// continues.
 pub const WNOHANG: u64 = 1;
 
@@ -3741,8 +3741,8 @@ pub open spec fn pgrp_in_spec(
 
 /// The console's controlling session once the running process of `a`
 /// exits: none if it led that session, as Linux's `disassociate_ctty`
-/// leaves it.
-/// shortcut: no SIGHUP to the foreground process group, until step 7f.
+/// leaves it; [`hangups`] sends `SIGHUP` to its foreground process group
+/// first.
 pub open spec fn released(a: KernelState) -> Option<Ctty> {
     if a.ctty() matches Some(c) && c.sid == a.pid() && a.job().sid == a.pid() {
         None
