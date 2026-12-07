@@ -424,12 +424,26 @@ Prove that the MMU's four-level walk over the descriptors the HAL writes to the 
 - **Checks:** unit tests stop a job once `rt_sigprocmask` unblocks its pending `SIGTSTP`, its call returning first and its parent's handler running, and once `rt_sigsuspend`'s mask does, its call run again later, its mask restored; and discard it for a child of init, in an orphaned group; wake a parent that waits with `WUNTRACED`, catching no `SIGCHLD`, when its child stops itself, its `wait4` reporting it once run again; and report a continued child once to `WCONTINUED`, not without it, nor once stopped again. As controls, the stop hook doing nothing, `rt_sigsuspend`'s stop keeping the mask it set, a stop not waking the parent's `wait4`, or `SIGCONT` not marking the child continued makes Verus reject the code and a unit test fail; `SIGCONT` not continuing makes the boot test fail. `send_to` is proved in a separate solver instance.
 - **Manual check:** run `just kernel-run`. Type `sleep 100`, press Enter, press `Ctrl-Z`, type `bg`, press Enter, type `jobs`, press Enter, and check that the job runs.
 
-### Step 8: target utilities, pipes, and differential testing
+### Step 8a: differential tests
 
-- **Delivers:** `pipe2`; whatever syscalls `whoami`, `pwd`, `ls -l`, and `cat` still need, found with `strace -f` on Linux; the differential test harness, which boots nixpkgs' aarch64 Linux kernel with the same initramfs and compares outputs.
+- **Delivers:** the kernel dev shell names nixpkgs' Linux for aarch64 in `TOYKERNEL_LINUX`, which the binary cache serves (a 25 MB download). A differential test boots the kernel and Linux with the same initramfs, command line, and typed input, and checks that the programs print the same on each, the kernel's own lines, which start with `toykernel:`, aside (`differ`, `differ_dialogue`, `linux`, `programs`, in `tests/boot.rs`): Linux gets `rdinit=` for `init=`, the serial console, `loglevel=0`, and `panic=-1`, so it prints nothing of its own and powers off once init exits. The code that writes the newc archive moves to `initramfs/archive.rs`, which build.rs and the tests share.
+- **Differential tests:** `whoami` (`root`), `pwd` (`/`), `cd /etc` then `pwd` (`/etc`), `ls /`, `ls -l /etc`, and `cat /etc/passwd`, run by a script, print the same as on Linux; so does an interactive session at the default shell's prompt, its prompts, echo, and colours included.
+- **Checks:** as a control, `getuid` returning a wrong ID makes the differential tests fail.
+- **Manual check:** run `just kernel-run`. At the prompt, type `whoami`, `pwd`, `cd /etc`, `pwd`, `ls /`, `ls -l /etc`, and `cat /etc/passwd`, pressing Enter after each, and check for `root`, `/`, `/etc`, the five directories, the two files, and the line of `root`.
+
+### Step 8b: `sendfile`
+
+- **Delivers:** `sendfile`, which BusyBox's `cat` tries first (syscall 71), and which the kernel answers today only by printing `unimplemented syscall 71`, `cat` then falling back to `read` and `write`; and whatever else a run under Linux's `strace -f` shows the target programs use.
+- **Proofs:** `sendfile` copies exactly the bytes of the input file from its offset, up to the count, to the output, and moves the offset by as many.
+- **Differential tests:** `cat /etc/passwd` and `cat /etc/group` print as on Linux, and the kernel prints no `unimplemented syscall` line.
+- **Manual check:** run `just kernel-run`. Type `cat /etc/passwd`, press Enter, and check for its line, with no `unimplemented syscall` line.
+
+### Step 8c: pipes
+
+- **Delivers:** `pipe2`; a pipe's reader and writer, which wait for each other as stored waits, as step 7e's do.
 - **Proofs:** bytes read from a pipe are a prefix of the bytes written to it, with nothing lost or duplicated.
-- **Boot and differential tests:** at the prompt, each of these must match Linux's output: `whoami` (prints `root`), `pwd` (prints `/`), `cd /etc` then `pwd` (prints `/etc`), `ls /`, `ls -l /etc`, `cat /etc/passwd`, `ls / | cat`.
-- **Manual check:** run `just kernel-run`. At the prompt, type each command above, pressing Enter after each, and compare with the outputs listed.
+- **Differential tests:** `ls / | cat` prints as on Linux.
+- **Manual check:** run `just kernel-run`. Type `ls / | cat`, press Enter, and check for the five directories, one per line.
 
 ## Known divergences from Linux
 
@@ -504,4 +518,6 @@ Where the kernel knowingly behaves otherwise than Linux, and no step above bring
 | 7e: waits that give way | done |
 | 7f: hang-ups | done |
 | 7g: the rest of job control | done |
-| 8: target utilities and differential testing | not started |
+| 8a: differential tests | done |
+| 8b: `sendfile` | not started |
+| 8c: pipes | not started |
