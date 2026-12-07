@@ -574,3 +574,17 @@ fn a_trap_runs_when_its_signal_arrives() {
     assert!(caught < after, "{output}");
     assert!(!output.contains("unimplemented syscall"), "{output}");
 }
+
+#[test]
+#[ignore = "needs the kernel image; run `just kernel-boot-test`"]
+fn a_caught_signal_waits_for_a_waiting_process() {
+    // The child signals the shell, which waits for it, so is not running:
+    // the signal stays pending until the wait ends, then the trap runs.
+    let output = boot(
+        r#"init=/bin/sh -c "trap 'echo got' USR1; /bin/sh -c 'kill -USR1 $PPID; echo sent'; echo done""#,
+    );
+    let sent = output.find("\nsent\n").expect(&output);
+    let got = output.find("\ngot\n").expect(&output);
+    let done = output.find("\ndone\n").expect(&output);
+    assert!(sent < got && got < done, "{output}");
+}
