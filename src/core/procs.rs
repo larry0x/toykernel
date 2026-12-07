@@ -68,10 +68,49 @@ pub(in crate::core) fn want_of(target: i32, pgid: u32) -> (r: Want)
     }
 }
 
-/// Which children a `wait4` that blocked waits for, and where it writes the
-/// status and the resource usage, unless null; whether a caught signal that
-/// interrupts it lets it run again, with `SA_RESTART`, as `wait4`'s does;
-/// and the mask to restore once the handler returns, which
+/// What a process that is not running waits on, besides a caught signal:
+/// children, in `wait4`, or nothing, in `rt_sigsuspend`; a line, for a
+/// `read` of the console of up to `count` bytes into `buf`, which input
+/// makes `ready`; the time since boot to reach `deadline`, in a sleep,
+/// which the time makes `expired`; or one of the `nfds` entries at `fds` of
+/// a `ppoll` to return events, until `end`, which input may make `ready`
+/// and the time `expired`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum On {
+    Children,
+    Console { buf: u64, count: u64, ready: bool },
+    Sleep { deadline: u64, expired: bool },
+    Poll { fds: u64, nfds: u64, end: Option<u64>, ready: bool, expired: bool },
+}
+
+/// Whether input or the time woke a wait on `on`.
+pub open spec fn woken(on: On) -> bool {
+    match on {
+        On::Children => false,
+        On::Console { ready, .. } => ready,
+        On::Sleep { expired, .. } => expired,
+        On::Poll { ready, expired, .. } => ready || expired,
+    }
+}
+
+/// [`woken`], computed.
+pub(in crate::core) fn woken_of(on: On) -> (r: bool)
+    ensures
+        r == woken(on),
+{
+    match on {
+        On::Children => false,
+        On::Console { ready, .. } => ready,
+        On::Sleep { expired, .. } => expired,
+        On::Poll { ready, expired, .. } => ready || expired,
+    }
+}
+
+/// What a process that is not running waits on, as [`On`] says. For
+/// children: which a `wait4` that blocked waits for, and where it writes
+/// the status and the resource usage, unless null; whether a caught signal
+/// that interrupts it lets it run again, with `SA_RESTART`, as `wait4`'s
+/// does; and the mask to restore once the handler returns, which
 /// `rt_sigsuspend`'s wait, for no child, saves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WaitFor {
@@ -80,6 +119,7 @@ pub struct WaitFor {
     pub rusage: u64,
     pub restart: bool,
     pub saved: Option<u64>,
+    pub on: On,
 }
 
 /// A signal's action, as `rt_sigaction` reads and writes it: the handler,
@@ -214,13 +254,14 @@ pub open spec fn proc_for(procs: Seq<Proc>, parent: u32, want: Want) -> bool {
         )
 }
 
-/// Whether process `p` may run: it is not stopped, and not blocked in
-/// `wait4`, or a child it waits for exited, or a signal it catches
-/// interrupts the wait.
+/// Whether process `p` may run: it is not stopped, and does not wait, or a
+/// child it waits for exited, or input or the time woke its wait, as
+/// [`woken`] says, or a signal it catches interrupts the wait.
 pub open spec fn runnable(p: Proc, zombies: Seq<Zombie>) -> bool {
     p.stopped is None && match p.wait {
         None => true,
-        Some(w) => zombie_for(zombies, p.pid, w.want) || caught(p),
+        Some(w) => (w.on is Children && zombie_for(zombies, p.pid, w.want)) || woken(w.on)
+            || caught(p),
     }
 }
 
@@ -664,8 +705,11 @@ pub(in crate::core) fn first_runnable(procs: &[Proc], zombies: &[Zombie]) -> (r:
         }
         let ready = procs[k].stopped.is_none() && match procs[k].wait {
             None => true,
-            Some(w) => find_zombie(zombies, procs[k].pid, w.want).is_some()
-                || super::kernel::next_caught_of(
+            Some(w) => (matches!(w.on, On::Children) && find_zombie(
+                zombies,
+                procs[k].pid,
+                w.want,
+            ).is_some()) || woken_of(w.on) || super::kernel::next_caught_of(
                 procs[k].signals,
                 procs[k].blocked,
                 &procs[k].sigactions,
