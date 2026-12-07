@@ -797,3 +797,26 @@ fn a_background_job_that_reads_the_console_stops() {
         "{output:?}"
     );
 }
+
+#[test]
+#[ignore = "needs the kernel image; run `just kernel-boot-test`"]
+fn the_jobs_of_a_shell_that_is_init_are_orphaned() {
+    // With the shell as init, its jobs' parent is init, so their process
+    // groups are orphaned, as on Linux: Ctrl-Z stops nothing, and Ctrl-C
+    // still ends the job; a background read of the console gets EIO.
+    let (output, _) = boot_dialogue(
+        "init=/bin/setsid -c /bin/sh",
+        &[
+            ("# ", b"sleep 100\r"),
+            ("sleep 100\n", b"\x1a"),
+            ("^Z", b"\x03"),
+            ("# ", b"cat & sleep 1\r"),
+            ("read error: I/O error\n", b"exit\r"),
+        ],
+    );
+    assert!(!output.contains("Stopped"), "{output:?}");
+    assert!(
+        output.contains("toykernel: init exited with status 0"),
+        "{output:?}"
+    );
+}
