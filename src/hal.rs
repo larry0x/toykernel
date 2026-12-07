@@ -250,7 +250,8 @@ pub fn interrupt(frame: &mut arch::TrapFrame) {
     if intid == uart::INTID {
         let bytes = uart::take_input();
         if !bytes.is_empty() {
-            run(Event::Input { bytes }, None);
+            // A handler may run on the way back to user code.
+            run(Event::Input { bytes }, Some(frame));
         }
     }
     arch::gic::end(intid);
@@ -356,6 +357,24 @@ fn carry_out(mut actions: Vec<Action>, mut frame: Option<&mut arch::TrapFrame>) 
                 Action::Halt => panic!("no process can run"),
                 Action::Reap(pid) => {
                     kernel.contexts.remove(&pid);
+                },
+                Action::Deliver {
+                    sig,
+                    handler,
+                    restorer,
+                    mask,
+                    info,
+                } => {
+                    let frame = frame
+                        .as_deref_mut()
+                        .expect("a handler runs on the way back to user code");
+                    // The value the syscall returns is part of the context
+                    // the frame saves.
+                    if let Some(v) = value.take() {
+                        frame.x[0] = v;
+                    }
+                    let len = arch::push_signal_frame(frame, sig, handler, restorer, mask, info);
+                    next = Some(Event::Copied { len: len as u64 });
                 },
                 Action::ReadFile { at, len } => {
                     next = Some(Event::CopiedIn {

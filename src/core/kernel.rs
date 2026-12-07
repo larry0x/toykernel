@@ -151,6 +151,21 @@ pub const SIGWINCH: u64 = 28;
 
 pub const NSIG: u64 = 64;
 
+pub const SIGSEGV: u64 = 11;
+
+/// `sigaction`'s flags the kernel reads: pass the siginfo and the context,
+/// run the handler without blocking its signal, and give the signal its
+/// default action back once delivered.
+pub const SA_SIGINFO: u64 = 4;
+
+pub const SA_NODEFER: u64 = 0x4000_0000;
+
+pub const SA_RESETHAND: u64 = 0x8000_0000;
+
+/// The bytes of the signal frame the HAL writes on the user stack: Linux's
+/// arm64 `struct rt_sigframe`, 4688 bytes, then a frame record.
+pub const SIGFRAME_SIZE: u64 = 4704;
+
 /// The signals whose default action stops a process.
 pub const SIGTSTP: u64 = 20;
 
@@ -392,6 +407,14 @@ pub enum Action {
     WriteFrame { frame: u64, offset: u64, bytes: Vec<u8>, code: bool },
     /// Process `pid`, which was not running, ended: forget its registers.
     Reap(u32),
+    /// On the way back to user code, run the handler at `handler` for
+    /// signal `sig`: write a signal frame below the stack pointer, with the
+    /// registers user code returns to, the mask `mask` to restore, and the
+    /// siginfo; then point the registers at the handler, with `sig` in x0,
+    /// the siginfo's and context's addresses in x1 and x2 if `info`, the
+    /// stack pointer at the frame, and `restorer` in x30; report how many
+    /// bytes of the frame were written with [`Event::Copied`].
+    Deliver { sig: u64, handler: u64, restorer: u64, mask: u64, info: bool },
     /// The running process starts a new program: every register 0, but the
     /// stack pointer `sp`, and the program counter `entry`; load the page
     /// tables the state's [`KernelState::tables`] gives.
@@ -500,6 +523,8 @@ pub enum Pending {
     Polling { fds: u64, end: Option<u64> },
     /// An `ioctl` reading the console's new foreground process group.
     PgrpIn,
+    /// A signal frame being written, for a handler to run.
+    Frame,
     /// A `ppoll` writing back the returned events of entry `entry` of those at
     /// `fds`, which the state keeps with them, after which it writes the
     /// next entry's, or returns `count`.
@@ -3343,6 +3368,96 @@ pub open spec fn but_signals(a: KernelState, m: KernelState) -> bool {
     &&& forall|d: int| 0 <= d < MAX_FDS ==> #[trigger] m.files().fd(d) == a.files().fd(d)
 }
 
+/// The lowest pending signal, from `from` up, of a process with `signals`,
+/// blocking `blocked`, that it does not block and has a handler for in
+/// `actions`.
+pub open spec fn next_caught(
+    signals: u64,
+    blocked: u64,
+    actions: Seq<SigAction>,
+    from: u64,
+) -> Option<u64>
+    decreases 65 - from as int,
+{
+    if from == 0 || from > NSIG {
+        None
+    } else if signals & !blocked & sig_bit(from) != 0 && catches(actions[from - 1].handler) {
+        Some(from)
+    } else {
+        next_caught(signals, blocked, actions, (from + 1) as u64)
+    }
+}
+
+/// The mask a handler for signal `sig`, with action `act`, runs with, from
+/// `blocked`: also the action's mask, and the signal unless `SA_NODEFER`,
+/// as Linux's `signal_delivered` says. Neither mask holds `SIGKILL` or
+/// `SIGSTOP`, which never have a handler.
+pub open spec fn handler_mask(blocked: u64, act: SigAction, sig: u64) -> u64 {
+    blocked | act.mask | if act.flags & SA_NODEFER != 0 {
+        0
+    } else {
+        sig_bit(sig)
+    }
+}
+
+/// Whether `b` has `m`'s state but for the running process's signals, its
+/// mask, its actions, and what it waits on.
+pub open spec fn but_caught(m: KernelState, b: KernelState) -> bool {
+    &&& b.ids() == m.ids() && b.memory() == m.memory() && b.frames() == m.frames()
+    &&& b.files() == m.files() && b.fs() == m.fs() && b.initramfs_len() == m.initramfs_len()
+    &&& b.cwd() == m.cwd() && b.tty() == m.tty() && b.pid() == m.pid() && b.ppid() == m.ppid()
+    &&& b.procs() == m.procs() && b.zombies() == m.zombies() && b.next_pid() == m.next_pid()
+    &&& b.job() == m.job() && b.ctty() == m.ctty() && b.ticks() == m.ticks()
+}
+
+/// Whether `acts` leave the running process of `m` on its way back to user
+/// code: no copy pending, and neither waiting nor stopping the kernel.
+pub open spec fn back_to_user(m: KernelState, acts: Seq<Action>) -> bool {
+    &&& m.pending() == Pending::Nothing
+    &&& !(acts.len() > 0 && (acts.last() is Block || acts.last() is SleepUntil
+        || acts.last() is Halt || acts.last() is Exit))
+}
+
+/// What `b` and `actions` do after `acts` take the kernel to `m`: on the
+/// way back to user code, the handler of the lowest pending signal the
+/// process does not block and has a handler for runs, as Linux's
+/// `handle_signal` sets it up: the signal is no longer pending, the mask
+/// grows as [`handler_mask`] says, the action goes back to the default
+/// with `SA_RESETHAND`, and the HAL writes the frame.
+/// shortcut: the siginfo holds the signal alone, not who sent it.
+pub open spec fn caught_spec(
+    m: KernelState,
+    b: KernelState,
+    acts: Seq<Action>,
+    actions: Seq<Action>,
+) -> bool {
+    let next = next_caught(m.signals(), m.blocked(), m.sigactions(), 1);
+    if back_to_user(m, acts) && next is Some {
+        let s = next.unwrap();
+        let act = m.sigactions()[s - 1];
+        &&& actions == acts.push(
+            Action::Deliver {
+                sig: s,
+                handler: act.handler,
+                restorer: act.restorer,
+                mask: m.blocked(),
+                info: act.flags & SA_SIGINFO != 0,
+            },
+        )
+        &&& b.signals() == m.signals() & !sig_bit(s)
+        &&& b.blocked() == handler_mask(m.blocked(), act, s)
+        &&& b.sigactions() == if act.flags & SA_RESETHAND != 0 {
+            m.sigactions().update(s - 1, SigAction { handler: SIG_DFL.handler, ..act })
+        } else {
+            m.sigactions()
+        }
+        &&& b.pending() == Pending::Frame
+        &&& but_caught(m, b)
+    } else {
+        actions == acts && b == m
+    }
+}
+
 /// `kill(target, sig)`, as Linux's `kill_something_info` says: `ESRCH` for
 /// the most negative `int`, or if `target` selects no process; `EINVAL` for
 /// a signal above 64; for a process or a process group, `EPERM` unless the
@@ -4226,6 +4341,18 @@ pub open spec fn copied_spec(
                 )
             }
         },
+        Pending::Frame => if len < SIGFRAME_SIZE {
+            // The frame could not be written: SIGSEGV ends the process, as
+            // Linux's force_sigsegv does; init too, which stops the kernel.
+            if a.pid() == INIT {
+                actions == seq![Action::Exit((128 + SIGSEGV) as u8)] && b == a
+            } else {
+                exit_spec(a.with_mask(a.blocked(), a.signals()), b, SIGSEGV as u16, actions)
+            }
+        } else {
+            // The handler runs.
+            actions == Seq::<Action>::empty() && b == a.with_mask(a.blocked(), a.signals())
+        },
         Pending::PollOut { fds, count, entry } => {
             // Each entry's returned events, in turn; EFAULT at a fault.
             let out = a.pollfds();
@@ -4529,7 +4656,7 @@ pub open spec fn changes_files(a: KernelState, event: Event) -> bool {
         Event::Syscall { number, .. } => number == SYS_CLOSE || number == SYS_DUP || number
             == SYS_DUP3 || number == SYS_FCNTL || number == SYS_LSEEK || number == SYS_CLONE
             || switches(number),
-        Event::Copied { .. } => a.pending() is Read || a.pending() is Dents,
+        Event::Copied { .. } => a.pending() is Read || a.pending() is Dents || a.pending() is Frame,
         Event::CopiedIn { .. } => a.pending() is OpenPath || a.pending() is ExecTable
             || a.pending() is SigmaskNew || a.pending() is SigactionNew,
     }
@@ -4568,6 +4695,24 @@ pub open spec fn changes_cwd(a: KernelState, event: Event) -> bool {
     }))
     ||| event matches Event::Syscall { number, .. } && switches(number)
     ||| event is Tick
+    ||| event is Copied && a.pending() is Frame
+}
+
+/// What `event` does, before any handler runs.
+pub open spec fn event_spec(
+    a: KernelState,
+    b: KernelState,
+    event: Event,
+    actions: Seq<Action>,
+) -> bool {
+    match event {
+        Event::Syscall { number, args } => syscall_spec(a, b, number, args, actions),
+        Event::Copied { len } => copied_spec(a, b, len, actions),
+        Event::CopiedIn { bytes } => copied_in_spec(a, b, bytes@, actions),
+        Event::Input { bytes } => input_spec(a, b, bytes@, actions),
+        Event::Time { monotonic, realtime } => time_spec(a, b, monotonic, realtime, actions),
+        Event::Tick => tick_spec(a, b, actions),
+    }
 }
 
 /// Carries out `event`. Every event leads somewhere: the function is total
@@ -4581,39 +4726,172 @@ pub fn step(state: &mut KernelState, event: Event) -> (actions: Vec<Action>)
         !changes_tty(*old(state), event) ==> final(state).tty() == old(state).tty(),
         !changes_cwd(*old(state), event) ==> final(state).cwd() == old(state).cwd(),
         !changes_files(*old(state), event) ==> final(state).files() == old(state).files(),
-        match event {
-            Event::Syscall { number, args } => syscall_spec(
-                *old(state),
+        exists|m: KernelState, acts: Seq<Action>| #[trigger]
+            event_spec(*old(state), m, event, acts) && caught_spec(
+                m,
                 *final(state),
-                number,
-                args,
+                acts,
                 actions@,
             ),
-            Event::Copied { len } => copied_spec(*old(state), *final(state), len, actions@),
-            Event::CopiedIn { bytes } => copied_in_spec(
-                *old(state),
-                *final(state),
-                bytes@,
-                actions@,
-            ),
-            Event::Input { bytes } => input_spec(*old(state), *final(state), bytes@, actions@),
-            Event::Time { monotonic, realtime } => time_spec(
-                *old(state),
-                *final(state),
-                monotonic,
-                realtime,
-                actions@,
-            ),
-            Event::Tick => tick_spec(*old(state), *final(state), actions@),
-        },
 {
-    match event {
+    let mut actions = match event {
         Event::Syscall { number, args } => syscall(state, number, args),
         Event::Copied { len } => copied(state, len),
         Event::CopiedIn { bytes } => copied_in(state, bytes.as_slice()),
         Event::Input { bytes } => input(state, bytes.as_slice()),
         Event::Time { monotonic, realtime } => time(state, monotonic, realtime),
         Event::Tick => tick(state),
+    };
+    let ghost m = *state;
+    let ghost acts = actions@;
+    deliver_caught(state, &mut actions);
+    proof {
+        assert(event_spec(*old(state), m, event, acts));
+    }
+    actions
+}
+
+/// [`next_caught`] from signal 1, computed.
+fn next_caught_of(signals: u64, blocked: u64, actions: &SigActions) -> (r: Option<u64>)
+    ensures
+        r == next_caught(signals, blocked, actions@, 1),
+        r matches Some(s) ==> 1 <= s <= NSIG,
+{
+    let mut sig: u64 = 1;
+    while sig <= NSIG
+        invariant
+            1 <= sig <= NSIG + 1,
+            next_caught(signals, blocked, actions@, 1) == next_caught(
+                signals,
+                blocked,
+                actions@,
+                sig,
+            ),
+        decreases NSIG + 1 - sig,
+    {
+        let h = actions[(sig - 1) as usize].handler;
+        if signals & !blocked & (1u64 << (sig - 1)) != 0 && h != SIG_DFL.handler && h != SIG_IGN {
+            return Some(sig);
+        }
+        sig += 1;
+    }
+    None
+}
+
+/// A delivered signal, gone from the pending ones, with a mask that only
+/// grows, and an action changed for that signal alone, keeps the signals
+/// settled.
+proof fn lemma_settled_caught(
+    signals: u64,
+    blocked: u64,
+    actions: Seq<SigAction>,
+    init: bool,
+    sig: u64,
+    blocked2: u64,
+    actions2: Seq<SigAction>,
+)
+    requires
+        settled(signals, blocked, actions, init),
+        1 <= sig <= NSIG,
+        blocked2 & blocked == blocked,
+        actions.len() == NSIG,
+        actions2.len() == actions.len(),
+        forall|i: int|
+            0 <= i < actions.len() && i != sig - 1 ==> #[trigger] actions2[i] == actions[i],
+    ensures
+        settled(signals & !sig_bit(sig), blocked2, actions2, init),
+{
+    let s2 = signals & !sig_bit(sig);
+    assert forall|g: u64|
+        1 <= g <= NSIG && #[trigger] (s2 & !blocked2 & sig_bit(g)) != 0 implies catches(
+        actions2[g - 1].handler,
+    ) || (actions2[g - 1].handler == SIG_DFL.handler && stops(g) && !init) by {
+        let (x, y) = ((sig - 1) as u64, (g - 1) as u64);
+        assert(s2 & !blocked2 & sig_bit(g) == (signals & !(1u64 << x)) & !blocked2 & (1u64 << y));
+        assert(((signals & !(1u64 << x)) & !blocked2 & (1u64 << y)) != 0 ==> (x != y && (signals
+            & !blocked & (1u64 << y)) != 0)) by (bit_vector)
+            requires
+                x < 64,
+                y < 64,
+                blocked2 & blocked == blocked,
+        ;
+        assert(g != sig);
+        assert(signals & !blocked & sig_bit(g) != 0);
+        assert(actions2[g - 1] == actions[g - 1]);
+    }
+}
+
+/// On the way back to user code, runs the handler of the lowest pending
+/// signal the running process has one for, as [`caught_spec`] says,
+/// after `actions`.
+fn deliver_caught(state: &mut KernelState, actions: &mut Vec<Action>)
+    requires
+        old(state).wf(),
+    ensures
+        final(state).wf(),
+        same_tree(*old(state), *final(state)),
+        final(state).files() == old(state).files(),
+        final(state).tty() == old(state).tty(),
+        caught_spec(*old(state), *final(state), old(actions)@, final(actions)@),
+{
+    let waits =
+        matches!(
+        actions.last(),
+        Some(Action::Block) | Some(Action::SleepUntil(_)) | Some(Action::Halt) | Some(Action::Exit(_))
+    );
+    let back = matches!(state.pending, Pending::Nothing) && !waits;
+    if !back {
+        return;
+    }
+    let s = match next_caught_of(state.signals, state.blocked, &state.sigactions) {
+        Some(s) => s,
+        None => return,
+    };
+    let ghost m = *state;
+    let act = state.sigactions[(s - 1) as usize];
+    let defer = if act.flags & SA_NODEFER != 0 {
+        0
+    } else {
+        1u64 << (s - 1)
+    };
+    let mask = state.blocked | act.mask | defer;
+    actions.push(
+        Action::Deliver {
+            sig: s,
+            handler: act.handler,
+            restorer: act.restorer,
+            mask: state.blocked,
+            info: act.flags & SA_SIGINFO != 0,
+        },
+    );
+    state.signals &= !(1u64 << (s - 1));
+    state.blocked = mask;
+    if act.flags & SA_RESETHAND != 0 {
+        state.sigactions[(s - 1) as usize] = SigAction { handler: SIG_DFL.handler, ..act };
+    }
+    state.pending = Pending::Frame;
+    proof {
+        let b = m.blocked;
+        let am = act.mask;
+        assert(mask & b == b) by (bit_vector)
+            requires
+                mask == b | am | defer,
+        ;
+        reveal(signals_ok);
+        lemma_settled_caught(
+            m.signals,
+            m.blocked,
+            m.sigactions@,
+            m.pid == INIT,
+            s,
+            mask,
+            state.sigactions@,
+        );
+        assert(state.sigactions@ == if act.flags & SA_RESETHAND != 0 {
+            m.sigactions().update(s - 1, SigAction { handler: SIG_DFL.handler, ..act })
+        } else {
+            m.sigactions()
+        });
     }
 }
 
@@ -10501,14 +10779,27 @@ fn copied(state: &mut KernelState, len: u64) -> (actions: Vec<Action>)
         old(state).wf(),
     ensures
         final(state).wf(),
-        same_tree(*old(state), *final(state)),
+        same_fs(*old(state), *final(state)),
+        !(old(state).pending() is Frame) ==> final(state).cwd() == old(state).cwd(),
         !(old(state).pending() is ConsoleOut) ==> final(state).tty() == old(state).tty(),
-        !(old(state).pending() is Read || old(state).pending() is Dents) ==> final(state).files()
-            == old(state).files(),
+        !(old(state).pending() is Read || old(state).pending() is Dents || old(
+            state,
+        ).pending() is Frame) ==> final(state).files() == old(state).files(),
         copied_spec(*old(state), *final(state), len, actions@),
 {
     let mut actions = Vec::new();
     match state.pending {
+        Pending::Frame => {
+            state.pending = Pending::Nothing;
+            if len < SIGFRAME_SIZE {
+                if state.pid == INIT {
+                    state.pending = Pending::Frame;
+                    actions.push(Action::Exit((128 + SIGSEGV) as u8));
+                    return actions;
+                }
+                return exit_process(state, SIGSEGV as u16);
+            }
+        },
         Pending::PollOut { fds, count, entry } => {
             let at = (8 * (entry + 1)) as usize;
             if len < 2 {
@@ -15594,5 +15885,111 @@ mod tests {
             "{actions:?}"
         );
         assert_eq!(state.signals, 0);
+    }
+
+    const SIGUSR2: u64 = 12;
+
+    /// Sets signal `sig`'s action to `handler` with `flags` and `mask`, and
+    /// restorer 0x40_5678.
+    fn set_action(state: &mut KernelState, sig: u64, handler: u64, flags: u64, mask: u64) {
+        syscall(state, SYS_RT_SIGACTION, [sig, 0x1000, 0, 8, 0, 0]);
+        let bytes = action_bytes(handler, flags, 0x40_5678, mask);
+        assert_eq!(copied_in(state, &bytes), [Action::Return(0)]);
+    }
+
+    #[test]
+    fn a_caught_signal_runs_its_handler_on_the_way_back_to_user_code() {
+        let mut state = state();
+        set_action(&mut state, SIGUSR1, 0x40_1234, 0, 1 << 2);
+        // The call returns 0, then the handler runs: the signal is no longer
+        // pending, and its mask, with the signal, is blocked.
+        assert_eq!(
+            syscall(&mut state, SYS_KILL, [1, SIGUSR1, 0, 0, 0, 0]),
+            [
+                Action::Return(0),
+                Action::Deliver {
+                    sig: SIGUSR1,
+                    handler: 0x40_1234,
+                    restorer: 0x40_5678,
+                    mask: 0,
+                    info: false
+                }
+            ]
+        );
+        assert_eq!(state.signals, 0);
+        assert_eq!(state.blocked, 1 << 2 | 1 << (SIGUSR1 - 1));
+        // The frame is written; the handler runs.
+        assert_eq!(step(&mut state, Event::Copied { len: SIGFRAME_SIZE }), []);
+        assert_eq!(state.pending, Pending::Nothing);
+    }
+
+    #[test]
+    fn caught_signals_stack_their_frames_and_obey_their_flags() {
+        let mut state = state();
+        // SA_NODEFER leaves the signal unblocked; SA_RESETHAND gives it back
+        // its default action; SA_SIGINFO asks for the siginfo.
+        set_action(&mut state, SIGUSR1, 0x40_1000, SA_NODEFER | SA_RESETHAND, 0);
+        set_action(&mut state, SIGUSR2, 0x40_2000, SA_SIGINFO, 0);
+        state.blocked = 1 << (SIGUSR1 - 1) | 1 << (SIGUSR2 - 1);
+        syscall(&mut state, SYS_KILL, [1, SIGUSR1, 0, 0, 0, 0]);
+        syscall(&mut state, SYS_KILL, [1, SIGUSR2, 0, 0, 0, 0]);
+        // Unblocking both delivers the lower first, then, once its frame is
+        // written, the other.
+        let unblock = 1u64 << (SIGUSR1 - 1) | 1 << (SIGUSR2 - 1);
+        syscall(
+            &mut state,
+            SYS_RT_SIGPROCMASK,
+            [SIG_UNBLOCK, 0x1000, 0, 8, 0, 0],
+        );
+        assert_eq!(
+            copied_in(&mut state, &unblock.to_le_bytes()),
+            [
+                Action::Return(0),
+                Action::Deliver {
+                    sig: SIGUSR1,
+                    handler: 0x40_1000,
+                    restorer: 0x40_5678,
+                    mask: 0,
+                    info: false
+                }
+            ]
+        );
+        assert_eq!(state.blocked, 0);
+        assert_eq!(state.sigactions[(SIGUSR1 - 1) as usize].handler, 0);
+        assert_eq!(
+            step(&mut state, Event::Copied { len: SIGFRAME_SIZE }),
+            [Action::Deliver {
+                sig: SIGUSR2,
+                handler: 0x40_2000,
+                restorer: 0x40_5678,
+                mask: 0,
+                info: true
+            }]
+        );
+        assert_eq!(state.blocked, 1 << (SIGUSR2 - 1));
+    }
+
+    #[test]
+    fn a_frame_that_cannot_be_written_ends_the_process_by_sigsegv() {
+        let mut state = state();
+        run_child(&mut state);
+        set_action(&mut state, SIGUSR1, 0x40_1234, 0, 0);
+        state.blocked = 1 << (SIGUSR1 - 1);
+        syscall(&mut state, SYS_KILL, [0, SIGUSR1, 0, 0, 0, 0]);
+        // A blocked caught signal waits; unblocked, it runs.
+        let set = 1u64 << (SIGUSR1 - 1);
+        syscall(
+            &mut state,
+            SYS_RT_SIGPROCMASK,
+            [SIG_UNBLOCK, 0x1000, 0, 8, 0, 0],
+        );
+        assert!(matches!(
+            copied_in(&mut state, &set.to_le_bytes()).as_slice(),
+            [Action::Return(0), Action::Deliver { .. }]
+        ));
+        assert_eq!(
+            step(&mut state, Event::Copied { len: 100 }),
+            collected(SIGSEGV as u16)
+        );
     }
 }
