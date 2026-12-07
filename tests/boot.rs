@@ -897,3 +897,26 @@ fn a_stopped_job_hangs_up_when_its_shell_exits() {
         "{output:?}"
     );
 }
+
+#[test]
+#[ignore = "needs the kernel image; run `just kernel-boot-test`"]
+fn bg_continues_a_stopped_job_in_the_background() {
+    // Ctrl-Z stops `sleep 100`; `bg` continues it in the background, which
+    // `jobs` shows running; `kill %1` ends it.
+    let (output, _) = boot_dialogue(
+        "",
+        &[
+            ("# ", b"sleep 100\r"),
+            ("sleep 100\n", b"\x1a"),
+            ("Stopped", b"bg\r"),
+            ("bg\n", b"jobs\r"),
+            ("Running", b"kill %1\r"),
+            ("Terminated", b"exit\r"),
+        ],
+    );
+    assert!(output.contains("[1]+  Running"), "{output:?}");
+    assert!(
+        output.contains("toykernel: init exited with status 0"),
+        "{output:?}"
+    );
+}
