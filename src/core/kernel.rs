@@ -132,6 +132,32 @@ pub const SYS_GETPPID: u64 = 173;
 
 pub const SYS_SETPGID: u64 = 154;
 
+pub const SYS_KILL: u64 = 129;
+
+pub const SYS_TKILL: u64 = 130;
+
+pub const SYS_TGKILL: u64 = 131;
+
+/// Signals the kernel treats apart, and the highest signal.
+pub const SIGKILL: u64 = 9;
+
+pub const SIGCONT: u64 = 18;
+
+pub const SIGSTOP: u64 = 19;
+
+pub const SIGURG: u64 = 23;
+
+pub const SIGWINCH: u64 = 28;
+
+pub const NSIG: u64 = 64;
+
+/// The signals whose default action stops a process.
+pub const SIGTSTP: u64 = 20;
+
+pub const SIGTTIN: u64 = 21;
+
+pub const SIGTTOU: u64 = 22;
+
 pub const SYS_GETPGID: u64 = 155;
 
 pub const SYS_GETSID: u64 = 156;
@@ -364,6 +390,8 @@ pub enum Action {
     /// Write `bytes` into frame `frame`, from byte `offset`; if `code`, they
     /// are instructions, which instruction fetch must then see.
     WriteFrame { frame: u64, offset: u64, bytes: Vec<u8>, code: bool },
+    /// Process `pid`, which was not running, ended: forget its registers.
+    Reap(u32),
     /// The running process starts a new program: every register 0, but the
     /// stack pointer `sp`, and the program counter `entry`; load the page
     /// tables the state's [`KernelState::tables`] gives.
@@ -541,6 +569,8 @@ pub struct KernelState {
     job: Job,
     /// The session the console controls, if any.
     ctty: Option<Ctty>,
+    /// The running process's pending signals: bit `n - 1` for signal `n`.
+    signals: u64,
     /// The ticks of its time slice the running process has used.
     ticks: u64,
 }
@@ -1178,9 +1208,20 @@ impl KernelState {
         KernelState { ticks, ..self }
     }
 
+    /// The running process's pending signals.
+    pub closed spec fn signals(&self) -> u64 {
+        self.signals
+    }
+
     /// The session the console controls, and its foreground process group.
     pub closed spec fn ctty(&self) -> Option<Ctty> {
         self.ctty
+    }
+
+    /// This state, with no copy pending, and the running process blocking
+    /// `blocked`, with `signals` pending.
+    pub closed spec fn with_mask(self, blocked: u64, signals: u64) -> KernelState {
+        KernelState { blocked, signals, pending: Pending::Nothing, ..self }
     }
 
     /// This state, with the console controlling `ctty`.
@@ -1263,6 +1304,7 @@ impl KernelState {
             // Opening the console gives no process a controlling terminal,
             // as on Linux.
             ctty: None,
+            signals: 0,
             ticks: 0,
             exec: ExecCopy {
                 ino: 0,
@@ -1354,6 +1396,7 @@ pub open spec fn clone_spec(
         &&& child.blocked == a.blocked() && child.cwd == a.cwd()
         &&& child.sigactions@ == a.sigactions() && b.sigactions() == a.sigactions()
         &&& child.job == (Job { execed: false, ..a.job() }) && b.job() == a.job()
+        &&& child.signals == 0 && b.signals() == a.signals()
         &&& forall|v: u64|
             v < VPN_LIMIT ==> (#[trigger] child.memory.translate(v) is Some
                 <==> a.memory().translate(v) is Some)
@@ -1373,10 +1416,15 @@ pub open spec fn clone_spec(
     }
 }
 
-/// The bytes of the status `wait4` reports for a child that exited with
-/// `code`: the `int` `code << 8`.
-pub open spec fn exit_status(code: u8) -> Seq<u8> {
-    seq![0u8, code, 0u8, 0u8]
+/// The bytes of the status `wait4` reports for a zombie with `status`, as
+/// an `int`.
+pub open spec fn exit_status(status: u16) -> Seq<u8> {
+    seq![(status & 0xff) as u8, (status >> 8u16) as u8, 0u8, 0u8]
+}
+
+/// The wait status of an exit with `code`.
+pub open spec fn exited(code: u8) -> u16 {
+    ((code as u16) << 8u16) as u16
 }
 
 /// Whether `actions` and `pending` report collecting zombie `z` for a
@@ -1392,7 +1440,7 @@ pub open spec fn collected(
     if status != 0 {
         &&& actions.len() == 1
         &&& actions[0] matches Action::CopyToUser { address, bytes } && address == status && bytes@
-            == exit_status(z.code)
+            == exit_status(z.status)
         &&& pending == Pending::WaitStatus { pid: z.pid, rusage }
     } else if rusage != 0 {
         &&& actions.len() == 1
@@ -1426,6 +1474,7 @@ pub open spec fn same_running(a: KernelState, b: KernelState) -> bool {
     &&& b.sigactions() == a.sigactions()
     &&& b.job() == a.job()
     &&& b.ctty() == a.ctty()
+    &&& b.signals() == a.signals()
     &&& b.ticks() == a.ticks()
 }
 
@@ -1440,6 +1489,7 @@ pub open spec fn runs(b: KernelState, p: Proc) -> bool {
     &&& b.cwd() == p.cwd
     &&& b.sigactions() == p.sigactions@
     &&& b.job() == p.job
+    &&& b.signals() == p.signals
     &&& forall|d: int| 0 <= d < MAX_FDS ==> #[trigger] b.files().fd(d) == p.fds.fd(d)
 }
 
@@ -1470,12 +1520,17 @@ pub open spec fn resumed(
 /// with the low byte of `code`; its children, zombies too, go to init; and
 /// the first process that may run runs, collecting a zombie if it was
 /// blocked in `wait4`.
-pub open spec fn exit_spec(a: KernelState, b: KernelState, code: u8, actions: Seq<Action>) -> bool {
+pub open spec fn exit_spec(
+    a: KernelState,
+    b: KernelState,
+    status: u16,
+    actions: Seq<Action>,
+) -> bool {
     if a.pid() == INIT {
-        actions == seq![Action::Exit(code)] && b == a
+        actions == seq![Action::Exit((status >> 8u16) as u8)] && b == a
     } else {
         let zs = procs::adopt_zombies(a.zombies(), a.pid()).push(
-            Zombie { pid: a.pid(), ppid: a.ppid(), code, pgid: a.job().pgid },
+            Zombie { pid: a.pid(), ppid: a.ppid(), status, pgid: a.job().pgid },
         );
         let rp = procs::adopt_procs(a.procs(), a.pid());
         if forall|k: int|
@@ -1557,7 +1612,8 @@ pub open spec fn block_spec(
 /// Whether `syscall` may run another process: exit, or a `wait4` that
 /// blocks.
 pub open spec fn switches(number: u64) -> bool {
-    number == SYS_EXIT || number == SYS_EXIT_GROUP || number == SYS_WAIT4
+    number == SYS_EXIT || number == SYS_EXIT_GROUP || number == SYS_WAIT4 || number == SYS_KILL
+        || number == SYS_TKILL || number == SYS_TGKILL
 }
 
 /// The size of the `struct sigaction` `rt_sigaction` reads and writes.
@@ -2849,6 +2905,242 @@ pub open spec fn released(a: KernelState) -> Option<Ctty> {
     }
 }
 
+/// Whether signal `sig`'s default action is to ignore it: `SIGCHLD`,
+/// `SIGCONT`, `SIGURG`, and `SIGWINCH`, as Linux's `sig_kernel_ignore` says.
+pub open spec fn ignored_by_default(sig: u64) -> bool {
+    sig == SIGCHLD || sig == SIGCONT || sig == SIGURG || sig == SIGWINCH
+}
+
+/// Bit `sig - 1`, for signal `sig`, 1 to 64.
+pub open spec fn sig_bit(sig: u64) -> u64 {
+    1u64 << ((sig - 1) as u64)
+}
+
+/// Whether a process that blocks `blocked`, with `actions`, init if `init`,
+/// discards signal `sig`, 1 to 64, sent to it, as Linux's `sig_ignored`
+/// says: never while it blocks it; init discards `SIGKILL`, `SIGSTOP`, and
+/// any signal with the default action; any process, a signal it ignores,
+/// or whose default action ignores it.
+pub open spec fn discards(blocked: u64, actions: Seq<SigAction>, init: bool, sig: u64) -> bool {
+    let h = actions[sig - 1].handler;
+    if blocked & sig_bit(sig) != 0 {
+        false
+    } else if init && (sig == SIGKILL || sig == SIGSTOP || h == SIG_DFL.handler) {
+        true
+    } else {
+        h == SIG_IGN || (h == SIG_DFL.handler && ignored_by_default(sig))
+    }
+}
+
+/// The pending signals `signals`, once `sig` is sent to a process that
+/// discards it if `drop`: signal 0 is none.
+/// shortcut: a real-time signal sent again while pending is not queued
+/// again, as a standard one is not.
+pub open spec fn sent(signals: u64, drop: bool, sig: u64) -> u64 {
+    if sig == 0 || drop {
+        signals
+    } else {
+        signals | sig_bit(sig)
+    }
+}
+
+/// Whether the running process of `a` may signal a process with real and
+/// effective user IDs `uid` and `euid`, as Linux's `kill_ok_by_cred` says:
+/// as root, or with a real or effective user ID equal to its real or saved
+/// one.
+/// shortcut: no saved user ID is kept; the effective one stands for it.
+pub open spec fn may_signal(a: KernelState, uid: u32, euid: u32) -> bool {
+    a.ids().1 == 0 || a.ids().1 == uid || a.ids().1 == euid || a.ids().0 == uid || a.ids().0 == euid
+}
+
+/// Whether `kill`'s `pid` argument `target`, from the running process of
+/// `a`, selects a process with ID `pid` in process group `pgid`: that one
+/// above 0; the caller's process group for 0; every process but init and
+/// the caller for -1; process group `-target` below -1.
+pub open spec fn kill_selects(a: KernelState, target: i32, pid: u32, pgid: u32) -> bool {
+    if target > 0 {
+        pid as int == target as int
+    } else if target == 0 {
+        pgid == a.job().pgid
+    } else if target == -1 {
+        pid > 1 && pid != a.pid()
+    } else {
+        pgid as int == -(target as int)
+    }
+}
+
+/// Process `p`, once `kill(target, sig)` from the running process of `a`
+/// reaches it, if it selects it and may signal it.
+pub open spec fn signalled(a: KernelState, target: i32, sig: u64, p: Proc) -> Proc {
+    if kill_selects(a, target, p.pid, p.job.pgid) && may_signal(a, p.uid, p.euid) {
+        Proc {
+            signals: sent(p.signals, discards(p.blocked, p.sigactions@, p.pid == INIT, sig), sig),
+            ..p
+        }
+    } else {
+        p
+    }
+}
+
+/// Whether signal `sig`'s default action stops a process.
+pub open spec fn stops(sig: u64) -> bool {
+    sig == SIGSTOP || sig == SIGTSTP || sig == SIGTTIN || sig == SIGTTOU
+}
+
+/// What delivering the pending signals `signals`, from signal `from` up, of
+/// a process that blocks `blocked`, with `actions`, init if `init`, leaves
+/// pending, and the signal that ends the process, if one does: as Linux's
+/// `get_signal` takes them, lowest first, a signal it blocks stays; one it
+/// ignores, or whose default action ignores it, or init's with the default
+/// action, goes; the first other one with the default action ends it.
+/// shortcut: a signal with a handler stays pending, until step 7c2 runs
+/// handlers; one whose default action stops the process too, until step
+/// 7d.
+pub open spec fn delivery(
+    signals: u64,
+    blocked: u64,
+    actions: Seq<SigAction>,
+    init: bool,
+    from: u64,
+) -> (u64, Option<u64>)
+    decreases 65 - from as int,
+{
+    if from == 0 || from > NSIG {
+        (signals, None)
+    } else if signals & !blocked & sig_bit(from) == 0 {
+        delivery(signals, blocked, actions, init, (from + 1) as u64)
+    } else {
+        let h = actions[from - 1].handler;
+        if h == SIG_IGN || (h == SIG_DFL.handler && (ignored_by_default(from) || init)) {
+            delivery(signals & !sig_bit(from), blocked, actions, init, (from + 1) as u64)
+        } else if h == SIG_DFL.handler && !stops(from) {
+            (signals & !sig_bit(from), Some(from))
+        } else {
+            delivery(signals, blocked, actions, init, (from + 1) as u64)
+        }
+    }
+}
+
+/// Whether `m` has `a`'s running process, but for its pending signals and
+/// its parent: the other processes, the zombies, and the console's session
+/// may differ.
+pub open spec fn but_signals(a: KernelState, m: KernelState) -> bool {
+    &&& m.ids() == a.ids() && m.blocked() == a.blocked()
+    &&& m.memory() == a.memory() && m.fs() == a.fs() && m.initramfs_len() == a.initramfs_len()
+    &&& m.cwd() == a.cwd() && m.tty() == a.tty() && m.pid() == a.pid()
+    &&& m.next_pid() == a.next_pid() && m.sigactions() == a.sigactions() && m.job() == a.job()
+    &&& m.ticks() == a.ticks()
+    &&& forall|d: int| 0 <= d < MAX_FDS ==> #[trigger] m.files().fd(d) == a.files().fd(d)
+}
+
+/// `kill(target, sig)`, as Linux's `kill_something_info` says: `ESRCH` for
+/// the most negative `int`, or if `target` selects no process; `EINVAL` for
+/// a signal above 64; for a process or a process group, `EPERM` unless the
+/// caller may signal one of them; otherwise each selected process the
+/// caller may signal gets the signal, as [`sent`] says, and the call
+/// returns 0, for -1 even if it may signal none.
+/// shortcut: zombies are not found, where Linux finds them, and signals
+/// them to no effect.
+pub open spec fn kill_spec(
+    a: KernelState,
+    b: KernelState,
+    target: i32,
+    sig: u64,
+    actions: Seq<Action>,
+) -> bool {
+    let me = kill_selects(a, target, a.pid(), a.job().pgid);
+    let some = me || exists|k: int|
+        0 <= k < a.procs().len() && #[trigger] kill_selects(
+            a,
+            target,
+            a.procs()[k].pid,
+            a.procs()[k].job.pgid,
+        );
+    let ok = (me && may_signal(a, a.ids().0, a.ids().1)) || exists|k: int|
+        0 <= k < a.procs().len() && #[trigger] kill_selects(
+            a,
+            target,
+            a.procs()[k].pid,
+            a.procs()[k].job.pgid,
+        ) && may_signal(a, a.procs()[k].uid, a.procs()[k].euid);
+    if target == i32::MIN || !some {
+        refused(a, b, ESRCH, actions)
+    } else if sig > NSIG {
+        refused(a, b, EINVAL, actions)
+    } else if target != -1 && !ok {
+        refused(a, b, EPERM, actions)
+    } else {
+        let signals = if me {
+            sent(a.signals(), discards(a.blocked(), a.sigactions(), a.pid() == INIT, sig), sig)
+        } else {
+            a.signals()
+        };
+        let procs2 = a.procs().map_values(|p: Proc| signalled(a, target, sig, p));
+        // The other processes a signal ends, end, each forgotten by the
+        // HAL.
+        let (procs3, zombies3, ppid3, ctty3, ended) = reap_from(
+            procs2,
+            a.zombies(),
+            a.ppid(),
+            a.ctty(),
+            0,
+            Seq::empty(),
+        );
+        let reaps = ended.map_values(|pid: u32| Action::Reap(pid));
+        let (rest, fatal) = delivery(signals, a.blocked(), a.sigactions(), a.pid() == INIT, 1);
+        &&& actions.len() >= reaps.len() && actions.take(reaps.len() as int) == reaps
+        &&& match fatal {
+            None => {
+                &&& actions.skip(reaps.len() as int) == seq![Action::Return(0)]
+                &&& b.signals() == rest && b.procs() == procs3 && b.zombies() == zombies3
+                &&& b.ppid() == ppid3 && b.ctty() == ctty3 && but_signals(a, b)
+                &&& b.pending() == Pending::Nothing
+            },
+            // The caller ends, by the signal.
+            Some(s) => exists|m: KernelState| #[trigger]
+                but_signals(a, m) && m.signals() == rest && m.procs() == procs3 && m.zombies()
+                    == zombies3 && m.ppid() == ppid3 && m.ctty() == ctty3 && m.pending()
+                    == Pending::Nothing && exit_spec(
+                    m,
+                    b,
+                    s as u16,
+                    actions.skip(reaps.len() as int),
+                ),
+        }
+    }
+}
+
+/// What `kill`, `tkill`, and `tgkill` do. `tkill(tid, sig)` is
+/// `kill(tid, sig)` but `EINVAL` for a `tid` not above 0;
+/// `tgkill(tgid, tid, sig)` too, `EINVAL` for a `tgid` not above 0, and
+/// `ESRCH` unless `tgid` is `tid`, as each process has one thread.
+#[verifier::opaque]
+pub open spec fn signal_spec(
+    a: KernelState,
+    b: KernelState,
+    number: u64,
+    args: [u64; 6],
+    actions: Seq<Action>,
+) -> bool {
+    if number == SYS_KILL {
+        kill_spec(a, b, args[0] as i32, args[1] & 0xffff_ffff, actions)
+    } else if number == SYS_TKILL {
+        if args[0] as i32 <= 0 {
+            refused(a, b, EINVAL, actions)
+        } else {
+            kill_spec(a, b, args[0] as i32, args[1] & 0xffff_ffff, actions)
+        }
+    } else {
+        if args[0] as i32 <= 0 || args[1] as i32 <= 0 {
+            refused(a, b, EINVAL, actions)
+        } else if args[0] as i32 != args[1] as i32 {
+            refused(a, b, ESRCH, actions)
+        } else {
+            kill_spec(a, b, args[1] as i32, args[2] & 0xffff_ffff, actions)
+        }
+    }
+}
+
 /// What `getpgid`, or else `getsid`, returns of `job`.
 pub open spec fn job_id(number: u64, job: Job) -> i64 {
     if number == SYS_GETPGID {
@@ -2944,8 +3236,8 @@ pub open spec fn syscall_spec(
             }
         }
     } else if number == SYS_EXIT || number == SYS_EXIT_GROUP {
-        // The status is the low byte of the `int` argument.
-        exit_spec(a, b, (args[0] & 0xff) as u8, actions)
+        // The code is the low byte of the `int` argument.
+        exit_spec(a, b, exited((args[0] & 0xff) as u8), actions)
     } else if number == SYS_CLONE {
         clone_spec(a, b, args, actions)
     } else if number == SYS_EXECVE {
@@ -2975,6 +3267,8 @@ pub open spec fn syscall_spec(
     } else if number == SYS_SETPGID || number == SYS_SETSID || number == SYS_GETPGID || number
         == SYS_GETSID {
         job_spec(a, b, number, args, actions)
+    } else if number == SYS_KILL || number == SYS_TKILL || number == SYS_TGKILL {
+        signal_spec(a, b, number, args, actions)
     } else if number == SYS_CLOCK_GETTIME || number == SYS_GETTIMEOFDAY || number == SYS_NANOSLEEP
         || number == SYS_CLOCK_NANOSLEEP || number == SYS_PPOLL {
         clock_spec(a, b, number, args, actions)
@@ -3678,7 +3972,20 @@ pub open spec fn copied_in_spec(
             actions == seq![Action::Return((-EINVAL) as i64)] && b.pending() == Pending::Nothing
                 && b.sigactions() == a.sigactions()
         } else {
-            &&& b.sigactions() == a.sigactions().update(sig - 1, sigaction_of(bytes))
+            let h = sigaction_of(bytes).handler;
+            &&& b.sigactions() == a.sigactions().update(
+                sig - 1,
+                sigaction_of(bytes),
+            )
+            // An action that ignores the signal discards it if pending,
+            // blocked or not, as POSIX says and Linux's do_sigaction does.
+            &&& b.signals() == if h == SIG_IGN || (h == SIG_DFL.handler && ignored_by_default(
+                sig,
+            )) {
+                a.signals() & !sig_bit(sig)
+            } else {
+                a.signals()
+            }
             &&& if oact != 0 {
                 &&& actions.len() == 1
                 &&& actions[0] matches Action::CopyToUser { address, bytes } && address == oact
@@ -3696,14 +4003,29 @@ pub open spec fn copied_in_spec(
                 None => actions == seq![Action::Return((-EINVAL) as i64)] && b.pending()
                     == Pending::Nothing && b.blocked() == a.blocked(),
                 Some(mask) => {
-                    &&& b.blocked() == mask
-                    &&& if oset != 0 {
-                        &&& actions.len() == 1
-                        &&& actions[0] matches Action::CopyToUser { address, bytes } && address
-                            == oset && bytes@ == le_bytes(a.blocked())
-                        &&& b.pending() == Pending::SigmaskOld
-                    } else {
-                        actions == seq![Action::Return(0)] && b.pending() == Pending::Nothing
+                    let (rest, fatal) = delivery(
+                        a.signals(),
+                        mask,
+                        a.sigactions(),
+                        a.pid() == INIT,
+                        1,
+                    );
+                    match fatal {
+                        // A signal the new mask unblocks ends the process,
+                        // which writes back no old mask.
+                        Some(s) => exit_spec(a.with_mask(mask, rest), b, s as u16, actions),
+                        None => {
+                            &&& b.blocked() == mask && b.signals() == rest
+                            &&& if oset != 0 {
+                                &&& actions.len() == 1
+                                &&& actions[0] matches Action::CopyToUser { address, bytes }
+                                    && address == oset && bytes@ == le_bytes(a.blocked())
+                                &&& b.pending() == Pending::SigmaskOld
+                            } else {
+                                actions == seq![Action::Return(0)] && b.pending()
+                                    == Pending::Nothing
+                            }
+                        },
                     }
                 },
             }
@@ -3889,7 +4211,8 @@ pub open spec fn changes_files(a: KernelState, event: Event) -> bool {
             == SYS_DUP3 || number == SYS_FCNTL || number == SYS_LSEEK || number == SYS_CLONE
             || switches(number),
         Event::Copied { .. } => a.pending() is Read || a.pending() is Dents,
-        Event::CopiedIn { .. } => a.pending() is OpenPath || a.pending() is ExecTable,
+        Event::CopiedIn { .. } => a.pending() is OpenPath || a.pending() is ExecTable
+            || a.pending() is SigmaskNew,
     }
 }
 
@@ -3917,10 +4240,14 @@ pub open spec fn changes_tty(a: KernelState, event: Event) -> bool {
 }
 
 /// Whether `event`, with `a` waiting on what it was, may change the current
-/// directory: a `chdir` whose path arrives.
+/// directory: a `chdir` whose path arrives, or a switch to another process.
 pub open spec fn changes_cwd(a: KernelState, event: Event) -> bool {
-    (event is CopiedIn && a.pending() matches Pending::PathFor { call: PathCall::Chdir, .. }) || (
-    event matches Event::Syscall { number, .. } && switches(number)) || event is Tick
+    ||| event is CopiedIn && (a.pending() is SigmaskNew || (a.pending() matches Pending::PathFor {
+        call: PathCall::Chdir,
+        ..
+    }))
+    ||| event matches Event::Syscall { number, .. } && switches(number)
+    ||| event is Tick
 }
 
 /// Carries out `event`. Every event leads somewhere: the function is total
@@ -4084,10 +4411,14 @@ fn syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> (actions: Ve
             assert(status & 0xff <= 0xff) by (bit_vector);
         }
         let code = (args[0] & 0xff) as u8;
+        let status = (code as u16) << 8u16;
+        proof {
+            assert(((code as u16) << 8u16) >> 8u16 == code as u16) by (bit_vector);
+        }
         if state.pid == INIT {
             actions.push(Action::Exit(code));
         } else {
-            return exit_process(state, code);
+            return exit_process(state, status);
         }
     } else if number == SYS_CLONE {
         return fork(state, args);
@@ -4110,6 +4441,8 @@ fn syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> (actions: Ve
         actions.push(Action::Return(state.pid as i64));
     } else if number == SYS_GETPPID {
         actions.push(Action::Return(state.ppid as i64));
+    } else if number == SYS_KILL || number == SYS_TKILL || number == SYS_TGKILL {
+        return signal_syscall(state, number, args);
     } else if number == SYS_SETPGID || number == SYS_SETSID || number == SYS_GETPGID || number
         == SYS_GETSID {
         return job_syscall(state, number, args);
@@ -4510,6 +4843,376 @@ fn clock_syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> (actio
         }
     }
     actions
+}
+
+/// [`discards`], computed.
+fn discards_of(blocked: u64, actions: &SigActions, init: bool, sig: u64) -> (r: bool)
+    requires
+        1 <= sig <= NSIG,
+    ensures
+        r == discards(blocked, actions@, init, sig),
+{
+    let h = actions[(sig - 1) as usize].handler;
+    if blocked & (1u64 << (sig - 1)) != 0 {
+        false
+    } else if init && (sig == SIGKILL || sig == SIGSTOP || h == SIG_DFL.handler) {
+        true
+    } else {
+        h == SIG_IGN || (h == SIG_DFL.handler && (sig == SIGCHLD || sig == SIGCONT || sig == SIGURG
+            || sig == SIGWINCH))
+    }
+}
+
+/// [`sent`], computed.
+fn sent_of(signals: u64, drop: bool, sig: u64) -> (r: u64)
+    requires
+        sig <= NSIG,
+    ensures
+        r == sent(signals, drop, sig),
+{
+    if sig == 0 || drop {
+        signals
+    } else {
+        signals | (1u64 << (sig - 1))
+    }
+}
+
+/// [`may_signal`], computed.
+fn may_signal_of(state: &KernelState, uid: u32, euid: u32) -> (r: bool)
+    ensures
+        r == may_signal(*state, uid, euid),
+{
+    state.euid == 0 || state.euid == uid || state.euid == euid || state.uid == uid || state.uid
+        == euid
+}
+
+/// [`kill_selects`], computed.
+fn kill_selects_of(state: &KernelState, target: i32, pid: u32, pgid: u32) -> (r: bool)
+    ensures
+        r == kill_selects(*state, target, pid, pgid),
+{
+    if target > 0 {
+        pid as i64 == target as i64
+    } else if target == 0 {
+        pgid == state.job.pgid
+    } else if target == -1 {
+        pid > 1 && pid != state.pid
+    } else {
+        pgid as i64 == -(target as i64)
+    }
+}
+
+/// `kill`, `tkill`, and `tgkill`, as [`signal_spec`] says.
+fn signal_syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> (actions: Vec<Action>)
+    requires
+        old(state).wf(),
+        number == SYS_KILL || number == SYS_TKILL || number == SYS_TGKILL,
+    ensures
+        final(state).wf(),
+        same_fs(*old(state), *final(state)),
+        final(state).tty() == old(state).tty(),
+        signal_spec(*old(state), *final(state), number, args, actions@),
+{
+    reveal(signal_spec);
+    let mut actions = Vec::new();
+    if number == SYS_KILL {
+        return kill(state, args[0] as i32, args[1] & 0xffff_ffff);
+    } else if number == SYS_TKILL {
+        if args[0] as i32 <= 0 {
+            actions.push(Action::Return(-EINVAL));
+            return actions;
+        }
+        return kill(state, args[0] as i32, args[1] & 0xffff_ffff);
+    } else {
+        if args[0] as i32 <= 0 || args[1] as i32 <= 0 {
+            actions.push(Action::Return(-EINVAL));
+        } else if args[0] as i32 != args[1] as i32 {
+            actions.push(Action::Return(-ESRCH));
+        } else {
+            return kill(state, args[1] as i32, args[2] & 0xffff_ffff);
+        }
+    }
+    actions
+}
+
+/// `kill(target, sig)`, as [`kill_spec`] says.
+fn kill(state: &mut KernelState, target: i32, sig: u64) -> (actions: Vec<Action>)
+    requires
+        old(state).wf(),
+    ensures
+        final(state).wf(),
+        same_fs(*old(state), *final(state)),
+        final(state).tty() == old(state).tty(),
+        kill_spec(*old(state), *final(state), target, sig, actions@),
+{
+    let ghost a = *old(state);
+    let mut actions = Vec::new();
+    if target == i32::MIN {
+        actions.push(Action::Return(-ESRCH));
+        return actions;
+    }
+    // Which processes it selects, and which of those it may signal.
+
+    let me = kill_selects_of(state, target, state.pid, state.job.pgid);
+    let mut some = me;
+    let mut ok = me && may_signal_of(state, state.uid, state.euid);
+    let mut k = 0;
+    while k < state.procs.len()
+        invariant
+            *state == a,
+            k <= a.procs().len(),
+            some == (me || exists|j: int|
+                0 <= j < k && #[trigger] kill_selects(
+                    a,
+                    target,
+                    a.procs()[j].pid,
+                    a.procs()[j].job.pgid,
+                )),
+            ok == ((me && may_signal(a, a.ids().0, a.ids().1)) || exists|j: int|
+                0 <= j < k && #[trigger] kill_selects(
+                    a,
+                    target,
+                    a.procs()[j].pid,
+                    a.procs()[j].job.pgid,
+                ) && may_signal(a, a.procs()[j].uid, a.procs()[j].euid)),
+        decreases a.procs().len() - k,
+    {
+        let p = &state.procs[k];
+        if kill_selects_of(state, target, p.pid, p.job.pgid) {
+            some = true;
+            if may_signal_of(state, p.uid, p.euid) {
+                ok = true;
+            }
+        }
+        k += 1;
+    }
+    if !some {
+        actions.push(Action::Return(-ESRCH));
+        return actions;
+    }
+    if sig > NSIG {
+        actions.push(Action::Return(-EINVAL));
+        return actions;
+    }
+    if target != -1 && !ok {
+        actions.push(Action::Return(-EPERM));
+        return actions;
+    }
+    // A syscall has no copy pending.
+
+    state.pending = Pending::Nothing;
+    if me {
+        let drop = sig != 0 && discards_of(
+            state.blocked,
+            &state.sigactions,
+            state.pid == INIT,
+            sig,
+        );
+        state.signals = sent_of(state.signals, drop, sig);
+    }
+    let ghost mid = *state;
+    let mut k = 0;
+    while k < state.procs.len()
+        invariant
+            k <= state.procs@.len(),
+            state.procs@.len() == a.procs().len(),
+            state.wf(),
+            state.pid == a.pid && state.ppid == a.ppid && state.job == a.job && state.uid == a.uid
+                && state.euid == a.euid,
+            state.zombies == mid.zombies && state.next_pid == mid.next_pid && state.frames
+                == mid.frames && state.memory == mid.memory && state.files == mid.files && state.fs
+                == mid.fs && state.kernel == mid.kernel,
+            state.pending == mid.pending && state.signals == mid.signals && state.blocked
+                == mid.blocked && state.sigactions == mid.sigactions && state.ctty == mid.ctty
+                && state.tty == mid.tty && state.cwd == mid.cwd && state.initramfs_len
+                == mid.initramfs_len && state.gid == mid.gid && state.egid == mid.egid
+                && state.ticks == mid.ticks,
+            sig <= NSIG,
+            forall|j: int|
+                0 <= j < k ==> #[trigger] state.procs@[j] == signalled(
+                    a,
+                    target,
+                    sig,
+                    a.procs()[j],
+                ),
+            forall|j: int| k <= j < a.procs().len() ==> #[trigger] state.procs@[j] == a.procs()[j],
+        decreases a.procs().len() - k,
+    {
+        let p = &state.procs[k];
+        if kill_selects_of(state, target, p.pid, p.job.pgid) && may_signal_of(
+            state,
+            p.uid,
+            p.euid,
+        ) {
+            let ghost before = state.procs@;
+            let mut q = state.procs.remove(k);
+            let drop = sig != 0 && discards_of(q.blocked, &q.sigactions, q.pid == INIT, sig);
+            q.signals = sent_of(q.signals, drop, sig);
+            let ghost r = q;
+            state.procs.insert(k, q);
+            proof {
+                assert(state.procs@ =~= before.update(k as int, r));
+                lemma_table_reshape(
+                    state.pid,
+                    state.ppid,
+                    before,
+                    state.zombies@,
+                    state.next_pid,
+                    state.frames,
+                    state.memory,
+                    state.files,
+                    state.fs,
+                    state.kernel@,
+                    state.procs@,
+                );
+            }
+        }
+        k += 1;
+    }
+    proof {
+        assert(state.procs@ =~= a.procs().map_values(|p: Proc| signalled(a, target, sig, p)));
+        assert(but_signals(a, *state));
+    }
+    // End the other processes a signal ends.
+    let ghost p2 = state.procs@;
+    let ghost z2 = state.zombies@;
+    let ghost pp2 = state.ppid;
+    let ghost c2 = state.ctty;
+    let ghost sig2 = state.signals;
+    proof {
+        assert(p2 == a.procs().map_values(|p: Proc| signalled(a, target, sig, p)));
+        assert(z2 == a.zombies() && pp2 == a.ppid() && c2 == a.ctty());
+        assert(sig2 == if me {
+            sent(a.signals(), discards(a.blocked(), a.sigactions(), a.pid() == INIT, sig), sig)
+        } else {
+            a.signals()
+        });
+    }
+    let mut ended: Vec<u32> = Vec::new();
+    let mut k: usize = 0;
+    while k < state.procs.len()
+        invariant
+            state.wf(),
+            state.pending() == Pending::Nothing,
+            same_fs(a, *state),
+            state.tty() == a.tty(),
+            but_signals(a, *state),
+            state.signals() == sig2,
+            sig <= NSIG,
+            k <= state.procs@.len(),
+            reap_from(p2, z2, pp2, c2, 0, Seq::empty()) == reap_from(
+                state.procs(),
+                state.zombies(),
+                state.ppid(),
+                state.ctty(),
+                k as int,
+                ended@,
+            ),
+            actions@ == ended@.map_values(|pid: u32| Action::Reap(pid)),
+        decreases state.procs@.len() - k,
+    {
+        let p = &state.procs[k];
+        let (_, fatal) = delivery_of(p.signals, p.blocked, &p.sigactions, p.pid == INIT);
+        match fatal {
+            None => {
+                k += 1;
+            },
+            Some(s) => {
+                let pid = p.pid;
+                let ghost before = *state;
+                let ghost done = ended@;
+                reap(state, k, s as u16);
+                ended.push(pid);
+                actions.push(Action::Reap(pid));
+                proof {
+                    assert(actions@ =~= ended@.map_values(|pid: u32| Action::Reap(pid)));
+                    assert(state.procs() == procs::adopt_procs(
+                        before.procs().remove(k as int),
+                        pid,
+                    ));
+                }
+            },
+        }
+    }
+    proof {
+        assert(reap_from(
+            state.procs(),
+            state.zombies(),
+            state.ppid(),
+            state.ctty(),
+            k as int,
+            ended@,
+        ) == (state.procs(), state.zombies(), state.ppid(), state.ctty(), ended@));
+    }
+    let (rest, fatal) = delivery_of(
+        state.signals,
+        state.blocked,
+        &state.sigactions,
+        state.pid == INIT,
+    );
+    state.signals = rest;
+    let ghost m = *state;
+    if let Some(s) = fatal {
+        proof {
+            assert(but_signals(a, m));
+        }
+        let mut rest_actions = exit_process(state, s as u16);
+        let ghost r = rest_actions@;
+        let ghost head = actions@;
+        actions.append(&mut rest_actions);
+        proof {
+            assert(actions@.take(head.len() as int) =~= head);
+            assert(actions@.skip(head.len() as int) =~= r);
+        }
+        return actions;
+    }
+    let ghost head = actions@;
+    actions.push(Action::Return(0));
+    proof {
+        assert(actions@.take(head.len() as int) =~= head);
+        assert(actions@.skip(head.len() as int) =~= seq![Action::Return(0)]);
+    }
+    actions
+}
+
+/// [`delivery`] from signal 1, computed; a signal that ends the process is
+/// never init's.
+fn delivery_of(signals: u64, blocked: u64, actions: &SigActions, init: bool) -> (r: (
+    u64,
+    Option<u64>,
+))
+    ensures
+        r == delivery(signals, blocked, actions@, init, 1),
+        r.1 matches Some(s) ==> !init && 1 <= s <= NSIG,
+{
+    let mut rest = signals;
+    let mut sig: u64 = 1;
+    while sig <= NSIG
+        invariant
+            1 <= sig <= NSIG + 1,
+            delivery(signals, blocked, actions@, init, 1) == delivery(
+                rest,
+                blocked,
+                actions@,
+                init,
+                sig,
+            ),
+        decreases NSIG + 1 - sig,
+    {
+        let bit = 1u64 << (sig - 1);
+        if rest & !blocked & bit != 0 {
+            let h = actions[(sig - 1) as usize].handler;
+            if h == SIG_IGN || (h == SIG_DFL.handler && (sig == SIGCHLD || sig == SIGCONT || sig
+                == SIGURG || sig == SIGWINCH || init)) {
+                rest &= !bit;
+            } else if h == SIG_DFL.handler && !(sig == SIGSTOP || sig == SIGTSTP || sig == SIGTTIN
+                || sig == SIGTTOU) {
+                return (rest & !bit, Some(sig));
+            }
+        }
+        sig += 1;
+    }
+    (rest, None)
 }
 
 /// `setpgid`, `setsid`, `getpgid`, and `getsid`, as [`job_spec`] says.
@@ -5343,6 +6046,84 @@ proof fn lemma_table_fork(
     );
 }
 
+/// Changing the processes that are not running, but for each its ID, its
+/// parent, its memory, its descriptors, and its current directory, keeps
+/// [`table_ok`].
+proof fn lemma_table_reshape(
+    pid: u32,
+    ppid: u32,
+    procs: Seq<Proc>,
+    zombies: Seq<Zombie>,
+    next_pid: u32,
+    frames: FrameAllocator,
+    memory: Memory,
+    files: Files,
+    fs: Fs,
+    kernel: ISet<u64>,
+    procs2: Seq<Proc>,
+)
+    requires
+        table_ok(pid, ppid, procs, zombies, next_pid, frames, memory, files, fs, kernel),
+        procs2.len() == procs.len(),
+        forall|k: int|
+            0 <= k < procs.len() ==> (#[trigger] procs2[k]).pid == procs[k].pid && procs2[k].ppid
+                == procs[k].ppid && procs2[k].memory == procs[k].memory && procs2[k].fds
+                == procs[k].fds && procs2[k].cwd == procs[k].cwd,
+    ensures
+        table_ok(pid, ppid, procs2, zombies, next_pid, frames, memory, files, fs, kernel),
+{
+    reveal(ids_ok);
+    reveal(parents_ok);
+    reveal(memory_ok);
+    reveal(fds_ok);
+    assert forall|p: u32| procs::alive(pid, procs2, p) == procs::alive(pid, procs, p) by {
+        if p != pid && procs::alive(pid, procs, p) {
+            let j = choose|j: int| 0 <= j < procs.len() && #[trigger] procs[j].pid == p;
+            assert(procs2[j].pid == p);
+        }
+        if p != pid && procs::alive(pid, procs2, p) {
+            let j = choose|j: int| 0 <= j < procs2.len() && #[trigger] procs2[j].pid == p;
+            assert(procs[j].pid == p);
+        }
+    }
+    assert forall|f: u64| procs::owned_by(procs2, f) == procs::owned_by(procs, f) by {
+        if procs::owned_by(procs, f) {
+            let j = choose|j: int| 0 <= j < procs.len() && #[trigger] procs[j].memory.owns(f);
+            assert(procs2[j].memory.owns(f));
+        }
+        if procs::owned_by(procs2, f) {
+            let j = choose|j: int| 0 <= j < procs2.len() && #[trigger] procs2[j].memory.owns(f);
+            assert(procs[j].memory.owns(f));
+        }
+    }
+    assert forall|k: int| 0 <= k < procs.len() implies #[trigger] procs2[k].fds == procs[k].fds by {
+        assert(procs2[k].fds == procs[k].fds);
+    }
+    assert forall|i: int| #[trigger] procs::shared(procs2, i) == procs::shared(procs, i) by {
+        lemma_shared_same(procs, procs2, i);
+    }
+}
+
+/// Processes with the same descriptors, one for one, share each open file
+/// as often.
+proof fn lemma_shared_same(procs: Seq<Proc>, procs2: Seq<Proc>, i: int)
+    requires
+        procs2.len() == procs.len(),
+        forall|k: int| 0 <= k < procs.len() ==> #[trigger] procs2[k].fds == procs[k].fds,
+    ensures
+        procs::shared(procs2, i) == procs::shared(procs, i),
+    decreases procs.len(),
+{
+    if procs.len() > 0 {
+        let (d, d2) = (procs.drop_last(), procs2.drop_last());
+        assert forall|k: int| 0 <= k < d.len() implies #[trigger] d2[k].fds == d[k].fds by {
+            assert(procs2[k].fds == procs[k].fds);
+        }
+        lemma_shared_same(d, d2, i);
+        assert(procs2.last().fds == procs.last().fds);
+    }
+}
+
 /// Changing only the job of process `k`, which is not running, keeps
 /// [`table_ok`].
 proof fn lemma_table_job(
@@ -5376,38 +6157,11 @@ proof fn lemma_table_job(
             kernel,
         ),
 {
-    reveal(ids_ok);
-    reveal(parents_ok);
-    reveal(memory_ok);
-    reveal(fds_ok);
-    let q = Proc { job, ..procs[k] };
-    let p2 = procs.update(k, q);
+    let p2 = procs.update(k, Proc { job, ..procs[k] });
     assert forall|j: int| 0 <= j < procs.len() implies #[trigger] p2[j].pid == procs[j].pid
         && p2[j].ppid == procs[j].ppid && p2[j].memory == procs[j].memory && p2[j].fds
         == procs[j].fds && p2[j].cwd == procs[j].cwd by {}
-    assert forall|p: u32| procs::alive(pid, p2, p) == procs::alive(pid, procs, p) by {
-        if p != pid && procs::alive(pid, procs, p) {
-            let j = choose|j: int| 0 <= j < procs.len() && #[trigger] procs[j].pid == p;
-            assert(p2[j].pid == p);
-        }
-        if p != pid && procs::alive(pid, p2, p) {
-            let j = choose|j: int| 0 <= j < p2.len() && #[trigger] p2[j].pid == p;
-            assert(procs[j].pid == p);
-        }
-    }
-    assert forall|f: u64| procs::owned_by(p2, f) == procs::owned_by(procs, f) by {
-        if procs::owned_by(procs, f) {
-            let j = choose|j: int| 0 <= j < procs.len() && #[trigger] procs[j].memory.owns(f);
-            assert(p2[j].memory.owns(f));
-        }
-        if procs::owned_by(p2, f) {
-            let j = choose|j: int| 0 <= j < p2.len() && #[trigger] p2[j].memory.owns(f);
-            assert(procs[j].memory.owns(f));
-        }
-    }
-    assert forall|i: int| #[trigger] procs::shared(p2, i) == procs::shared(procs, i) by {
-        procs::lemma_shared_update(procs, k, q, i);
-    }
+    lemma_table_reshape(pid, ppid, procs, zombies, next_pid, frames, memory, files, fs, kernel, p2);
 }
 
 /// What [`table_ok`] says of process `k`, which is not running.
@@ -6088,7 +6842,7 @@ proof fn lemma_table_exit_ids(
     files: Files,
     fs: Fs,
     kernel: ISet<u64>,
-    code: u8,
+    status: u16,
     pgid: u32,
     k: int,
     files1: Files,
@@ -6116,13 +6870,13 @@ proof fn lemma_table_exit_ids(
     ensures
         ({
             let rp = procs::adopt_procs(procs, pid);
-            let zs = procs::adopt_zombies(zombies, pid).push(Zombie { pid, ppid, code, pgid });
+            let zs = procs::adopt_zombies(zombies, pid).push(Zombie { pid, ppid, status, pgid });
             ids_ok(rp[k].pid, rp.remove(k), zs, next_pid)
         }),
 {
     reveal(ids_ok);
     let rp = procs::adopt_procs(procs, pid);
-    let zs = procs::adopt_zombies(zombies, pid).push(Zombie { pid, ppid, code, pgid });
+    let zs = procs::adopt_zombies(zombies, pid).push(Zombie { pid, ppid, status, pgid });
     let procs2 = rp.remove(k);
     let p = procs[k];
     let n = procs.len();
@@ -6138,7 +6892,7 @@ proof fn lemma_table_exit_ids(
     assert forall|l: int| 0 <= l < m + 1 implies #[trigger] zs[l] == if l < m {
         procs::adopted_zombie(zombies[l], pid)
     } else {
-        Zombie { pid, ppid, code, pgid }
+        Zombie { pid, ppid, status, pgid }
     } by {}
     assert(rp[k].pid == p.pid && rp[k].memory == p.memory && rp[k].fds == p.fds);
     // IDs.
@@ -6194,7 +6948,7 @@ proof fn lemma_table_exit_parents(
     files: Files,
     fs: Fs,
     kernel: ISet<u64>,
-    code: u8,
+    status: u16,
     pgid: u32,
     k: int,
     files1: Files,
@@ -6222,14 +6976,14 @@ proof fn lemma_table_exit_parents(
     ensures
         ({
             let rp = procs::adopt_procs(procs, pid);
-            let zs = procs::adopt_zombies(zombies, pid).push(Zombie { pid, ppid, code, pgid });
+            let zs = procs::adopt_zombies(zombies, pid).push(Zombie { pid, ppid, status, pgid });
             parents_ok(rp[k].pid, rp[k].ppid, rp.remove(k), zs)
         }),
 {
     reveal(parents_ok);
     reveal(ids_ok);
     let rp = procs::adopt_procs(procs, pid);
-    let zs = procs::adopt_zombies(zombies, pid).push(Zombie { pid, ppid, code, pgid });
+    let zs = procs::adopt_zombies(zombies, pid).push(Zombie { pid, ppid, status, pgid });
     let procs2 = rp.remove(k);
     let p = procs[k];
     let n = procs.len();
@@ -6245,7 +6999,7 @@ proof fn lemma_table_exit_parents(
     assert forall|l: int| 0 <= l < m + 1 implies #[trigger] zs[l] == if l < m {
         procs::adopted_zombie(zombies[l], pid)
     } else {
-        Zombie { pid, ppid, code, pgid }
+        Zombie { pid, ppid, status, pgid }
     } by {}
     assert(rp[k].pid == p.pid && rp[k].memory == p.memory && rp[k].fds == p.fds);
     // Alive now: the processes that were, but `pid`.
@@ -6326,7 +7080,7 @@ proof fn lemma_table_exit_memory(
     files: Files,
     fs: Fs,
     kernel: ISet<u64>,
-    code: u8,
+    status: u16,
     pgid: u32,
     k: int,
     files1: Files,
@@ -6355,13 +7109,13 @@ proof fn lemma_table_exit_memory(
         procs[k].memory.fits(fb),
         ({
             let rp = procs::adopt_procs(procs, pid);
-            let zs = procs::adopt_zombies(zombies, pid).push(Zombie { pid, ppid, code, pgid });
+            let zs = procs::adopt_zombies(zombies, pid).push(Zombie { pid, ppid, status, pgid });
             memory_ok(rp.remove(k), fb, procs[k].memory, fs, kernel)
         }),
 {
     reveal(memory_ok);
     let rp = procs::adopt_procs(procs, pid);
-    let zs = procs::adopt_zombies(zombies, pid).push(Zombie { pid, ppid, code, pgid });
+    let zs = procs::adopt_zombies(zombies, pid).push(Zombie { pid, ppid, status, pgid });
     let procs2 = rp.remove(k);
     let p = procs[k];
     let n = procs.len();
@@ -6377,7 +7131,7 @@ proof fn lemma_table_exit_memory(
     assert forall|l: int| 0 <= l < m + 1 implies #[trigger] zs[l] == if l < m {
         procs::adopted_zombie(zombies[l], pid)
     } else {
-        Zombie { pid, ppid, code, pgid }
+        Zombie { pid, ppid, status, pgid }
     } by {}
     assert(rp[k].pid == p.pid && rp[k].memory == p.memory && rp[k].fds == p.fds);
     // Frames: the exiting process's are free, and the others fit.
@@ -6468,7 +7222,7 @@ proof fn lemma_table_exit_fds(
     files: Files,
     fs: Fs,
     kernel: ISet<u64>,
-    code: u8,
+    status: u16,
     pgid: u32,
     k: int,
     files1: Files,
@@ -6496,13 +7250,13 @@ proof fn lemma_table_exit_fds(
     ensures
         ({
             let rp = procs::adopt_procs(procs, pid);
-            let zs = procs::adopt_zombies(zombies, pid).push(Zombie { pid, ppid, code, pgid });
+            let zs = procs::adopt_zombies(zombies, pid).push(Zombie { pid, ppid, status, pgid });
             fds_ok(rp.remove(k), files2)
         }),
 {
     reveal(fds_ok);
     let rp = procs::adopt_procs(procs, pid);
-    let zs = procs::adopt_zombies(zombies, pid).push(Zombie { pid, ppid, code, pgid });
+    let zs = procs::adopt_zombies(zombies, pid).push(Zombie { pid, ppid, status, pgid });
     let procs2 = rp.remove(k);
     let p = procs[k];
     let n = procs.len();
@@ -6518,7 +7272,7 @@ proof fn lemma_table_exit_fds(
     assert forall|l: int| 0 <= l < m + 1 implies #[trigger] zs[l] == if l < m {
         procs::adopted_zombie(zombies[l], pid)
     } else {
-        Zombie { pid, ppid, code, pgid }
+        Zombie { pid, ppid, status, pgid }
     } by {}
     assert(rp[k].pid == p.pid && rp[k].memory == p.memory && rp[k].fds == p.fds);
     // Open files: the exiting process's references are gone.
@@ -6576,7 +7330,7 @@ proof fn lemma_table_exit(
     files: Files,
     fs: Fs,
     kernel: ISet<u64>,
-    code: u8,
+    status: u16,
     pgid: u32,
     k: int,
     files1: Files,
@@ -6605,7 +7359,7 @@ proof fn lemma_table_exit(
         procs[k].memory.fits(fb),
         ({
             let rp = procs::adopt_procs(procs, pid);
-            let zs = procs::adopt_zombies(zombies, pid).push(Zombie { pid, ppid, code, pgid });
+            let zs = procs::adopt_zombies(zombies, pid).push(Zombie { pid, ppid, status, pgid });
             table_ok(
                 rp[k].pid,
                 rp[k].ppid,
@@ -6631,7 +7385,7 @@ proof fn lemma_table_exit(
         files,
         fs,
         kernel,
-        code,
+        status,
         pgid,
         k,
         files1,
@@ -6649,7 +7403,7 @@ proof fn lemma_table_exit(
         files,
         fs,
         kernel,
-        code,
+        status,
         pgid,
         k,
         files1,
@@ -6667,7 +7421,7 @@ proof fn lemma_table_exit(
         files,
         fs,
         kernel,
-        code,
+        status,
         pgid,
         k,
         files1,
@@ -6685,7 +7439,7 @@ proof fn lemma_table_exit(
         files,
         fs,
         kernel,
-        code,
+        status,
         pgid,
         k,
         files1,
@@ -6789,6 +7543,8 @@ fn fork(state: &mut KernelState, args: [u64; 6]) -> (actions: Vec<Action>)
                 cwd: state.cwd,
                 sigactions: state.sigactions,
                 job: Job { execed: false, ..state.job },
+                // As Linux's fork leaves the child none pending.
+                signals: 0,
             };
             let ghost kid = child;
             state.procs.push(child);
@@ -6857,11 +7613,11 @@ fn collect(state: &mut KernelState, j: usize, status: u64, rusage: u64) -> (acti
     if status != 0 {
         state.pending = Pending::WaitStatus { pid: z.pid, rusage };
         let mut bytes = Vec::new();
+        bytes.push((z.status & 0xff) as u8);
+        bytes.push((z.status >> 8u16) as u8);
         bytes.push(0u8);
-        bytes.push(z.code);
         bytes.push(0u8);
-        bytes.push(0u8);
-        assert(bytes@ =~= exit_status(z.code));
+        assert(bytes@ =~= exit_status(z.status));
         actions.push(Action::CopyToUser { address: status, bytes });
     } else if rusage != 0 {
         state.pending = Pending::WaitUsage { pid: z.pid };
@@ -6896,30 +7652,34 @@ fn resume(state: &mut KernelState, wait: Option<WaitFor>) -> (actions: Vec<Actio
     }
 }
 
-/// Blocks the running process in `wait4` on `w`, and runs the first process
-/// that may run; with none, halts.
-fn block(state: &mut KernelState, w: Option<WaitFor>) -> (actions: Vec<Action>)
+/// Whether `b` is `a` once process `k`, which is not running, runs in place
+/// of the running process, which waits on `w`, last among the others.
+pub open spec fn switched(a: KernelState, b: KernelState, k: int, w: Option<WaitFor>) -> bool {
+    let o = b.procs().last();
+    &&& runs(b, a.procs()[k])
+    &&& b.procs().len() == a.procs().len() && b.procs().drop_last() == a.procs().remove(k)
+    &&& o.pid == a.pid() && o.ppid == a.ppid() && o.wait == w
+    &&& (o.uid, o.euid, o.gid, o.egid) == a.ids() && o.blocked == a.blocked()
+    &&& o.memory == a.memory() && o.cwd == a.cwd() && o.sigactions@ == a.sigactions()
+    &&& o.job == a.job() && o.signals == a.signals()
+    &&& forall|d: int| 0 <= d < MAX_FDS ==> #[trigger] o.fds.fd(d) == a.files().fd(d)
+    &&& b.zombies() == a.zombies() && b.next_pid() == a.next_pid() && b.ctty() == a.ctty()
+    &&& b.pending() == Pending::Nothing && b.ticks() == 0
+}
+
+/// Runs process `k` in place of the running process, which waits on `w`,
+/// as [`switched`] says; returns process `k`'s ID, and what it waits on.
+fn switch_to(state: &mut KernelState, k: usize, w: Option<WaitFor>) -> (r: (u32, Option<WaitFor>))
     requires
         old(state).wf(),
+        k < old(state).procs().len(),
     ensures
         final(state).wf(),
         same_fs(*old(state), *final(state)),
         final(state).tty() == old(state).tty(),
-        block_spec(*old(state), *final(state), w, actions@),
-        !(forall|k: int|
-            0 <= k < old(state).procs().len() ==> !procs::runnable(
-                #[trigger] old(state).procs()[k],
-                old(state).zombies(),
-            )) ==> final(state).ticks() == 0,
+        switched(*old(state), *final(state), k as int, w),
+        r.0 == old(state).procs()[k as int].pid && r.1 == old(state).procs()[k as int].wait,
 {
-    let k = match procs::first_runnable(state.procs.as_slice(), state.zombies.as_slice()) {
-        Some(k) => k,
-        None => {
-            let mut actions = Vec::new();
-            actions.push(Action::Halt);
-            return actions;
-        },
-    };
     let ghost a = *state;
     proof {
         lemma_table_stored(
@@ -6937,8 +7697,22 @@ fn block(state: &mut KernelState, w: Option<WaitFor>) -> (actions: Vec<Action>)
         );
     }
     let ghost p = a.procs@[k as int];
-    let Proc { pid, ppid, wait, uid, euid, gid, egid, blocked, memory, fds, cwd, sigactions, job } =
-        state.procs.remove(k);
+    let Proc {
+        pid,
+        ppid,
+        wait,
+        uid,
+        euid,
+        gid,
+        egid,
+        blocked,
+        memory,
+        fds,
+        cwd,
+        sigactions,
+        job,
+        signals,
+    } = state.procs.remove(k);
     let mut m = memory;
     core::mem::swap(&mut state.memory, &mut m);
     let out_fds = state.files.switch(fds);
@@ -6956,6 +7730,7 @@ fn block(state: &mut KernelState, w: Option<WaitFor>) -> (actions: Vec<Action>)
         cwd: state.cwd,
         sigactions: state.sigactions,
         job: state.job,
+        signals: state.signals,
     };
     let ghost o = out;
     state.procs.push(out);
@@ -6969,6 +7744,7 @@ fn block(state: &mut KernelState, w: Option<WaitFor>) -> (actions: Vec<Action>)
     state.cwd = cwd;
     state.sigactions = sigactions;
     state.job = job;
+    state.signals = signals;
     state.ticks = 0;
     state.pending = Pending::Nothing;
     state.segments = Vec::new();
@@ -6994,6 +7770,36 @@ fn block(state: &mut KernelState, w: Option<WaitFor>) -> (actions: Vec<Action>)
             == a.files.file(i) by {}
         assert(file::files_ok(state.fs, state.files));
     }
+    (pid, wait)
+}
+
+/// Blocks the running process in `wait4` on `w`, and runs the first process
+/// that may run; with none, halts.
+fn block(state: &mut KernelState, w: Option<WaitFor>) -> (actions: Vec<Action>)
+    requires
+        old(state).wf(),
+    ensures
+        final(state).wf(),
+        same_fs(*old(state), *final(state)),
+        final(state).tty() == old(state).tty(),
+        block_spec(*old(state), *final(state), w, actions@),
+        !(forall|k: int|
+            0 <= k < old(state).procs().len() ==> !procs::runnable(
+                #[trigger] old(state).procs()[k],
+                old(state).zombies(),
+            )) ==> final(state).ticks() == 0,
+{
+    let k = match procs::first_runnable(state.procs.as_slice(), state.zombies.as_slice()) {
+        Some(k) => k,
+        None => {
+            let mut actions = Vec::new();
+            actions.push(Action::Halt);
+            return actions;
+        },
+    };
+    let ghost a = *state;
+    let ghost p = a.procs@[k as int];
+    let (pid, wait) = switch_to(state, k, w);
     let mut actions = Vec::new();
     actions.push(Action::Switch { pid, save: true });
     let ghost mid = *state;
@@ -7052,34 +7858,166 @@ fn wait4(state: &mut KernelState, args: [u64; 6]) -> (actions: Vec<Action>)
     block(state, Some(WaitFor { want, status, rusage }))
 }
 
-/// Ends the running process, which is not init, with `code`: it becomes a
-/// zombie, its children go to init, and the first process that may run
-/// runs; with none, halts.
-fn exit_process(state: &mut KernelState, code: u8) -> (actions: Vec<Action>)
+/// Whether `b` is `a` once its running process, which is not init, ends
+/// with `status`, and process `k` runs in its place: the running process
+/// becomes a zombie, its children go to init, its memory and descriptors
+/// go, and the console no longer controls its session if it led it.
+pub open spec fn retired(a: KernelState, b: KernelState, k: int, status: u16) -> bool {
+    let zs = procs::adopt_zombies(a.zombies(), a.pid()).push(
+        Zombie { pid: a.pid(), ppid: a.ppid(), status, pgid: a.job().pgid },
+    );
+    let rp = procs::adopt_procs(a.procs(), a.pid());
+    &&& runs(b, rp[k]) && b.procs() == rp.remove(k) && b.zombies() == zs
+    &&& b.next_pid() == a.next_pid() && b.ctty() == released(a)
+    &&& b.pending() == Pending::Nothing && b.ticks() == 0
+}
+
+/// Whether `b` is `a` once process `k`, which is not running, ends with
+/// `status`: it becomes a zombie, its children go to init, the running
+/// process among them, its memory and descriptors go, and the console no
+/// longer controls its session if it led it; the running process goes on.
+pub open spec fn reaped(a: KernelState, b: KernelState, k: int, status: u16) -> bool {
+    let p = a.procs()[k];
+    &&& b.procs() == procs::adopt_procs(a.procs().remove(k), p.pid)
+    &&& b.zombies() == procs::adopt_zombies(a.zombies(), p.pid).push(
+        Zombie { pid: p.pid, ppid: p.ppid, status, pgid: p.job.pgid },
+    )
+    &&& b.ppid() == if a.ppid() == p.pid {
+        INIT
+    } else {
+        a.ppid()
+    }
+    &&& b.ctty() == if a.ctty() matches Some(c) && c.sid == p.pid && p.job.sid == p.pid {
+        None
+    } else {
+        a.ctty()
+    }
+    &&& b.pid() == a.pid() && b.ids() == a.ids() && b.blocked() == a.blocked()
+    &&& b.memory() == a.memory() && b.cwd() == a.cwd() && b.sigactions() == a.sigactions()
+    &&& b.job() == a.job() && b.signals() == a.signals() && b.next_pid() == a.next_pid()
+    &&& b.pending() == a.pending() && b.ticks() == a.ticks()
+    &&& forall|d: int| 0 <= d < MAX_FDS ==> #[trigger] b.files().fd(d) == a.files().fd(d)
+}
+
+/// The signal that ends process `p` once its pending signals are
+/// delivered, if one does.
+pub open spec fn fatal_of(p: Proc) -> Option<u64> {
+    delivery(p.signals, p.blocked, p.sigactions@, p.pid == INIT, 1).1
+}
+
+/// What ending, from process `k` on, each process of `procs` that a
+/// signal ends leaves: the processes, the zombies, the running process's
+/// parent, the console's session, and the IDs of those ended, after
+/// `done`; each ends as [`reaped`] says.
+pub open spec fn reap_from(
+    procs: Seq<Proc>,
+    zombies: Seq<Zombie>,
+    ppid: u32,
+    ctty: Option<Ctty>,
+    k: int,
+    done: Seq<u32>,
+) -> (Seq<Proc>, Seq<Zombie>, u32, Option<Ctty>, Seq<u32>)
+    decreases procs.len() - k,
+{
+    if k < 0 || k >= procs.len() {
+        (procs, zombies, ppid, ctty, done)
+    } else {
+        let p = procs[k];
+        match fatal_of(p) {
+            None => reap_from(procs, zombies, ppid, ctty, k + 1, done),
+            Some(s) => reap_from(
+                procs::adopt_procs(procs.remove(k), p.pid),
+                procs::adopt_zombies(zombies, p.pid).push(
+                    Zombie { pid: p.pid, ppid: p.ppid, status: s as u16, pgid: p.job.pgid },
+                ),
+                if ppid == p.pid {
+                    INIT
+                } else {
+                    ppid
+                },
+                if ctty matches Some(c) && c.sid == p.pid && p.job.sid == p.pid {
+                    None
+                } else {
+                    ctty
+                },
+                k,
+                done.push(p.pid),
+            ),
+        }
+    }
+}
+
+/// Init is never ended by a signal.
+proof fn lemma_delivery_init(signals: u64, blocked: u64, actions: Seq<SigAction>, from: u64)
+    ensures
+        delivery(signals, blocked, actions, true, from).1 is None,
+    decreases 65 - from as int,
+{
+    if from != 0 && from <= NSIG {
+        if signals & !blocked & sig_bit(from) == 0 {
+            lemma_delivery_init(signals, blocked, actions, (from + 1) as u64);
+        } else {
+            let h = actions[from - 1].handler;
+            if h == SIG_IGN || h == SIG_DFL.handler {
+                lemma_delivery_init(signals & !sig_bit(from), blocked, actions, (from + 1) as u64);
+            } else {
+                lemma_delivery_init(signals, blocked, actions, (from + 1) as u64);
+            }
+        }
+    }
+}
+
+/// Ends process `k`, which is not running, with `status`, as [`reaped`]
+/// says.
+fn reap(state: &mut KernelState, k: usize, status: u16)
     requires
         old(state).wf(),
-        old(state).pid() != INIT,
+        k < old(state).procs().len(),
+        old(state).procs()[k as int].pid != INIT,
+        old(state).pending() == Pending::Nothing,
     ensures
         final(state).wf(),
         same_fs(*old(state), *final(state)),
         final(state).tty() == old(state).tty(),
-        exit_spec(*old(state), *final(state), code, actions@),
+        reaped(*old(state), *final(state), k as int, status),
 {
-    let mut zs = procs::adopt_zombies_of(state.zombies.as_slice(), state.pid);
-    zs.push(Zombie { pid: state.pid, ppid: state.ppid, code, pgid: state.job.pgid });
-    let k = match procs::first_runnable(state.procs.as_slice(), zs.as_slice()) {
-        Some(k) => k,
-        None => {
-            let mut actions = Vec::new();
-            actions.push(Action::Halt);
-            proof {
-                assert(actions@ =~= seq![Action::Halt]);
-                assert(zs@ =~= procs::adopt_zombies(state.zombies@, state.pid).push(
-                    Zombie { pid: state.pid, ppid: state.ppid, code, pgid: state.job.pgid },
-                ));
-            }
-            return actions;
-        },
+    let ghost a = *state;
+    let ticks = state.ticks;
+    let _ = switch_to(state, k, None);
+    let ghost m = *state;
+    let j = state.procs.len() - 1;
+    let _ = retire(state, j, status);
+    state.ticks = ticks;
+    proof {
+        let p = a.procs()[k as int];
+        let o = m.procs().last();
+        let s1 = a.procs().remove(k as int);
+        assert(m.procs() =~= s1.push(o));
+        let rp = procs::adopt_procs(m.procs(), p.pid);
+        assert(rp =~= procs::adopt_procs(s1, p.pid).push(procs::adopted(o, p.pid)));
+        assert(rp.remove(j as int) =~= procs::adopt_procs(s1, p.pid));
+        assert(m.pid() == p.pid && m.ppid() == p.ppid && m.job() == p.job);
+    }
+}
+
+/// Ends the running process with `status`, and runs process `k` in its
+/// place, as [`retired`] says; returns what process `k` waits on.
+fn retire(state: &mut KernelState, k: usize, status: u16) -> (w: Option<WaitFor>)
+    requires
+        old(state).wf(),
+        old(state).pid() != INIT,
+        k < old(state).procs().len(),
+    ensures
+        final(state).wf(),
+        same_fs(*old(state), *final(state)),
+        final(state).tty() == old(state).tty(),
+        retired(*old(state), *final(state), k as int, status),
+        w == old(state).procs()[k as int].wait,
+{
+    let zs = {
+        let mut zs = procs::adopt_zombies_of(state.zombies.as_slice(), state.pid);
+        zs.push(Zombie { pid: state.pid, ppid: state.ppid, status, pgid: state.job.pgid });
+        zs
     };
     let ghost a = *state;
     proof {
@@ -7123,8 +8061,22 @@ fn exit_process(state: &mut KernelState, code: u8) -> (actions: Vec<Action>)
     procs::adopt(&mut state.procs, state.pid);
     state.zombies = zs;
     let ghost rp = state.procs@;
-    let Proc { pid, ppid, wait, uid, euid, gid, egid, blocked, memory, fds, cwd, sigactions, job } =
-        state.procs.remove(k);
+    let Proc {
+        pid,
+        ppid,
+        wait,
+        uid,
+        euid,
+        gid,
+        egid,
+        blocked,
+        memory,
+        fds,
+        cwd,
+        sigactions,
+        job,
+        signals,
+    } = state.procs.remove(k);
     let mut m = memory;
     core::mem::swap(&mut state.memory, &mut m);
     let _ = state.files.switch(fds);
@@ -7140,6 +8092,7 @@ fn exit_process(state: &mut KernelState, code: u8) -> (actions: Vec<Action>)
     state.cwd = cwd;
     state.sigactions = sigactions;
     state.job = job;
+    state.signals = signals;
     state.ticks = 0;
     state.pending = Pending::Nothing;
     state.segments = Vec::new();
@@ -7155,7 +8108,7 @@ fn exit_process(state: &mut KernelState, code: u8) -> (actions: Vec<Action>)
             a.files,
             a.fs,
             a.kernel@,
-            code,
+            status,
             a.job.pgid,
             k as int,
             files1,
@@ -7167,9 +8120,48 @@ fn exit_process(state: &mut KernelState, code: u8) -> (actions: Vec<Action>)
             == files1.file(i) by {}
         assert(rp[k as int] == procs::adopted(a.procs@[k as int], a.pid));
         assert(wait == a.procs@[k as int].wait && pid == a.procs@[k as int].pid);
-        assert(procs::runnable(a.procs@[k as int], state.zombies@));
         assert(file::files_ok(state.fs, state.files));
     }
+    proof {
+        let rps = procs::adopt_procs(a.procs@, a.pid);
+        assert(rps == rp);
+        assert(runs(*state, rps[k as int]));
+    }
+    wait
+}
+
+/// Ends the running process, which is not init, with `status`: it becomes
+/// a zombie, its children go to init, and the first process that may run
+/// runs; with none, halts.
+fn exit_process(state: &mut KernelState, status: u16) -> (actions: Vec<Action>)
+    requires
+        old(state).wf(),
+        old(state).pid() != INIT,
+    ensures
+        final(state).wf(),
+        same_fs(*old(state), *final(state)),
+        final(state).tty() == old(state).tty(),
+        exit_spec(*old(state), *final(state), status, actions@),
+{
+    let mut zs = procs::adopt_zombies_of(state.zombies.as_slice(), state.pid);
+    zs.push(Zombie { pid: state.pid, ppid: state.ppid, status, pgid: state.job.pgid });
+    let k = match procs::first_runnable(state.procs.as_slice(), zs.as_slice()) {
+        Some(k) => k,
+        None => {
+            let mut actions = Vec::new();
+            actions.push(Action::Halt);
+            proof {
+                assert(actions@ =~= seq![Action::Halt]);
+                assert(zs@ =~= procs::adopt_zombies(state.zombies@, state.pid).push(
+                    Zombie { pid: state.pid, ppid: state.ppid, status, pgid: state.job.pgid },
+                ));
+            }
+            return actions;
+        },
+    };
+    let ghost a = *state;
+    let pid = state.procs[k].pid;
+    let wait = retire(state, k, status);
     let ghost mid = *state;
     let mut actions = Vec::new();
     actions.push(Action::Switch { pid, save: false });
@@ -7177,23 +8169,13 @@ fn exit_process(state: &mut KernelState, code: u8) -> (actions: Vec<Action>)
     let ghost r = rest@;
     actions.append(&mut rest);
     proof {
-        let zs = procs::adopt_zombies(a.zombies@, a.pid).push(
-            Zombie { pid: a.pid, ppid: a.ppid, code, pgid: a.job.pgid },
-        );
-        let rps = procs::adopt_procs(a.procs@, a.pid);
-        assert(actions@.drop_first() =~= r);
-        assert(mid.zombies@ == zs);
-        assert(rps == rp);
-        assert(procs::chosen(a.procs@, zs, k as int));
-        assert(runs(*state, rps[k as int]));
-        assert(state.procs@ == rps.remove(k as int));
-        assert(actions@[0] == Action::Switch { pid: rps[k as int].pid, save: false });
-        assert(resumed(zs, rps[k as int].pid, rps[k as int].wait, *state, actions@.drop_first()));
         let rpa = procs::adopt_procs(a.procs(), a.pid());
         let zsa = procs::adopt_zombies(a.zombies(), a.pid()).push(
-            Zombie { pid: a.pid(), ppid: a.ppid(), code, pgid: a.job().pgid },
+            Zombie { pid: a.pid(), ppid: a.ppid(), status, pgid: a.job().pgid },
         );
-        assert(rpa == rps && zsa == zs);
+        assert(zs@ == zsa);
+        assert(actions@.drop_first() =~= r);
+        assert(rpa[k as int] == procs::adopted(a.procs()[k as int], a.pid()));
         assert(procs::chosen(a.procs(), zsa, k as int));
         assert(!(forall|j: int|
             0 <= j < a.procs().len() ==> !procs::runnable(#[trigger] a.procs()[j], zsa)));
@@ -8854,6 +9836,7 @@ proof fn lemma_total_split(segments: Seq<(u64, u64)>, from: int, to: int)
 
 /// Once segment `next` of a `writev` that had written `done` bytes is
 /// written, making `written`, what is left fits as it did.
+#[verifier::spinoff_prover]
 proof fn lemma_writev_next(segments: Seq<(u64, u64)>, next: int, done: u64, written: u64)
     requires
         writev_ok(segments, next, done),
@@ -8919,6 +9902,7 @@ pub open spec fn segments_ok(segments: Seq<(u64, u64)>) -> bool {
 
 /// Appends the segment of `len` bytes at `base` to `segments`, unless it is
 /// empty.
+#[verifier::spinoff_prover]
 fn add_segment(segments: &mut Vec<(u64, u64)>, base: u64, len: u64)
     requires
         segments_ok(old(segments)@),
@@ -8951,6 +9935,9 @@ fn add_segment(segments: &mut Vec<(u64, u64)>, base: u64, len: u64)
         ) && segments@[k].1 > 0 by {
             if k < before.len() {
                 assert(segments@[k] == before[k]);
+                assert(user_range(before[k].0, before[k].1) && before[k].1 > 0);
+            } else {
+                assert(segments@[k] == (base, len));
             }
         }
         assert(segments_ok(segments@));
@@ -8961,6 +9948,7 @@ fn add_segment(segments: &mut Vec<(u64, u64)>, base: u64, len: u64)
 /// negative length is EINVAL; the first segment outside user space is
 /// EFAULT, and a later one ends the list; the total is cut to
 /// `MAX_RW_COUNT`; empty segments are skipped.
+#[verifier::spinoff_prover]
 fn start_writev(state: &mut KernelState, bytes: &[u8], count: u64) -> (actions: Vec<Action>)
     requires
         old(state).wf(),
@@ -10034,6 +11022,7 @@ fn open_done(state: &mut KernelState, dirfd: u64, flags: u64, bytes: &[u8]) -> (
 }
 
 /// Completes a `newfstatat` whose path was copied in as `bytes`.
+#[verifier::spinoff_prover]
 fn stat_done(state: &mut KernelState, dirfd: u64, flags: u64, buf: u64, bytes: &[u8]) -> (actions:
     Vec<Action>)
     requires
@@ -10369,10 +11358,12 @@ fn copied_in(state: &mut KernelState, bytes: &[u8]) -> (actions: Vec<Action>)
     ensures
         final(state).wf(),
         same_fs(*old(state), *final(state)),
-        !(old(state).pending() matches Pending::PathFor { call: PathCall::Chdir, .. })
-            ==> final(state).cwd() == old(state).cwd(),
-        !(old(state).pending() is OpenPath || old(state).pending() is ExecTable)
-            ==> final(state).files() == old(state).files(),
+        !((old(state).pending() matches Pending::PathFor { call: PathCall::Chdir, .. }) || old(
+            state,
+        ).pending() is SigmaskNew) ==> final(state).cwd() == old(state).cwd(),
+        !(old(state).pending() is OpenPath || old(state).pending() is ExecTable || old(
+            state,
+        ).pending() is SigmaskNew) ==> final(state).files() == old(state).files(),
         !(old(state).pending() is TermiosIn || old(state).pending() is WinsizeIn || old(
             state,
         ).pending() is Write || old(state).pending() is WritevData) ==> final(state).tty() == old(
@@ -10595,6 +11586,11 @@ fn copied_in(state: &mut KernelState, bytes: &[u8]) -> (actions: Vec<Action>)
             assert(new == sigaction_of(bytes@));
             assert(state.sigactions@ =~= before.update(sig - 1, sigaction_of(bytes@)));
         }
+        let h = new.handler;
+        if h == SIG_IGN || (h == SIG_DFL.handler && (sig == SIGCHLD || sig == SIGCONT || sig
+            == SIGURG || sig == SIGWINCH)) {
+            state.signals &= !(1u64 << (sig - 1));
+        }
         if oact != 0 {
             state.pending = Pending::Fill { size: SIGACTION_SIZE };
             actions.push(Action::CopyToUser { address: oact, bytes: sigaction_bytes_of(previous) });
@@ -10623,6 +11619,16 @@ fn copied_in(state: &mut KernelState, bytes: &[u8]) -> (actions: Vec<Action>)
         } else {
             actions.push(Action::Return(-EINVAL));
             return actions;
+        }
+        let (rest, fatal) = delivery_of(
+            state.signals,
+            state.blocked,
+            &state.sigactions,
+            state.pid == INIT,
+        );
+        state.signals = rest;
+        if let Some(s) = fatal {
+            return exit_process(state, s as u16);
         }
         if oset != 0 {
             state.pending = Pending::SigmaskOld;
@@ -13796,5 +14802,275 @@ mod tests {
                 Action::Return(child as i64)
             ]
         );
+    }
+
+    const SIGUSR1: u64 = 10;
+
+    #[test]
+    fn kill_sends_to_a_process_or_a_group_as_linux_does() {
+        let mut state = state();
+        let child = fork(&mut state);
+        let c = child as u64;
+        let call = |state: &mut KernelState, number, args: [u64; 3]| match syscall(
+            state,
+            number,
+            [args[0], args[1], args[2], 0, 0, 0],
+        )
+        .as_slice()
+        {
+            [Action::Return(r)] => *r,
+            other => panic!("{other:?}"),
+        };
+        let bit = 1u64 << (SIGUSR1 - 1);
+        // The child blocks SIGUSR1, which would end it: it stays pending.
+        state.procs[0].blocked = bit;
+        // No such process, the most negative `int`, a signal above 64.
+        assert_eq!(call(&mut state, SYS_KILL, [99, SIGUSR1, 0]), -ESRCH);
+        assert_eq!(
+            call(&mut state, SYS_KILL, [0x8000_0000, SIGUSR1, 0]),
+            -ESRCH
+        );
+        assert_eq!(call(&mut state, SYS_KILL, [c, 65, 0]), -EINVAL);
+        // Signal 0 only checks; a signal is pending once sent.
+        assert_eq!(call(&mut state, SYS_KILL, [c, 0, 0]), 0);
+        assert_eq!(state.procs[0].signals, 0);
+        assert_eq!(call(&mut state, SYS_KILL, [c, SIGUSR1, 0]), 0);
+        assert_eq!(state.procs[0].signals, bit);
+        // Init discards a signal with the default action, even SIGKILL, but
+        // not one it blocks; group 0 reaches both.
+        state.procs[0].signals = 0;
+        assert_eq!(call(&mut state, SYS_KILL, [1, SIGKILL, 0]), 0);
+        assert_eq!(state.signals, 0);
+        state.blocked = bit;
+        assert_eq!(call(&mut state, SYS_KILL, [0, SIGUSR1, 0]), 0);
+        assert_eq!((state.signals, state.procs[0].signals), (bit, bit));
+        // A signal the child ignores, or whose default action ignores it,
+        // is discarded, unless blocked.
+        state.procs[0].signals = 0;
+        state.procs[0].blocked = 0;
+        state.procs[0].sigactions[(SIGUSR1 - 1) as usize].handler = SIG_IGN;
+        assert_eq!(call(&mut state, SYS_KILL, [c, SIGUSR1, 0]), 0);
+        assert_eq!(call(&mut state, SYS_KILL, [c, SIGCHLD, 0]), 0);
+        assert_eq!(state.procs[0].signals, 0);
+        state.procs[0].blocked = bit;
+        assert_eq!(call(&mut state, SYS_KILL, [c, SIGUSR1, 0]), 0);
+        assert_eq!(state.procs[0].signals, bit);
+        // -1 reaches every process but init and the caller.
+        state.procs[0].signals = 0;
+        state.procs[0].sigactions[(SIGUSR1 - 1) as usize].handler = 0;
+        state.signals = 0;
+        assert_eq!(call(&mut state, SYS_KILL, [0xffff_ffff, SIGUSR1, 0]), 0);
+        assert_eq!((state.signals, state.procs[0].signals), (0, bit));
+        // A process of another user may not be signalled, but -1 still
+        // returns 0.
+        state.procs[0].signals = 0;
+        (state.uid, state.euid) = (1000, 1000);
+        assert_eq!(call(&mut state, SYS_KILL, [c, SIGUSR1, 0]), -EPERM);
+        assert_eq!(call(&mut state, SYS_KILL, [0xffff_ffff, SIGUSR1, 0]), 0);
+        assert_eq!(state.procs[0].signals, 0);
+        // tkill and tgkill: an ID not above 0, or a thread of another group.
+        (state.uid, state.euid) = (0, 0);
+        assert_eq!(call(&mut state, SYS_TKILL, [0, SIGUSR1, 0]), -EINVAL);
+        assert_eq!(call(&mut state, SYS_TGKILL, [1, 0, SIGUSR1]), -EINVAL);
+        assert_eq!(call(&mut state, SYS_TGKILL, [1, c, SIGUSR1]), -ESRCH);
+        assert_eq!(call(&mut state, SYS_TGKILL, [c, c, SIGUSR1]), 0);
+        assert_eq!(call(&mut state, SYS_TKILL, [c, SIGUSR1, 0]), 0);
+        assert_eq!(state.procs[0].signals, bit);
+    }
+
+    const SIGTERM: u64 = 15;
+
+    /// Forks a child, and runs it while its parent waits for it, writing
+    /// the status to 0x7f00; returns the child's ID.
+    fn run_child(state: &mut KernelState) -> u32 {
+        let child = fork(state);
+        assert_eq!(
+            syscall(state, SYS_WAIT4, [child as u64, 0x7f00, 0, 0, 0, 0]),
+            [Action::Switch {
+                pid: child,
+                save: true
+            }]
+        );
+        child
+    }
+
+    /// The actions of the parent, waiting with [`run_child`], collecting
+    /// its child with `status`.
+    fn collected(status: u16) -> [Action; 2] {
+        [
+            Action::Switch {
+                pid: 1,
+                save: false,
+            },
+            Action::CopyToUser {
+                address: 0x7f00,
+                bytes: vec![(status & 0xff) as u8, (status >> 8) as u8, 0, 0],
+            },
+        ]
+    }
+
+    #[test]
+    fn a_signal_with_the_default_action_ends_the_process() {
+        let mut state = state();
+        let child = run_child(&mut state) as u64;
+        // The parent collects the status: the signal.
+        assert_eq!(
+            syscall(&mut state, SYS_KILL, [child, SIGTERM, 0, 0, 0, 0]),
+            collected(SIGTERM as u16)
+        );
+        assert_eq!(state.pid, 1);
+        // SIGKILL too, and tkill.
+        let child = run_child(&mut state) as u64;
+        assert_eq!(
+            syscall(&mut state, SYS_TKILL, [child, SIGKILL, 0, 0, 0, 0]),
+            collected(SIGKILL as u16)
+        );
+    }
+
+    #[test]
+    fn a_blocked_signal_waits_until_it_is_unblocked() {
+        let mut state = state();
+        run_child(&mut state);
+        let term = 1u64 << (SIGTERM - 1);
+        let chld = 1u64 << (SIGCHLD - 1);
+        let stop = 1u64 << (SIGTSTP - 1);
+        state.blocked = term | chld | stop;
+        for sig in [SIGTERM, SIGCHLD, SIGTSTP] {
+            assert_eq!(
+                syscall(&mut state, SYS_KILL, [0, sig, 0, 0, 0, 0]),
+                [Action::Return(0)]
+            );
+        }
+        assert_eq!(state.signals, term | chld | stop);
+        // Unblocking SIGCHLD and SIGTSTP: the first, ignored by default,
+        // goes; the second stays, as no process stops yet.
+        let unblock = |state: &mut KernelState, set: u64| {
+            assert_eq!(
+                syscall(state, SYS_RT_SIGPROCMASK, [SIG_UNBLOCK, 0x1000, 0, 8, 0, 0]),
+                [Action::CopyFromUser {
+                    address: 0x1000,
+                    len: 8,
+                    to: Sink::Kernel
+                }]
+            );
+            step(
+                state,
+                Event::CopiedIn {
+                    bytes: set.to_le_bytes().to_vec(),
+                },
+            )
+        };
+        assert_eq!(unblock(&mut state, chld | stop), [Action::Return(0)]);
+        assert_eq!(state.signals, term | stop);
+        // Unblocking SIGTERM ends the process.
+        assert_eq!(unblock(&mut state, term), collected(SIGTERM as u16));
+    }
+
+    #[test]
+    fn init_survives_a_signal_with_the_default_action() {
+        let mut state = state();
+        let term = 1u64 << (SIGTERM - 1);
+        state.blocked = term;
+        assert_eq!(
+            syscall(&mut state, SYS_KILL, [1, SIGTERM, 0, 0, 0, 0]),
+            [Action::Return(0)]
+        );
+        assert_eq!(state.signals, term);
+        state.blocked = 0;
+        assert_eq!(
+            syscall(&mut state, SYS_KILL, [1, 0, 0, 0, 0, 0]),
+            [Action::Return(0)]
+        );
+        assert_eq!((state.pid, state.signals), (1, 0));
+    }
+
+    #[test]
+    fn a_signal_ends_a_process_that_is_not_running() {
+        let mut state = state();
+        let child = fork(&mut state);
+        // It ends at once: the HAL forgets it, and its parent collects it.
+        assert_eq!(
+            syscall(&mut state, SYS_KILL, [child as u64, SIGTERM, 0, 0, 0, 0]),
+            [Action::Reap(child), Action::Return(0)]
+        );
+        assert!(state.procs.is_empty());
+        assert_eq!(
+            syscall(
+                &mut state,
+                SYS_WAIT4,
+                [child as u64, 0x7f00, WNOHANG, 0, 0, 0]
+            ),
+            [Action::CopyToUser {
+                address: 0x7f00,
+                bytes: vec![SIGTERM as u8, 0, 0, 0]
+            }]
+        );
+        // -1 from init ends every other process, each in turn.
+        let (c1, c2) = (fork(&mut state), fork(&mut state));
+        assert_eq!(
+            syscall(&mut state, SYS_KILL, [0xffff_ffff, SIGKILL, 0, 0, 0, 0]),
+            [Action::Reap(c1), Action::Reap(c2), Action::Return(0)]
+        );
+        assert!(state.procs.is_empty());
+    }
+
+    #[test]
+    fn ending_a_parent_gives_its_children_to_init() {
+        let mut state = state();
+        // Init waits for A; A forks B and waits for it; B runs.
+        let a = run_child(&mut state);
+        let b = fork(&mut state);
+        assert_eq!(
+            syscall(&mut state, SYS_WAIT4, [b as u64, 0, 0, 0, 0, 0]),
+            [Action::Switch { pid: b, save: true }]
+        );
+        assert_eq!((state.pid, state.ppid), (b, a));
+        // B ends A, which init then may collect; B is init's now.
+        assert_eq!(
+            syscall(&mut state, SYS_KILL, [a as u64, SIGKILL, 0, 0, 0, 0]),
+            [Action::Reap(a), Action::Return(0)]
+        );
+        assert_eq!(state.ppid, 1);
+        assert_eq!(
+            state.zombies,
+            [Zombie {
+                pid: a,
+                ppid: 1,
+                status: SIGKILL as u16,
+                pgid: 0
+            }]
+        );
+        // When B exits, init runs and collects A.
+        assert_eq!(
+            syscall(&mut state, SYS_EXIT, [0; 6]),
+            collected(SIGKILL as u16)
+        );
+    }
+
+    #[test]
+    fn ignoring_a_signal_discards_it_while_pending() {
+        let mut state = state();
+        run_child(&mut state);
+        let term = 1u64 << (SIGTERM - 1);
+        let chld = 1u64 << (SIGCHLD - 1);
+        state.blocked = term | chld;
+        syscall(&mut state, SYS_KILL, [0, SIGTERM, 0, 0, 0, 0]);
+        syscall(&mut state, SYS_KILL, [0, SIGCHLD, 0, 0, 0, 0]);
+        assert_eq!(state.signals, term | chld);
+        // A handler keeps it pending; SIG_IGN discards it, blocked though
+        // it is; so does SIGCHLD's default action, which ignores it.
+        set_handler(&mut state, SIGTERM, 0x40_1234);
+        assert_eq!(state.signals, term | chld);
+        set_handler(&mut state, SIGTERM, SIG_IGN);
+        set_handler(&mut state, SIGCHLD, 0);
+        assert_eq!(state.signals, 0);
+        // Back to the default, then unblocked: nothing ends the process.
+        set_handler(&mut state, SIGTERM, 0);
+        state.blocked = 0;
+        assert_eq!(
+            syscall(&mut state, SYS_KILL, [0, 0, 0, 0, 0, 0]),
+            [Action::Return(0)]
+        );
+        assert_ne!(state.pid, 1);
     }
 }

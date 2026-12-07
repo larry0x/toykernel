@@ -122,6 +122,8 @@ pub struct Proc {
     pub cwd: usize,
     pub sigactions: SigActions,
     pub job: Job,
+    /// The pending signals: bit `n - 1` for signal `n`.
+    pub signals: u64,
 }
 
 /// A process that exited with status `code`, which its parent has not
@@ -130,7 +132,9 @@ pub struct Proc {
 pub struct Zombie {
     pub pid: u32,
     pub ppid: u32,
-    pub code: u8,
+    /// Its status for `wait4`: `code << 8` for an exit with `code`, or
+    /// the signal that ended it.
+    pub status: u16,
     /// Its process group, which a `wait4` may wait for.
     pub pgid: u32,
 }
@@ -224,7 +228,7 @@ pub open spec fn chosen(procs: Seq<Proc>, zombies: Seq<Zombie>, k: int) -> bool 
 /// Zombie `z`, given to init if its parent is `pid`.
 pub open spec fn adopted_zombie(z: Zombie, pid: u32) -> Zombie {
     if z.ppid == pid {
-        Zombie { pid: z.pid, ppid: INIT, code: z.code, pgid: z.pgid }
+        Zombie { pid: z.pid, ppid: INIT, status: z.status, pgid: z.pgid }
     } else {
         z
     }
@@ -247,6 +251,7 @@ pub open spec fn adopted(p: Proc, pid: u32) -> Proc {
             cwd: p.cwd,
             sigactions: p.sigactions,
             job: p.job,
+            signals: p.signals,
         }
     } else {
         p
@@ -649,7 +654,7 @@ pub(in crate::core) fn adopt_zombies_of(zombies: &[Zombie], pid: u32) -> (r: Vec
         let z = zombies[k];
         r.push(
             if z.ppid == pid {
-                Zombie { pid: z.pid, ppid: INIT, code: z.code, pgid: z.pgid }
+                Zombie { pid: z.pid, ppid: INIT, status: z.status, pgid: z.pgid }
             } else {
                 z
             },
@@ -696,6 +701,7 @@ pub(in crate::core) fn adopt(procs: &mut Vec<Proc>, pid: u32)
                 cwd: p.cwd,
                 sigactions: p.sigactions,
                 job: p.job,
+                signals: p.signals,
             };
             procs.insert(k, q);
         }
