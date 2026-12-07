@@ -111,8 +111,20 @@ pub struct Job {
     pub execed: bool,
 }
 
+/// How a process that is not running stopped: by signal `sig`; `waited`
+/// once a `wait4` with `WUNTRACED` reported it; with the signals sent to it
+/// since, but `SIGKILL` and `SIGCONT`, `held` until it continues, as
+/// Linux's `wants_signal` leaves them pending for a stopped process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stop {
+    pub sig: u64,
+    pub waited: bool,
+    pub held: u64,
+}
+
 /// A process that is not running: ready to run, or blocked in `wait4` if
-/// `wait` says so.
+/// `wait` says so, or stopped if `stopped` says so, which it never runs
+/// while.
 pub struct Proc {
     pub pid: u32,
     pub ppid: u32,
@@ -129,6 +141,7 @@ pub struct Proc {
     pub job: Job,
     /// The pending signals: bit `n - 1` for signal `n`.
     pub signals: u64,
+    pub stopped: Option<Stop>,
 }
 
 /// A process that exited with status `code`, which its parent has not
@@ -201,10 +214,11 @@ pub open spec fn proc_for(procs: Seq<Proc>, parent: u32, want: Want) -> bool {
         )
 }
 
-/// Whether process `p` may run: it is not blocked in `wait4`, or a child it
-/// waits for exited.
+/// Whether process `p` may run: it is not stopped, and not blocked in
+/// `wait4`, or a child it waits for exited, or a signal it catches
+/// interrupts the wait.
 pub open spec fn runnable(p: Proc, zombies: Seq<Zombie>) -> bool {
-    match p.wait {
+    p.stopped is None && match p.wait {
         None => true,
         Some(w) => zombie_for(zombies, p.pid, w.want) || caught(p),
     }
@@ -264,6 +278,7 @@ pub open spec fn adopted(p: Proc, pid: u32) -> Proc {
             sigactions: p.sigactions,
             job: p.job,
             signals: p.signals,
+            stopped: p.stopped,
         }
     } else {
         p
@@ -519,6 +534,58 @@ pub proof fn lemma_shared_bound(s: Seq<Proc>, i: int)
     }
 }
 
+/// Whether process `p` is a child of `parent` that `want` selects, stopped,
+/// which no `wait4` reported yet.
+pub open spec fn reportable(p: Proc, parent: u32, want: Want) -> bool {
+    &&& p.ppid == parent && selects(want, p.pid, p.job.pgid)
+    &&& p.stopped matches Some(st) && !st.waited
+}
+
+/// Whether some process of `procs` is [`reportable`].
+pub open spec fn stop_for(procs: Seq<Proc>, parent: u32, want: Want) -> bool {
+    exists|k: int| 0 <= k < procs.len() && #[trigger] reportable(procs[k], parent, want)
+}
+
+/// Whether process `k` of `procs` is the first [`reportable`] one.
+pub open spec fn first_stop(procs: Seq<Proc>, parent: u32, want: Want, k: int) -> bool {
+    &&& 0 <= k < procs.len()
+    &&& reportable(procs[k], parent, want)
+    &&& forall|i: int| 0 <= i < k ==> !reportable(#[trigger] procs[i], parent, want)
+}
+
+/// Process `p`, stopped, once a `wait4` reported it.
+pub open spec fn reported(p: Proc) -> Proc {
+    Proc { stopped: Some(Stop { waited: true, ..p.stopped.unwrap() }), ..p }
+}
+
+/// The first [`reportable`] process of `procs`.
+pub(in crate::core) fn find_stop(procs: &[Proc], parent: u32, want: Want) -> (r: Option<usize>)
+    ensures
+        match r {
+            Some(k) => first_stop(procs@, parent, want, k as int),
+            None => !stop_for(procs@, parent, want),
+        },
+{
+    let mut k = 0;
+    while k < procs.len()
+        invariant
+            k <= procs@.len(),
+            forall|j: int| 0 <= j < k ==> !reportable(#[trigger] procs@[j], parent, want),
+        decreases procs@.len() - k,
+    {
+        let p = &procs[k];
+        let unwaited = match p.stopped {
+            Some(st) => !st.waited,
+            None => false,
+        };
+        if p.ppid == parent && selects_of(want, p.pid, p.job.pgid) && unwaited {
+            return Some(k);
+        }
+        k += 1;
+    }
+    None
+}
+
 /// The first of `zombies` that is a child of `parent` and that `target`
 /// selects.
 pub(in crate::core) fn find_zombie(zombies: &[Zombie], parent: u32, want: Want) -> (r: Option<
@@ -595,7 +662,7 @@ pub(in crate::core) fn first_runnable(procs: &[Proc], zombies: &[Zombie]) -> (r:
         proof {
             reveal(caught);
         }
-        let ready = match procs[k].wait {
+        let ready = procs[k].stopped.is_none() && match procs[k].wait {
             None => true,
             Some(w) => find_zombie(zombies, procs[k].pid, w.want).is_some()
                 || super::kernel::next_caught_of(
@@ -723,6 +790,7 @@ pub(in crate::core) fn adopt(procs: &mut Vec<Proc>, pid: u32)
                 sigactions: p.sigactions,
                 job: p.job,
                 signals: p.signals,
+                stopped: p.stopped,
             };
             procs.insert(k, q);
         }

@@ -360,6 +360,12 @@ fn carry_out(mut actions: Vec<Action>, mut frame: Option<&mut arch::TrapFrame>) 
                 Action::Switch { pid, save } => {
                     let frame = frame.as_deref_mut().expect("only a syscall switches");
                     if save {
+                        // The value the syscall returns, as when a process
+                        // stops once its call returns, is part of the
+                        // context.
+                        if let Some(v) = value.take() {
+                            frame.x[0] = v;
+                        }
                         kernel
                             .contexts
                             .insert(kernel.pid, arch::save_context(frame));
