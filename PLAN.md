@@ -415,9 +415,13 @@ Prove that the MMU's four-level walk over the descriptors the HAL writes to the 
 
 ### Step 7g: the rest of job control
 
-- **Delivers:** `wait4`'s `WCONTINUED`; a blocked `wait4` with `WUNTRACED` woken by a child that stops; a stop signal that stops its process once unblocked.
-- **Proofs:** a child that stops wakes a parent waiting for it with `WUNTRACED`; a continued child is reported once to `WCONTINUED`.
-- **Boot test:** at the prompt, `sleep 100`, then Ctrl-Z, then `bg`, then `jobs`: the job shows as running.
+- **Delivers:**
+  - On its way back to user code, once any handler is set up, the running process stops by a stop signal that stops it, as Linux's `get_signal` does (`halt_spec`, `halt_if_stopped`, in `step`), the terminal's stop signals of an orphaned group discarded first: so a stop signal stops its process once unblocked, by `rt_sigprocmask` or `rt_sigreturn`, or once its action becomes the default, by `rt_sigaction` or `execve`; `rt_sigsuspend`, whose mask unblocks one, stops at once rather than wait, the mask it replaced restored and the call run again once it continues, as Linux's `ERESTARTNOHAND` with no handler (`lemma_delivery_subset`, `lemma_unstopped_subset`, and `lemma_settled_subset` keep the signals settled under the restored mask). The handler of the process that runs in its place then runs, before it returns to user code.
+  - A child that stops or continues wakes its parent blocked in `wait4`, as `do_notify_parent_cldstop` wakes it, whether it catches `SIGCHLD` or not (`WaitFor.woke`, `woke_wait`, in `notified`): its `wait4` runs again, to look at its children, as `do_wait` does. `rt_sigsuspend`'s wait, for no child, does not wake.
+  - A process `SIGCONT` continues remembers it continued until it stops again (`Proc.continued`, and the running process's, which switches carry); `wait4` with `WCONTINUED` reports it once, after zombies and stopped children, with status `0xffff`, as `wait_task_continued` does (`cont_report`, `procs::find_cont`).
+- **Proofs:** a stop signal that stops the running process stops it before it returns to user code; a child that stops wakes a parent waiting for it in `wait4`; a continued child is reported once to `WCONTINUED`.
+- **Boot test:** at the prompt, `sleep 100`, then Ctrl-Z, then `bg`, then `jobs`: the job shows as running; `kill %1` ends it. BusyBox's shell catches `SIGCHLD` and uses no `WCONTINUED`, so unit tests check what this step brings; the boot test guards `bg`, which step 7d2a's `SIGCONT` serves.
+- **Checks:** unit tests stop a job once `rt_sigprocmask` unblocks its pending `SIGTSTP`, its call returning first and its parent's handler running, and once `rt_sigsuspend`'s mask does, its call run again later, its mask restored; and discard it for a child of init, in an orphaned group; wake a parent that waits with `WUNTRACED`, catching no `SIGCHLD`, when its child stops itself, its `wait4` reporting it once run again; and report a continued child once to `WCONTINUED`, not without it, nor once stopped again. As controls, the stop hook doing nothing, `rt_sigsuspend`'s stop keeping the mask it set, a stop not waking the parent's `wait4`, or `SIGCONT` not marking the child continued makes Verus reject the code and a unit test fail; `SIGCONT` not continuing makes the boot test fail. `send_to` is proved in a separate solver instance.
 - **Manual check:** run `just kernel-run`. Type `sleep 100`, press Enter, press `Ctrl-Z`, type `bg`, press Enter, type `jobs`, press Enter, and check that the job runs.
 
 ### Step 8: target utilities, pipes, and differential testing
@@ -449,7 +453,7 @@ Where the kernel knowingly behaves otherwise than Linux, and no step above bring
   - Typed signals are lost while the running process writes a result to user memory, or waits on anything but the console, a sleep, `ppoll`, or `rt_sigsuspend`.
   - An interrupted sleep does not write the time left to `nanosleep`'s `rem`, and a stopped one starts over once it continues.
   - A read of the console woken by a line, with a caught signal pending, runs again after the handler, where Linux returns the line first.
-  - A process alone in `rt_sigsuspend` does not stop, its stop signal pending; a stop signal that arrives with a caught one, while the running process waits, stays pending after the handler's interruption.
+  - A process alone in `rt_sigsuspend` does not stop, its stop signal pending.
 - **Memory:** no `MAP_FIXED`; a shared anonymous mapping is private, so a forked child gets a copy; `mprotect` has no `PROT_GROWSDOWN` nor `PROT_GROWSUP`, which give `EINVAL`, and a failure changes no page, where Linux may have changed the first ones.
 - **Files:**
   - The file tree is read-only: opening a regular file to write gives `EROFS`, and `O_CREAT` on a missing file too; `/dev/null` opens only to read, opening it to write giving `ENXIO`; hard links in the initramfs are refused.
@@ -499,5 +503,5 @@ Where the kernel knowingly behaves otherwise than Linux, and no step above bring
 | 7d2c1: orphaned process groups | done |
 | 7e: waits that give way | done |
 | 7f: hang-ups | done |
-| 7g: the rest of job control | not started |
+| 7g: the rest of job control | done |
 | 8: target utilities and differential testing | not started |

@@ -83,10 +83,10 @@ pub enum On {
     Poll { fds: u64, nfds: u64, end: Option<u64>, ready: bool, expired: bool },
 }
 
-/// Whether input or the time woke a wait on `on`.
-pub open spec fn woken(on: On) -> bool {
+/// Whether input or the time woke a wait on `on`, or, for children, `woke`.
+pub open spec fn woken(on: On, woke: bool) -> bool {
     match on {
-        On::Children => false,
+        On::Children => woke,
         On::Console { ready, .. } => ready,
         On::Sleep { expired, .. } => expired,
         On::Poll { ready, expired, .. } => ready || expired,
@@ -94,12 +94,12 @@ pub open spec fn woken(on: On) -> bool {
 }
 
 /// [`woken`], computed.
-pub(in crate::core) fn woken_of(on: On) -> (r: bool)
+pub(in crate::core) fn woken_of(on: On, woke: bool) -> (r: bool)
     ensures
-        r == woken(on),
+        r == woken(on, woke),
 {
     match on {
-        On::Children => false,
+        On::Children => woke,
         On::Console { ready, .. } => ready,
         On::Sleep { expired, .. } => expired,
         On::Poll { ready, expired, .. } => ready || expired,
@@ -187,6 +187,9 @@ pub struct WaitFor {
     pub restart: bool,
     pub saved: Option<u64>,
     pub on: On,
+    /// For children: a child stopped or continued, which Linux wakes the
+    /// waiting parent for, to look at its children again.
+    pub woke: bool,
 }
 
 /// A signal's action, as `rt_sigaction` reads and writes it: the handler,
@@ -249,6 +252,9 @@ pub struct Proc {
     /// The pending signals: bit `n - 1` for signal `n`.
     pub signals: u64,
     pub stopped: Option<Stop>,
+    /// Whether it continued since it last stopped, which a `wait4` with
+    /// `WCONTINUED` reports once.
+    pub continued: bool,
 }
 
 /// A process that exited with status `code`, which its parent has not
@@ -327,7 +333,7 @@ pub open spec fn proc_for(procs: Seq<Proc>, parent: u32, want: Want) -> bool {
 pub open spec fn runnable(p: Proc, zombies: Seq<Zombie>) -> bool {
     p.stopped is None && match p.wait {
         None => true,
-        Some(w) => (w.on is Children && zombie_for(zombies, p.pid, w.want)) || woken(w.on)
+        Some(w) => (w.on is Children && zombie_for(zombies, p.pid, w.want)) || woken(w.on, w.woke)
             || caught(p),
     }
 }
@@ -445,6 +451,7 @@ pub open spec fn adopted(p: Proc, pid: u32) -> Proc {
             job: p.job,
             signals: p.signals,
             stopped: p.stopped,
+            continued: p.continued,
         }
     } else {
         p
@@ -719,6 +726,48 @@ pub open spec fn first_stop(procs: Seq<Proc>, parent: u32, want: Want, k: int) -
     &&& forall|i: int| 0 <= i < k ==> !reportable(#[trigger] procs[i], parent, want)
 }
 
+/// Whether process `p` is a child of `parent` that `want` selects, which
+/// continued since it last stopped, and no `wait4` reported yet.
+pub open spec fn cont_reportable(p: Proc, parent: u32, want: Want) -> bool {
+    p.ppid == parent && selects(want, p.pid, p.job.pgid) && p.continued
+}
+
+/// Whether some process of `procs` is [`cont_reportable`].
+pub open spec fn cont_for(procs: Seq<Proc>, parent: u32, want: Want) -> bool {
+    exists|k: int| 0 <= k < procs.len() && #[trigger] cont_reportable(procs[k], parent, want)
+}
+
+/// Whether process `k` of `procs` is the first [`cont_reportable`] one.
+pub open spec fn first_cont(procs: Seq<Proc>, parent: u32, want: Want, k: int) -> bool {
+    &&& 0 <= k < procs.len()
+    &&& cont_reportable(procs[k], parent, want)
+    &&& forall|i: int| 0 <= i < k ==> !cont_reportable(#[trigger] procs[i], parent, want)
+}
+
+/// The first [`cont_reportable`] process of `procs`.
+pub(in crate::core) fn find_cont(procs: &[Proc], parent: u32, want: Want) -> (r: Option<usize>)
+    ensures
+        match r {
+            Some(k) => first_cont(procs@, parent, want, k as int),
+            None => !cont_for(procs@, parent, want),
+        },
+{
+    let mut k = 0;
+    while k < procs.len()
+        invariant
+            k <= procs@.len(),
+            forall|j: int| 0 <= j < k ==> !cont_reportable(#[trigger] procs@[j], parent, want),
+        decreases procs@.len() - k,
+    {
+        let p = &procs[k];
+        if p.ppid == parent && selects_of(want, p.pid, p.job.pgid) && p.continued {
+            return Some(k);
+        }
+        k += 1;
+    }
+    None
+}
+
 /// Process `p`, stopped, once a `wait4` reported it.
 pub open spec fn reported(p: Proc) -> Proc {
     Proc { stopped: Some(Stop { waited: true, ..p.stopped.unwrap() }), ..p }
@@ -834,7 +883,7 @@ pub(in crate::core) fn first_runnable(procs: &[Proc], zombies: &[Zombie]) -> (r:
                 zombies,
                 procs[k].pid,
                 w.want,
-            ).is_some()) || woken_of(w.on) || super::kernel::next_caught_of(
+            ).is_some()) || woken_of(w.on, w.woke) || super::kernel::next_caught_of(
                 procs[k].signals,
                 procs[k].blocked,
                 &procs[k].sigactions,
@@ -960,6 +1009,7 @@ pub(in crate::core) fn adopt(procs: &mut Vec<Proc>, pid: u32)
                 job: p.job,
                 signals: p.signals,
                 stopped: p.stopped,
+                continued: p.continued,
             };
             procs.insert(k, q);
         }
