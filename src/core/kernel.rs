@@ -162,6 +162,9 @@ pub const SA_SIGINFO: u64 = 4;
 
 pub const SA_NODEFER: u64 = 0x4000_0000;
 
+/// `sigaction`'s flag to restart a call the signal interrupts.
+pub const SA_RESTART: u64 = 0x1000_0000;
+
 pub const SA_RESETHAND: u64 = 0x8000_0000;
 
 /// The bytes of the signal frame the HAL writes on the user stack: Linux's
@@ -182,6 +185,8 @@ pub const SYS_GETSID: u64 = 156;
 pub const SYS_SETSID: u64 = 157;
 
 pub const ESRCH: i64 = 3;
+
+pub const EINTR: i64 = 4;
 
 pub const SYS_GETTID: u64 = 178;
 
@@ -417,6 +422,9 @@ pub enum Action {
     /// stack pointer at the frame, and `restorer` in x30; report how many
     /// bytes of the frame were written with [`Event::Copied`].
     Deliver { sig: u64, handler: u64, restorer: u64, mask: u64, info: bool },
+    /// Run the syscall again: move the program counter back to it; x0 holds
+    /// its first argument still.
+    Restart,
     /// Return from a handler: restore every register, and the
     /// floating-point ones, from the signal frame at the stack pointer;
     /// report the mask it saved with [`Event::CopiedIn`], or no bytes if
@@ -1547,14 +1555,27 @@ pub open spec fn resumed(
 ) -> bool {
     match wait {
         None => actions.len() == 0 && b.pending() == Pending::Nothing && b.zombies() == zs,
-        Some(w) => exists|j: int| #[trigger]
-            procs::first_zombie(zs, pid, w.want, j) && b.zombies() == zs.remove(j) && collected(
-                zs[j],
-                w.status,
-                w.rusage,
-                b.pending(),
-                actions,
-            ),
+        Some(w) => if procs::zombie_for(zs, pid, w.want) {
+            exists|j: int| #[trigger]
+                procs::first_zombie(zs, pid, w.want, j) && b.zombies() == zs.remove(j) && collected(
+                    zs[j],
+                    w.status,
+                    w.rusage,
+                    b.pending(),
+                    actions,
+                )
+        } else {
+            // A caught signal interrupted the wait, as Linux's
+            // ERESTARTSYS: the call runs again once the handler returns if
+            // its action has SA_RESTART, or returns EINTR.
+            let s = next_caught(b.signals(), b.blocked(), b.sigactions(), 1).unwrap();
+            &&& b.zombies() == zs && b.pending() == Pending::Nothing
+            &&& actions == if b.sigactions()[s - 1].flags & SA_RESTART != 0 {
+                seq![Action::Restart]
+            } else {
+                seq![Action::Return((-EINTR) as i64)]
+            }
+        },
     }
 }
 
@@ -1562,6 +1583,7 @@ pub open spec fn resumed(
 /// with the low byte of `code`; its children, zombies too, go to init; and
 /// the first process that may run runs, collecting a zombie if it was
 /// blocked in `wait4`.
+#[verifier::opaque]
 pub open spec fn exit_spec(
     a: KernelState,
     b: KernelState,
@@ -1574,13 +1596,14 @@ pub open spec fn exit_spec(
         let zs = procs::adopt_zombies(a.zombies(), a.pid()).push(
             Zombie { pid: a.pid(), ppid: a.ppid(), status, pgid: a.job().pgid },
         );
-        let rp = notify(procs::adopt_procs(a.procs(), a.pid()), a.ppid());
-        if forall|k: int|
-            0 <= k < a.procs().len() ==> !procs::runnable(#[trigger] a.procs()[k], zs) {
-            actions == seq![Action::Halt] && b == a
+        // Its parent gets SIGCHLD, which may let it run.
+        let np = notify(a.procs(), a.ppid());
+        let rp = procs::adopt_procs(np, a.pid());
+        if forall|k: int| 0 <= k < np.len() ==> !procs::runnable(#[trigger] np[k], zs) {
+            actions == seq![Action::Halt] && b.procs() == np && b.pid() == a.pid()
         } else {
             exists|k: int| #[trigger]
-                procs::chosen(a.procs(), zs, k) && runs(b, rp[k]) && b.procs() == rp.remove(k)
+                procs::chosen(np, zs, k) && runs(b, rp[k]) && b.procs() == rp.remove(k)
                     && b.next_pid() == a.next_pid() && b.ctty() == released(a) && actions.len() >= 1
                     && actions[0] == Action::Switch { pid: rp[k].pid, save: false } && resumed(
                     zs,
@@ -1596,6 +1619,7 @@ pub open spec fn exit_spec(
 /// `wait4(pid, status, options, rusage)`: collects the first zombie child
 /// `pid` selects; `ECHILD` with no such child; 0 with `WNOHANG`; otherwise
 /// the process blocks, and the first process that may run runs.
+#[verifier::opaque]
 pub open spec fn wait4_spec(
     a: KernelState,
     b: KernelState,
@@ -4791,7 +4815,8 @@ pub fn step(state: &mut KernelState, event: Event) -> (actions: Vec<Action>)
 }
 
 /// [`next_caught`] from signal 1, computed.
-fn next_caught_of(signals: u64, blocked: u64, actions: &SigActions) -> (r: Option<u64>)
+pub(in crate::core) fn next_caught_of(signals: u64, blocked: u64, actions: &SigActions) -> (r:
+    Option<u64>)
     ensures
         r == next_caught(signals, blocked, actions@, 1),
         r matches Some(s) ==> 1 <= s <= NSIG,
@@ -5054,6 +5079,9 @@ fn syscall(state: &mut KernelState, number: u64, args: [u64; 6]) -> (actions: Ve
         }
         if state.pid == INIT {
             actions.push(Action::Exit(code));
+            proof {
+                reveal(exit_spec);
+            }
         } else {
             return exit_process(state, status);
         }
@@ -8282,7 +8310,13 @@ fn resume(state: &mut KernelState, wait: Option<WaitFor>) -> (actions: Vec<Actio
     requires
         old(state).wf(),
         old(state).pending() == Pending::Nothing,
-        wait matches Some(w) ==> procs::zombie_for(old(state).zombies(), old(state).pid(), w.want),
+        wait matches Some(w) ==> procs::zombie_for(old(state).zombies(), old(state).pid(), w.want)
+            || next_caught(
+            old(state).signals(),
+            old(state).blocked(),
+            old(state).sigactions(),
+            1,
+        ) is Some,
     ensures
         final(state).wf(),
         same_fs(*old(state), *final(state)),
@@ -8294,7 +8328,17 @@ fn resume(state: &mut KernelState, wait: Option<WaitFor>) -> (actions: Vec<Actio
         None => Vec::new(),
         Some(w) => match procs::find_zombie(state.zombies.as_slice(), state.pid, w.want) {
             Some(j) => collect(state, j, w.status, w.rusage),
-            None => Vec::new(),
+            None => {
+                let mut actions = Vec::new();
+                if let Some(s) = next_caught_of(state.signals, state.blocked, &state.sigactions) {
+                    if state.sigactions[(s - 1) as usize].flags & SA_RESTART != 0 {
+                        actions.push(Action::Restart);
+                    } else {
+                        actions.push(Action::Return(-EINTR));
+                    }
+                }
+                actions
+            },
         },
     }
 }
@@ -8437,6 +8481,7 @@ fn block(state: &mut KernelState, w: Option<WaitFor>) -> (actions: Vec<Action>)
                 old(state).zombies(),
             )) ==> final(state).ticks() == 0,
 {
+    reveal(procs::caught);
     let k = match procs::first_runnable(state.procs.as_slice(), state.zombies.as_slice()) {
         Some(k) => k,
         None => {
@@ -8485,6 +8530,7 @@ fn wait4(state: &mut KernelState, args: [u64; 6]) -> (actions: Vec<Action>)
         final(state).tty() == old(state).tty(),
         wait4_spec(*old(state), *final(state), args, actions@),
 {
+    reveal(wait4_spec);
     let want = procs::want_of(args[0] as i32, state.job.pgid);
     let (status, options, rusage) = (args[1], args[2] & 0xffff_ffff, args[3]);
     let mut actions = Vec::new();
@@ -8548,19 +8594,6 @@ pub open spec fn told(a: KernelState, b: KernelState, ppid: u32) -> bool {
     &&& b.pending() == a.pending() && b.ticks() == a.ticks() && b.zombies() == a.zombies()
     &&& b.ctty() == a.ctty()
     &&& forall|d: int| 0 <= d < MAX_FDS ==> #[trigger] b.files().fd(d) == a.files().fd(d)
-}
-
-/// Whether `b` is `a` once its running process, which is not init, ends
-/// with `status`, and process `k` runs in its place, as [`torn_down`] says,
-/// and its parent gets `SIGCHLD`.
-pub open spec fn retired(a: KernelState, b: KernelState, k: int, status: u16) -> bool {
-    let zs = procs::adopt_zombies(a.zombies(), a.pid()).push(
-        Zombie { pid: a.pid(), ppid: a.ppid(), status, pgid: a.job().pgid },
-    );
-    let rp = notify(procs::adopt_procs(a.procs(), a.pid()), a.ppid());
-    &&& runs(b, rp[k]) && b.procs() == rp.remove(k) && b.zombies() == zs
-    &&& b.next_pid() == a.next_pid() && b.ctty() == released(a)
-    &&& b.pending() == Pending::Nothing && b.ticks() == 0
 }
 
 /// Sending SIGCHLD, which is ignored by default, keeps the signals settled.
@@ -8672,39 +8705,6 @@ fn notify_parent(state: &mut KernelState, ppid: u32)
     }
 }
 
-/// Ends the running process with `status`, and runs process `k` in its
-/// place, as [`retired`] says: its parent gets `SIGCHLD`; returns what
-/// process `k` waits on.
-fn retire(state: &mut KernelState, k: usize, status: u16) -> (w: Option<WaitFor>)
-    requires
-        old(state).wf(),
-        old(state).pid() != INIT,
-        k < old(state).procs().len(),
-    ensures
-        final(state).wf(),
-        same_fs(*old(state), *final(state)),
-        final(state).tty() == old(state).tty(),
-        retired(*old(state), *final(state), k as int, status),
-        w == old(state).procs()[k as int].wait,
-{
-    let ghost a = *state;
-    let ppid = state.ppid;
-    let w = teardown(state, k, status);
-    let ghost m = *state;
-    notify_parent(state, ppid);
-    proof {
-        let rp = procs::adopt_procs(a.procs(), a.pid());
-        let rp2 = notify(rp, a.ppid());
-        assert(rp2.remove(k as int) =~= notify(rp.remove(k as int), a.ppid()));
-        assert(rp2[k as int] == if rp[k as int].pid == a.ppid() {
-            notified(rp[k as int])
-        } else {
-            rp[k as int]
-        });
-    }
-    w
-}
-
 /// Whether `b` is `a` once its running process, which is not init, ends
 /// with `status`, and process `k` runs in its place: the running process
 /// becomes a zombie, its children go to init, its memory and descriptors
@@ -8725,7 +8725,7 @@ pub open spec fn torn_down(a: KernelState, b: KernelState, k: int, status: u16) 
 /// longer controls its session if it led it; the running process goes on.
 pub open spec fn reaped(a: KernelState, b: KernelState, k: int, status: u16) -> bool {
     let p = a.procs()[k];
-    &&& b.procs() == notify(procs::adopt_procs(a.procs().remove(k), p.pid), p.ppid)
+    &&& b.procs() == procs::adopt_procs(notify(a.procs(), p.ppid).remove(k), p.pid)
     &&& b.zombies() == procs::adopt_zombies(a.zombies(), p.pid).push(
         Zombie { pid: p.pid, ppid: p.ppid, status, pgid: p.job.pgid },
     )
@@ -8810,7 +8810,7 @@ pub open spec fn kill_from(
                     a,
                     target,
                     sig,
-                    notify(procs::adopt_procs(procs.remove(k), p.pid), p.ppid),
+                    procs::adopt_procs(notify(procs, p.ppid).remove(k), p.pid),
                     procs::adopt_zombies(zombies, p.pid).push(
                         Zombie { pid: p.pid, ppid: p.ppid, status: s as u16, pgid: p.job.pgid },
                     ),
@@ -8874,29 +8874,29 @@ fn reap(state: &mut KernelState, k: usize, status: u16)
 {
     let ghost a = *state;
     let ticks = state.ticks;
+    let ppid = state.procs[k].ppid;
+    proof {
+        reveal(parents_ok);
+        assert(a.procs()[k as int].ppid != a.procs()[k as int].pid);
+    }
+    notify_parent(state, ppid);
+    let ghost n = *state;
     let _ = switch_to(state, k, None);
     let ghost m = *state;
     let j = state.procs.len() - 1;
-    let _ = retire(state, j, status);
+    let _ = teardown(state, j, status);
     state.ticks = ticks;
     proof {
         let p = a.procs()[k as int];
+        assert(n.procs()[k as int] == p);
         let o = m.procs().last();
-        let s1 = a.procs().remove(k as int);
+        let s1 = n.procs().remove(k as int);
         assert(m.procs() =~= s1.push(o));
         let rp = procs::adopt_procs(m.procs(), p.pid);
         assert(rp =~= procs::adopt_procs(s1, p.pid).push(procs::adopted(o, p.pid)));
-        let rp2 = notify(rp, p.ppid);
-        assert(rp2 =~= notify(procs::adopt_procs(s1, p.pid), p.ppid).push(rp2[j as int]));
-        assert(rp2.remove(j as int) =~= notify(procs::adopt_procs(s1, p.pid), p.ppid));
+        assert(rp.remove(j as int) =~= procs::adopt_procs(s1, p.pid));
         assert(m.pid() == p.pid && m.ppid() == p.ppid && m.job() == p.job);
-        assert(o.pid == a.pid() && o.signals == a.signals() && o.blocked == a.blocked()
-            && o.sigactions@ == a.sigactions());
-        assert(rp2[j as int].signals == if a.pid() == p.ppid {
-            chld(a.signals(), a.blocked(), a.sigactions(), a.pid() == INIT)
-        } else {
-            a.signals()
-        });
+        assert(o.pid == n.pid() && o.signals == n.signals());
     }
 }
 
@@ -9044,6 +9044,15 @@ fn exit_process(state: &mut KernelState, status: u16) -> (actions: Vec<Action>)
         final(state).tty() == old(state).tty(),
         exit_spec(*old(state), *final(state), status, actions@),
 {
+    reveal(exit_spec);
+    reveal(procs::caught);
+    let ghost a = *state;
+    let ppid = state.ppid;
+    notify_parent(state, ppid);
+    let ghost n = *state;
+    proof {
+        reveal(parents_ok);
+    }
     let mut zs = procs::adopt_zombies_of(state.zombies.as_slice(), state.pid);
     zs.push(Zombie { pid: state.pid, ppid: state.ppid, status, pgid: state.job.pgid });
     let k = match procs::first_runnable(state.procs.as_slice(), zs.as_slice()) {
@@ -9053,37 +9062,37 @@ fn exit_process(state: &mut KernelState, status: u16) -> (actions: Vec<Action>)
             actions.push(Action::Halt);
             proof {
                 assert(actions@ =~= seq![Action::Halt]);
-                assert(zs@ =~= procs::adopt_zombies(state.zombies@, state.pid).push(
-                    Zombie { pid: state.pid, ppid: state.ppid, status, pgid: state.job.pgid },
+                assert(zs@ =~= procs::adopt_zombies(a.zombies@, a.pid).push(
+                    Zombie { pid: a.pid, ppid: a.ppid, status, pgid: a.job.pgid },
                 ));
             }
             return actions;
         },
     };
-    let ghost a = *state;
     let pid = state.procs[k].pid;
-    let wait = retire(state, k, status);
-    let ghost mid = *state;
+    let wait = teardown(state, k, status);
     let mut actions = Vec::new();
     actions.push(Action::Switch { pid, save: false });
     let mut rest = resume(state, wait);
     let ghost r = rest@;
     actions.append(&mut rest);
     proof {
-        let rpa = notify(procs::adopt_procs(a.procs(), a.pid()), a.ppid());
+        let np = notify(a.procs(), a.ppid());
+        let rpa = procs::adopt_procs(np, a.pid());
         let zsa = procs::adopt_zombies(a.zombies(), a.pid()).push(
             Zombie { pid: a.pid(), ppid: a.ppid(), status, pgid: a.job().pgid },
         );
+        assert(n.procs() == np && n.pid() == a.pid() && n.ppid() == a.ppid());
         assert(zs@ == zsa);
         assert(actions@.drop_first() =~= r);
-        assert(rpa[k as int].pid == a.procs()[k as int].pid && rpa[k as int].wait
-            == a.procs()[k as int].wait);
-        assert(procs::chosen(a.procs(), zsa, k as int));
-        assert(!(forall|j: int|
-            0 <= j < a.procs().len() ==> !procs::runnable(#[trigger] a.procs()[j], zsa)));
-        assert(procs::chosen(a.procs(), zsa, k as int) && runs(*state, rpa[k as int])
-            && state.procs() == rpa.remove(k as int) && state.next_pid() == a.next_pid()
-            && state.ctty() == released(a) && actions@.len() >= 1 && actions@[0] == Action::Switch {
+        assert(rpa[k as int].pid == np[k as int].pid && rpa[k as int].wait == np[k as int].wait);
+        assert(procs::chosen(np, zsa, k as int));
+        assert(!(forall|j: int| 0 <= j < np.len() ==> !procs::runnable(#[trigger] np[j], zsa)));
+        assert(released(n) == released(a));
+        assert(procs::chosen(np, zsa, k as int) && runs(*state, rpa[k as int]) && state.procs()
+            == rpa.remove(k as int) && state.next_pid() == a.next_pid() && state.ctty() == released(
+            a,
+        ) && actions@.len() >= 1 && actions@[0] == Action::Switch {
             pid: rpa[k as int].pid,
             save: false,
         } && resumed(zsa, rpa[k as int].pid, rpa[k as int].wait, *state, actions@.drop_first()));
@@ -10446,31 +10455,33 @@ fn tick(state: &mut KernelState) -> (actions: Vec<Action>)
         assert(state.procs() =~= a.procs().remove(k).push(out));
         let (za, zb) = (a.zombies(), state.zombies());
         // Collecting a zombie of the process that runs lets no other run
-        // that could not, nor stops one that could.
+        // that could not, nor stops one that could; a caught signal that
+        // woke it collects none.
         assert forall|p: Proc| #[trigger] procs::runnable(p, zb) implies procs::runnable(p, za) by {
             if let Some(w) = a.procs()[k].wait {
-                let j = choose|j: int| #[trigger]
-                    procs::first_zombie(za, a.procs()[k].pid, w.want, j) && zb == za.remove(j)
-                        && collected(
-                        za[j],
-                        w.status,
-                        w.rusage,
-                        state.pending(),
-                        actions@.drop_first(),
-                    );
-                if let Some(pw) = p.wait {
-                    let l = choose|l: int|
-                        0 <= l < zb.len() && #[trigger] zb[l].ppid == p.pid && procs::selects(
-                            pw.want,
-                            zb[l].pid,
-                            zb[l].pgid,
+                if procs::zombie_for(za, a.procs()[k].pid, w.want) {
+                    let j = choose|j: int| #[trigger]
+                        procs::first_zombie(za, a.procs()[k].pid, w.want, j) && zb == za.remove(j)
+                            && collected(
+                            za[j],
+                            w.status,
+                            w.rusage,
+                            state.pending(),
+                            actions@.drop_first(),
                         );
-                    let o = if l < j {
-                        l
-                    } else {
-                        l + 1
-                    };
-                    assert(za[o] == zb[l]);
+                    if let Some(pw) = p.wait {
+                        if procs::zombie_for(zb, p.pid, pw.want) {
+                            let l = choose|l: int|
+                                0 <= l < zb.len() && #[trigger] zb[l].ppid == p.pid
+                                    && procs::selects(pw.want, zb[l].pid, zb[l].pgid);
+                            let o = if l < j {
+                                l
+                            } else {
+                                l + 1
+                            };
+                            assert(za[o] == zb[l]);
+                        }
+                    }
                 }
             }
         }
@@ -10480,27 +10491,31 @@ fn tick(state: &mut KernelState) -> (actions: Vec<Action>)
                 za,
             ) implies procs::runnable(a.procs()[i], zb) by {
             if let Some(w) = a.procs()[k].wait {
-                let j = choose|j: int| #[trigger]
-                    procs::first_zombie(za, a.procs()[k].pid, w.want, j) && zb == za.remove(j)
-                        && collected(
-                        za[j],
-                        w.status,
-                        w.rusage,
-                        state.pending(),
-                        actions@.drop_first(),
-                    );
-                if let Some(pw) = a.procs()[i].wait {
-                    let l = choose|l: int|
-                        0 <= l < za.len() && #[trigger] za[l].ppid == a.procs()[i].pid
-                            && procs::selects(pw.want, za[l].pid, za[l].pgid);
-                    assert(a.procs()[i].pid != a.procs()[k].pid);
-                    assert(l != j);
-                    let o = if l < j {
-                        l
-                    } else {
-                        l - 1
-                    };
-                    assert(zb[o] == za[l]);
+                if procs::zombie_for(za, a.procs()[k].pid, w.want) {
+                    let j = choose|j: int| #[trigger]
+                        procs::first_zombie(za, a.procs()[k].pid, w.want, j) && zb == za.remove(j)
+                            && collected(
+                            za[j],
+                            w.status,
+                            w.rusage,
+                            state.pending(),
+                            actions@.drop_first(),
+                        );
+                    if let Some(pw) = a.procs()[i].wait {
+                        if procs::zombie_for(za, a.procs()[i].pid, pw.want) {
+                            let l = choose|l: int|
+                                0 <= l < za.len() && #[trigger] za[l].ppid == a.procs()[i].pid
+                                    && procs::selects(pw.want, za[l].pid, za[l].pgid);
+                            assert(a.procs()[i].pid != a.procs()[k].pid);
+                            assert(l != j);
+                            let o = if l < j {
+                                l
+                            } else {
+                                l - 1
+                            };
+                            assert(zb[o] == za[l]);
+                        }
+                    }
                 }
             }
         }
@@ -16420,5 +16435,76 @@ mod tests {
                 }
             ]
         );
+    }
+
+    #[test]
+    fn a_caught_signal_interrupts_wait4() {
+        let mut state = state();
+        set_action(&mut state, SIGUSR1, 0x40_1234, 0, 0);
+        set_action(&mut state, SIGUSR2, 0x40_2000, SA_RESTART, 0);
+        let child = run_child(&mut state);
+        // The child signals its parent, which waits for it: the parent may
+        // run again. Once the child's time slice ends, the wait returns
+        // EINTR, then the handler runs.
+        assert_eq!(
+            syscall(&mut state, SYS_KILL, [1, SIGUSR1, 0, 0, 0, 0]),
+            [Action::Return(0)]
+        );
+        assert_eq!(
+            slice(&mut state),
+            [
+                Action::Switch { pid: 1, save: true },
+                Action::Return(-EINTR),
+                Action::Deliver {
+                    sig: SIGUSR1,
+                    handler: 0x40_1234,
+                    restorer: 0x40_5678,
+                    mask: 0,
+                    info: false
+                }
+            ]
+        );
+        step(&mut state, Event::Copied { len: SIGFRAME_SIZE });
+        syscall(&mut state, SYS_RT_SIGRETURN, [0; 6]);
+        copied_in(&mut state, &0u64.to_le_bytes());
+        // Waiting again; with SA_RESTART, the wait runs again after the
+        // handler.
+        assert_eq!(
+            syscall(&mut state, SYS_WAIT4, [child as u64, 0, 0, 0, 0, 0]),
+            [Action::Switch {
+                pid: child,
+                save: true
+            }]
+        );
+        syscall(&mut state, SYS_KILL, [1, SIGUSR2, 0, 0, 0, 0]);
+        assert_eq!(
+            slice(&mut state),
+            [
+                Action::Switch { pid: 1, save: true },
+                Action::Restart,
+                Action::Deliver {
+                    sig: SIGUSR2,
+                    handler: 0x40_2000,
+                    restorer: 0x40_5678,
+                    mask: 0,
+                    info: false
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn a_zombie_comes_before_a_caught_signal() {
+        let mut state = state();
+        set_action(&mut state, SIGUSR1, 0x40_1234, 0, 0);
+        let child = run_child(&mut state);
+        // The child signals its parent, then exits: the parent collects it,
+        // then its handler runs once the wait returns.
+        syscall(&mut state, SYS_KILL, [1, SIGUSR1, 0, 0, 0, 0]);
+        assert_eq!(syscall(&mut state, SYS_EXIT, [0; 6]), collected(0));
+        assert!(matches!(
+            step(&mut state, Event::Copied { len: 4 }).as_slice(),
+            [Action::Return(r), Action::Deliver { sig: SIGUSR1, .. }] if *r == child as i64
+        ));
     }
 }

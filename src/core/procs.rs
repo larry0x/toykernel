@@ -201,8 +201,15 @@ pub open spec fn proc_for(procs: Seq<Proc>, parent: u32, want: Want) -> bool {
 pub open spec fn runnable(p: Proc, zombies: Seq<Zombie>) -> bool {
     match p.wait {
         None => true,
-        Some(w) => zombie_for(zombies, p.pid, w.want),
+        Some(w) => zombie_for(zombies, p.pid, w.want) || caught(p),
     }
+}
+
+/// Whether process `p` has a pending signal it does not block and has a
+/// handler for, which interrupts its wait.
+#[verifier::opaque]
+pub open spec fn caught(p: Proc) -> bool {
+    super::kernel::next_caught(p.signals, p.blocked, p.sigactions@, 1) is Some
 }
 
 /// Whether zombie `j` is the first of `zombies` that is a child of
@@ -572,6 +579,7 @@ pub(in crate::core) fn first_runnable(procs: &[Proc], zombies: &[Zombie]) -> (r:
                 0 <= j < procs@.len() ==> !runnable(#[trigger] procs@[j], zombies@),
         },
 {
+    reveal(caught);
     let mut k = 0;
     while k < procs.len()
         invariant
@@ -579,9 +587,17 @@ pub(in crate::core) fn first_runnable(procs: &[Proc], zombies: &[Zombie]) -> (r:
             forall|j: int| 0 <= j < k ==> !runnable(#[trigger] procs@[j], zombies@),
         decreases procs@.len() - k,
     {
+        proof {
+            reveal(caught);
+        }
         let ready = match procs[k].wait {
             None => true,
-            Some(w) => find_zombie(zombies, procs[k].pid, w.want).is_some(),
+            Some(w) => find_zombie(zombies, procs[k].pid, w.want).is_some()
+                || super::kernel::next_caught_of(
+                procs[k].signals,
+                procs[k].blocked,
+                &procs[k].sigactions,
+            ).is_some(),
         };
         if ready {
             return Some(k);

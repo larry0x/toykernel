@@ -577,9 +577,10 @@ fn a_trap_runs_when_its_signal_arrives() {
 
 #[test]
 #[ignore = "needs the kernel image; run `just kernel-boot-test`"]
-fn a_caught_signal_waits_for_a_waiting_process() {
+fn a_caught_signal_reaches_a_waiting_shell() {
     // The child signals the shell, which waits for it, so is not running:
-    // the signal stays pending until the wait ends, then the trap runs.
+    // the signal interrupts the wait, the shell's handler runs, and the
+    // shell waits again; it runs the trap once the child ends.
     let output = boot(
         r#"init=/bin/sh -c "trap 'echo got' USR1; /bin/sh -c 'kill -USR1 $PPID; echo sent'; echo done""#,
     );
