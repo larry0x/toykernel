@@ -16,6 +16,8 @@ pub const S_IFLNK: u32 = 0o120000;
 
 pub const S_IFCHR: u32 = 0o020000;
 
+pub const S_IFIFO: u32 = 0o010000;
+
 /// What an access asks for, as Linux numbers it.
 pub const MAY_EXEC: u32 = 1;
 

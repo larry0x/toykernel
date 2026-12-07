@@ -3,7 +3,10 @@
 //! with. Each layout is a specification of its exact bytes, which the code
 //! is proven to produce.
 
-use super::fs::{DOT, Fs, Kind};
+use super::{
+    fs::{DOT, Fs, Kind},
+    perm::S_IFIFO,
+};
 use alloc::vec::Vec;
 use vstd::prelude::*;
 
@@ -169,6 +172,47 @@ pub open spec fn stat_bytes(fs: Fs, ino: int) -> Seq<u8> {
         size(fs, ino) as u64,
         8,
     ) + le(BLKSIZE, 4) + zeros(4) + le(blocks(fs, ino) as u64, 8) + zeros(56)
+}
+
+/// The device `stat` reports for a pipe: an anonymous one, major 0, as
+/// Linux's pipefs has.
+pub const PIPE_DEV: u64 = 12;
+
+/// The `stat` record of the pipe in slot `p`, owned by `uid` and `gid`:
+/// [`PIPE_DEV`], the slot's number, from 1, a FIFO's mode `0600`, one link,
+/// size 0, the block size, no blocks, and times 0.
+/// shortcut: no times, as no clock reaches the pipes, and the slot's
+/// number for the inode's; set them as Linux's when a program needs them.
+pub open spec fn pipe_stat_bytes(p: int, uid: u32, gid: u32) -> Seq<u8> {
+    le(PIPE_DEV, 8) + le((p + 1) as u64, 8) + le(S_IFIFO as u64 | 0o600, 4) + le(1, 4) + le(
+        uid as u64,
+        4,
+    ) + le(gid as u64, 4) + zeros(8) + zeros(8) + le(0, 8) + le(BLKSIZE, 4) + zeros(4) + le(0, 8)
+        + zeros(56)
+}
+
+/// [`pipe_stat_bytes`], computed.
+pub(in crate::core) fn pipe_stat(p: usize, uid: u32, gid: u32) -> (r: Vec<u8>)
+    requires
+        p < 0xffff_ffff,
+    ensures
+        r@ == pipe_stat_bytes(p as int, uid, gid),
+{
+    let mut r = Vec::new();
+    push_le(&mut r, PIPE_DEV, 8);
+    push_le(&mut r, p as u64 + 1, 8);
+    push_le(&mut r, S_IFIFO as u64 | 0o600, 4);
+    push_le(&mut r, 1, 4);
+    push_le(&mut r, uid as u64, 4);
+    push_le(&mut r, gid as u64, 4);
+    push_zeros(&mut r, 8);
+    push_zeros(&mut r, 8);
+    push_le(&mut r, 0, 8);
+    push_le(&mut r, BLKSIZE, 4);
+    push_zeros(&mut r, 4);
+    push_le(&mut r, 0, 8);
+    push_zeros(&mut r, 56);
+    r
 }
 
 /// [`nlink`] and [`size`]'s directory part, computed.

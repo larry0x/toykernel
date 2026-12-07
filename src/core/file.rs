@@ -12,6 +12,7 @@ use super::{
     fs::{EACCES, ELOOP, ENAMETOOLONG, ENOENT, ENOTDIR, Fs, Kind, ROOT, SLASH},
     kernel::{EBADF, EFAULT, EINVAL, MAX_RW_COUNT, USER_LIMIT},
     perm::{Creds, MAY_READ, MAY_WRITE, permission},
+    pipe::MAX_PIPES,
 };
 use vstd::prelude::*;
 
@@ -123,19 +124,21 @@ pub open spec fn writable(flags: u64) -> bool {
 }
 
 /// What every open file keeps true: its inode exists, and only the console
-/// is open for writing, as the tree is read-only.
+/// and pipes are open for writing, as the tree is read-only; a pipe's end
+/// is one of the kernel's pipes, open for reading or for writing.
 pub open spec fn files_ok(fs: Fs, files: Files) -> bool {
     forall|i: int|
         0 <= i < MAX_FDS && #[trigger] files.file(i) is Some ==> {
             let f = files.file(i).unwrap();
             &&& f.ino < fs.len()
-            &&& writable(f.flags) ==> console(fs, f.ino as int)
+            &&& writable(f.flags) ==> console(fs, f.ino as int) || f.pipe is Some
             &&& f.flags <= 0xffff_ffff
+            &&& f.pipe matches Some(p) ==> p < MAX_PIPES && f.flags & 3 <= 1
         }
 }
 
 /// Fewer open files, each as it was, keep [`files_ok`].
-proof fn lemma_files_ok_fewer(fs: Fs, a: Files, b: Files)
+pub proof fn lemma_files_ok_fewer(fs: Fs, a: Files, b: Files)
     requires
         files_ok(fs, a),
         forall|i: int| 0 <= i < MAX_FDS && #[trigger] b.file(i) is Some ==> b.file(i) == a.file(i),
@@ -145,8 +148,9 @@ proof fn lemma_files_ok_fewer(fs: Fs, a: Files, b: Files)
     assert forall|i: int| 0 <= i < MAX_FDS && #[trigger] b.file(i) is Some implies {
         let f = b.file(i).unwrap();
         &&& f.ino < fs.len()
-        &&& writable(f.flags) ==> console(fs, f.ino as int)
+        &&& writable(f.flags) ==> console(fs, f.ino as int) || f.pipe is Some
         &&& f.flags <= 0xffff_ffff
+        &&& f.pipe matches Some(p) ==> p < MAX_PIPES && f.flags & 3 <= 1
     } by {
         assert(a.file(i) is Some);
     }
@@ -161,17 +165,58 @@ pub proof fn lemma_files_ok_set(fs: Fs, a: Files, b: Files, slot: int)
         b.file(slot) matches Some(f) ==> f.ino < fs.len() && (writable(f.flags) ==> console(
             fs,
             f.ino as int,
-        )) && f.flags <= 0xffff_ffff,
+        ) || f.pipe is Some) && f.flags <= 0xffff_ffff && (f.pipe matches Some(p) ==> p < MAX_PIPES
+            && f.flags & 3 <= 1),
     ensures
         files_ok(fs, b),
 {
     assert forall|i: int| 0 <= i < MAX_FDS && #[trigger] b.file(i) is Some implies {
         let f = b.file(i).unwrap();
         &&& f.ino < fs.len()
-        &&& writable(f.flags) ==> console(fs, f.ino as int)
+        &&& writable(f.flags) ==> console(fs, f.ino as int) || f.pipe is Some
         &&& f.flags <= 0xffff_ffff
+        &&& f.pipe matches Some(p) ==> p < MAX_PIPES && f.flags & 3 <= 1
     } by {
         if i != slot {
+            assert(a.file(i) is Some);
+        }
+    }
+}
+
+/// Opening two files, each keeping [`files_ok`]'s conditions, as
+/// [`files::opened_pair`] says, keeps them.
+pub proof fn lemma_files_ok_pair(
+    fs: Fs,
+    a: Files,
+    b: Files,
+    d0: int,
+    d1: int,
+    f0: OpenFile,
+    f1: OpenFile,
+    cloexec: bool,
+)
+    requires
+        files_ok(fs, a),
+        b.wf(),
+        files::opened_pair(a, b, d0, d1, f0, f1, cloexec),
+        f0.ino < fs.len() && (writable(f0.flags) ==> console(fs, f0.ino as int) || f0.pipe is Some)
+            && f0.flags <= 0xffff_ffff && (f0.pipe matches Some(p) ==> p < MAX_PIPES && f0.flags & 3
+            <= 1),
+        f1.ino < fs.len() && (writable(f1.flags) ==> console(fs, f1.ino as int) || f1.pipe is Some)
+            && f1.flags <= 0xffff_ffff && (f1.pipe matches Some(p) ==> p < MAX_PIPES && f1.flags & 3
+            <= 1),
+    ensures
+        files_ok(fs, b),
+{
+    let (i0, i1) = (b.fd(d0).unwrap().file as int, b.fd(d1).unwrap().file as int);
+    assert forall|i: int| 0 <= i < MAX_FDS && #[trigger] b.file(i) is Some implies {
+        let f = b.file(i).unwrap();
+        &&& f.ino < fs.len()
+        &&& writable(f.flags) ==> console(fs, f.ino as int) || f.pipe is Some
+        &&& f.flags <= 0xffff_ffff
+        &&& f.pipe matches Some(p) ==> p < MAX_PIPES && f.flags & 3 <= 1
+    } by {
+        if i != i0 && i != i1 {
             assert(a.file(i) is Some);
         }
     }
@@ -491,7 +536,7 @@ pub open spec fn lseek_spec(
         };
         if whence > SEEK_END {
             r == -EINVAL && b == a
-        } else if console(fs, f.ino as int) {
+        } else if console(fs, f.ino as int) || f.pipe is Some {
             r == -ESPIPE && b == a
         } else if n.kind == Kind::Directory && whence == SEEK_END {
             r == -EINVAL && b == a
@@ -532,7 +577,7 @@ pub(in crate::core) fn lseek(fs: &Fs, files: &mut Files, fd: u64, offset: i64, w
     if whence > SEEK_END {
         return -EINVAL;
     }
-    if is_console(n) {
+    if is_console(n) || f.pipe.is_some() {
         return -ESPIPE;
     }
     let is_dir = matches!(n.kind, Kind::Directory);
@@ -577,11 +622,14 @@ pub enum ReadStart {
     /// A read of the console: the terminal decides; without waiting if
     /// `nonblock`.
     Console { nonblock: bool },
+    /// A read of pipe `pipe`'s read end: its bytes decide; without waiting
+    /// if `nonblock`.
+    Pipe { pipe: usize, nonblock: bool },
 }
 
 /// `read(fd, buf, count)`: a regular file's bytes from the open file's
 /// offset, at most `count`, at most `MAX_RW_COUNT`, and none past its end;
-/// for the console, what the terminal gives.
+/// for the console, what the terminal gives; for a pipe, what it holds.
 pub open spec fn read_spec(
     fs: Fs,
     files: Files,
@@ -612,7 +660,9 @@ pub open spec fn read_spec(
         } else {
             left
         };
-        if n.kind == Kind::Directory {
+        if f.pipe is Some {
+            r == ReadStart::Pipe { pipe: f.pipe.unwrap(), nonblock: f.flags & O_NONBLOCK != 0 }
+        } else if n.kind == Kind::Directory {
             r == ReadStart::Return((-EISDIR) as i64)
         } else if console(fs, f.ino as int) {
             r == ReadStart::Console { nonblock: f.flags & O_NONBLOCK != 0 }
@@ -647,6 +697,7 @@ pub(in crate::core) fn read(
         read_spec(*fs, *files, fd, buf, count, r),
         r matches ReadStart::Copy { offset, at, len, .. } ==> at + len <= initramfs_len && offset
             + len <= usize::MAX && len <= MAX_RW_COUNT,
+        r matches ReadStart::Pipe { pipe, .. } ==> pipe < MAX_PIPES,
 {
     let f = match files.get(fd) {
         Some(f) => f,
@@ -661,6 +712,9 @@ pub(in crate::core) fn read(
     }
     if buf > USER_LIMIT || count > USER_LIMIT - buf {
         return ReadStart::Return(-EFAULT);
+    }
+    if let Some(p) = f.pipe {
+        return ReadStart::Pipe { pipe: p, nonblock: f.flags & O_NONBLOCK != 0 };
     }
     let n = fs.get(f.ino);
     let left = (n.data_len as u64).saturating_sub(f.offset);
@@ -860,7 +914,7 @@ pub open spec fn opened_at(
         a,
         b,
         d,
-        OpenFile { ino: ino as usize, offset: 0, flags: kept(flags) },
+        OpenFile { ino: ino as usize, offset: 0, flags: kept(flags), pipe: None },
         flags & O_CLOEXEC != 0,
     )
 }
@@ -882,7 +936,9 @@ pub open spec fn open_spec(
         r == -EMFILE && b == a
     } else if at_dir && !is_open(a, dirfd) {
         r == -EBADF && b == a
-    } else if at_dir && !fs.is_dir(open_file(a, dirfd).ino as int) {
+    } else if at_dir && (open_file(a, dirfd).pipe is Some || !fs.is_dir(
+        open_file(a, dirfd).ino as int,
+    )) {
         r == -ENOTDIR && b == a
     } else {
         let start = if at_dir {
@@ -987,7 +1043,7 @@ fn open_from(fs: &Fs, files: &mut Files, start: usize, path: &[u8], flags: u64, 
         return -e;
     }
     let keep = (flags | O_LARGEFILE) & !OPEN_ONLY & 0xffff_ffff;
-    let file = OpenFile { ino, offset: 0, flags: keep };
+    let file = OpenFile { ino, offset: 0, flags: keep, pipe: None };
     let ghost before = *files;
     proof {
         // Write access is left only for the console.
@@ -1056,7 +1112,7 @@ pub(in crate::core) fn open(
         proof {
             assert(files.file(files.fd(dirfd as int).unwrap().file as int) is Some);
         }
-        if !matches!(fs.get(f.ino).kind, Kind::Directory) {
+        if f.pipe.is_some() || !matches!(fs.get(f.ino).kind, Kind::Directory) {
             return -ENOTDIR;
         }
         start = f.ino;
@@ -1099,7 +1155,9 @@ pub open spec fn lookup_spec(
                 cwd as usize
             },
         )
-    } else if at_dir && !fs.is_dir(open_file(files, dirfd).ino as int) {
+    } else if at_dir && (open_file(files, dirfd).pipe is Some || !fs.is_dir(
+        open_file(files, dirfd).ino as int,
+    )) {
         r == Err::<usize, i64>(ENOTDIR)
     } else {
         let start = if at_dir {
@@ -1145,7 +1203,7 @@ pub(in crate::core) fn lookup(
         if path.len() == 0 {
             return Ok(f.ino);
         }
-        if !matches!(fs.get(f.ino).kind, Kind::Directory) {
+        if f.pipe.is_some() || !matches!(fs.get(f.ino).kind, Kind::Directory) {
             return Err(ENOTDIR);
         }
         start = f.ino;
