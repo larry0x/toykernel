@@ -3293,7 +3293,7 @@ pub open spec fn pgrp_in_spec(
 /// The console's controlling session once the running process of `a`
 /// exits: none if it led that session, as Linux's `disassociate_ctty`
 /// leaves it.
-/// shortcut: no SIGHUP to the foreground process group, until step 7d.
+/// shortcut: no SIGHUP to the foreground process group, until step 7d2b.
 pub open spec fn released(a: KernelState) -> Option<Ctty> {
     if a.ctty() matches Some(c) && c.sid == a.pid() && a.job().sid == a.pid() {
         None
