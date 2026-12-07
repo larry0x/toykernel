@@ -17800,6 +17800,181 @@ mod tests {
         );
     }
 
+    /// The offset of descriptor `fd`.
+    fn offset(state: &mut KernelState, fd: u64) -> Vec<Action> {
+        syscall(state, SYS_LSEEK, [fd, 0, file::SEEK_CUR, 0, 0, 0])
+    }
+
+    #[test]
+    fn sendfile_sends_the_file_to_the_console_and_moves_the_offset() {
+        let mut state = state();
+        let fd = open(&mut state, b"/etc/passwd", file::O_RDONLY) as u64;
+        let [Action::ReadFile { at, len: 30 }] =
+            syscall(&mut state, SYS_SENDFILE, [1, fd, 0, 100, 0, 0])[..]
+        else {
+            panic!()
+        };
+        assert_eq!(
+            copied_in(&mut state, b"root:x:0:0:root:/root:/bin/sh\n"),
+            [
+                Action::Console(b"root:x:0:0:root:/root:/bin/sh\r\n".to_vec()),
+                Action::Return(30)
+            ]
+        );
+        assert_eq!(offset(&mut state, fd), [Action::Return(30)]);
+        // At the end of the file, it sends nothing.
+        assert_eq!(
+            syscall(&mut state, SYS_SENDFILE, [1, fd, 0, 100, 0, 0]),
+            [Action::Return(0)]
+        );
+        // Up to the count, and fewer if the file's bytes come short.
+        syscall(&mut state, SYS_LSEEK, [fd, 0, file::SEEK_SET, 0, 0, 0]);
+        assert_eq!(
+            syscall(&mut state, SYS_SENDFILE, [1, fd, 0, 10, 0, 0]),
+            [Action::ReadFile { at, len: 10 }]
+        );
+        assert_eq!(
+            copied_in(&mut state, b"root"),
+            [Action::Console(b"root".to_vec()), Action::Return(4)]
+        );
+        assert_eq!(offset(&mut state, fd), [Action::Return(4)]);
+        assert_eq!(
+            syscall(&mut state, SYS_SENDFILE, [1, fd, 0, 0, 0, 0]),
+            [Action::Return(0)]
+        );
+    }
+
+    #[test]
+    fn sendfile_with_an_offset_reads_and_writes_it_back() {
+        let mut state = state();
+        let fd = open(&mut state, b"/etc/passwd", file::O_RDONLY) as u64;
+        // Where the file starts, as a read says; it moves the offset to 1.
+        let [Action::CopyFileToUser { at: start, .. }] =
+            syscall(&mut state, SYS_READ, [fd, 0x2000, 1, 0, 0, 0])[..]
+        else {
+            panic!()
+        };
+        assert_eq!(
+            step(&mut state, Event::Copied { len: 1 }),
+            [Action::Return(1)]
+        );
+        assert_eq!(
+            syscall(&mut state, SYS_SENDFILE, [1, fd, 0x3000, 10, 0, 0]),
+            [Action::CopyFromUser {
+                address: 0x3000,
+                len: 8,
+                to: Sink::Kernel
+            }]
+        );
+        // From the offset there, past the file's start.
+        assert_eq!(
+            copied_in(&mut state, &5u64.to_le_bytes()),
+            [Action::ReadFile {
+                at: start + 5,
+                len: 10
+            }]
+        );
+        assert_eq!(
+            copied_in(&mut state, b"x:0:0:root"),
+            [
+                Action::Console(b"x:0:0:root".to_vec()),
+                Action::CopyToUser {
+                    address: 0x3000,
+                    bytes: 15u64.to_le_bytes().to_vec()
+                }
+            ]
+        );
+        assert_eq!(
+            step(&mut state, Event::Copied { len: 8 }),
+            [Action::Return(10)]
+        );
+        // The descriptor's offset stays.
+        assert_eq!(offset(&mut state, fd), [Action::Return(1)]);
+        // Past the end, it sends nothing, and writes the offset back as is.
+        syscall(&mut state, SYS_SENDFILE, [1, fd, 0x3000, 10, 0, 0]);
+        assert_eq!(
+            copied_in(&mut state, &100u64.to_le_bytes()),
+            [Action::CopyToUser {
+                address: 0x3000,
+                bytes: 100u64.to_le_bytes().to_vec()
+            }]
+        );
+        // A fault writing it back.
+        assert_eq!(
+            step(&mut state, Event::Copied { len: 0 }),
+            [Action::Return(-EFAULT)]
+        );
+        // A negative offset, and a fault reading it.
+        syscall(&mut state, SYS_SENDFILE, [1, fd, 0x3000, 10, 0, 0]);
+        assert_eq!(
+            copied_in(&mut state, &(-1i64).to_le_bytes()),
+            [Action::Return(-EINVAL)]
+        );
+        syscall(&mut state, SYS_SENDFILE, [1, fd, 0x3000, 10, 0, 0]);
+        assert_eq!(copied_in(&mut state, &[0; 7]), [Action::Return(-EFAULT)]);
+        assert_eq!(
+            syscall(&mut state, SYS_SENDFILE, [1, fd, USER_LIMIT - 4, 10, 0, 0]),
+            [Action::Return(-EFAULT)]
+        );
+    }
+
+    #[test]
+    fn sendfile_sends_a_large_file_in_chunks() {
+        let data = vec![b'a'; 5000];
+        let archive = crate::core::cpio::tests::archive(&[
+            ("dev", 0o040755, b""),
+            ("dev/console", 0o020600, b""),
+            ("big", 0o100644, &data),
+        ]);
+        let fs = Fs::from_archive(&archive).unwrap();
+        let mut frames = FrameAllocator::new(0x80000, 32);
+        let memory = Memory::new(&mut frames, 0x56_2000).unwrap();
+        let mut state = KernelState::new(frames, memory, fs, archive.len());
+        let fd = open(&mut state, b"/big", file::O_RDONLY) as u64;
+        let [Action::ReadFile { at, len: 4096 }] =
+            syscall(&mut state, SYS_SENDFILE, [1, fd, 0, 6000, 0, 0])[..]
+        else {
+            panic!()
+        };
+        assert_eq!(
+            copied_in(&mut state, &data[..4096]),
+            [
+                Action::Console(data[..4096].to_vec()),
+                Action::ReadFile {
+                    at: at + 4096,
+                    len: 904
+                }
+            ]
+        );
+        assert_eq!(
+            copied_in(&mut state, &data[4096..]),
+            [Action::Console(data[4096..].to_vec()), Action::Return(5000)]
+        );
+        assert_eq!(offset(&mut state, fd), [Action::Return(5000)]);
+    }
+
+    #[test]
+    fn sendfile_checks_the_descriptors() {
+        let mut state = state();
+        let fd = open(&mut state, b"/etc/passwd", file::O_RDONLY) as u64;
+        let dir = open(&mut state, b"/etc", file::O_RDONLY) as u64;
+        // The output not open for writing, or the input not for reading.
+        for (out, from) in [(fd, fd), (9, fd), (1, 9), (1 << 32 | 9, fd)] {
+            assert_eq!(
+                syscall(&mut state, SYS_SENDFILE, [out, from, 0, 10, 0, 0]),
+                [Action::Return(-EBADF)],
+                "{out} {from}"
+            );
+        }
+        // The input not a regular file.
+        for from in [0, dir] {
+            assert_eq!(
+                syscall(&mut state, SYS_SENDFILE, [1, from, 0, 10, 0, 0]),
+                [Action::Return(-EINVAL)]
+            );
+        }
+    }
+
     #[test]
     fn open_refuses_as_linux_does() {
         let mut state = state();

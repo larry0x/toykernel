@@ -590,7 +590,7 @@ fn the_terminal_sends_each_newline_as_a_carriage_return_and_a_newline() {
 fn cat_echoes_typed_lines_and_ends_at_end_of_file() {
     // The terminal echoes `abc` and Enter; cat's read blocks until the line
     // is complete, then cat writes it back; `^D` gives cat end of file.
-    let output = without_sendfile(&boot_typed("init=/bin/cat", b"abc\r\x04"));
+    let output = boot_typed("init=/bin/cat", b"abc\r\x04");
     assert!(
         output.contains("abc\nabc\ntoykernel: init exited with status 0\n"),
         "the kernel printed:\n{output}"
@@ -601,7 +601,7 @@ fn cat_echoes_typed_lines_and_ends_at_end_of_file() {
 #[ignore = "needs the kernel image; run `just kernel-boot-test`"]
 fn typed_erase_takes_back_a_byte() {
     // DEL erases `x`, on the screen as backspace, space, backspace.
-    let output = without_sendfile(&boot_typed("init=/bin/cat", b"abx\x7fc\r\x04"));
+    let output = boot_typed("init=/bin/cat", b"abx\x7fc\r\x04");
     assert!(
         output.contains("abx\x08 \x08c\n"),
         "the kernel printed:\n{output:?}"
@@ -610,12 +610,6 @@ fn typed_erase_takes_back_a_byte() {
         output.contains("\nabc\ntoykernel: init exited with status 0\n"),
         "the kernel printed:\n{output:?}"
     );
-}
-
-/// `output` without the kernel's line about `sendfile`, which BusyBox's cat
-/// tries first: it can fall between the echo of two typed bytes.
-fn without_sendfile(output: &str) -> String {
-    output.replace("toykernel: unimplemented syscall 71\n", "")
 }
 
 #[test]
@@ -1025,6 +1019,20 @@ fn the_target_programs_print_what_they_print_on_linux() {
     assert!(
         output.contains("root:x:0:0:root:/root:/bin/sh\n"),
         "{output:?}"
+    );
+}
+
+#[test]
+#[ignore = "needs the kernel image; run `just kernel-boot-test`"]
+fn cat_sends_files_as_on_linux() {
+    // BusyBox's cat sends each file with `sendfile`, which the kernel has.
+    let cmdline = "init=/bin/sh -c \"cat /etc/passwd; cat /etc/group\"";
+    let ours = boot_typed(cmdline, b"");
+    assert!(!ours.contains("unimplemented syscall"), "{ours}");
+    assert_eq!(
+        programs(&ours),
+        programs(&run_typing(linux(cmdline), b"")),
+        "the kernel's, then Linux's"
     );
 }
 
