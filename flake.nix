@@ -108,7 +108,11 @@
       # Verus from its release zip, which carries verus, cargo-verus,
       # rust_verify, a prebuilt vstd, and the Z3 version Verus needs. The
       # wrappers tell verus to run rust_verify directly, not through rustup,
-      # and let rust_verify find the toolchain's compiler library.
+      # and let rust_verify find the toolchain's compiler library. They also
+      # set VERUS_Z3_PATH: with it unset, verus fills it in itself and
+      # records that value as an input of each crate it checks, so Cargo,
+      # which finds the variable unset, sees it as changed and verifies
+      # every crate again on every run.
       verus =
         pkgs:
         let
@@ -142,6 +146,7 @@
             for exe in verus cargo-verus; do
               makeWrapper $out/libexec/verus/$exe $out/bin/$exe \
                 --set VERUS_USE_RUSTUP 0 \
+                --set VERUS_Z3_PATH $out/libexec/verus/z3 \
                 --prefix ${libraryPath} : ${toolchain}/lib
             done
           '';
