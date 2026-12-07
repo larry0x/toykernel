@@ -2264,10 +2264,33 @@ pub open spec fn raised_spec(
         &&& actions.len() >= n && actions.take(n) == reaps
         &&& match fatal {
             None => {
-                &&& actions.skip(n) == acts
                 &&& b.signals() == rest && b.procs() == procs3 && b.zombies() == zombies3
                 &&& b.ppid() == ppid3 && b.ctty() == ctty3 && but_signals(m, b)
-                &&& b.pending() == m.pending() && b.pollfds() == m.pollfds()
+                &&& b.pollfds() == m.pollfds()
+                &&& match next_caught(rest, m.blocked(), m.sigactions(), 1) {
+                    Some(s) if interruptible(m.pending()) => {
+                        // A caught signal interrupts the wait, as Linux's
+                        // ERESTARTSYS for a read, which runs again once the
+                        // handler returns if its action has SA_RESTART, and
+                        // ERESTARTNOHAND or ERESTART_RESTARTBLOCK for the
+                        // others, which return EINTR; once `rt_sigsuspend`'s
+                        // handler returns, its saved mask comes back.
+                        &&& acts.len() >= 1 && actions.skip(n) == seq![
+                            acts[0],
+                            if m.pending() is ConsoleRead && m.sigactions()[s - 1].flags
+                                & SA_RESTART != 0 {
+                                Action::Restart
+                            } else {
+                                Action::Return((-EINTR) as i64)
+                            },
+                        ]
+                        &&& b.pending() == Pending::Nothing
+                        &&& m.pending() matches Pending::Suspended { saved } ==> b.saved() == Some(
+                            saved,
+                        )
+                    },
+                    _ => actions.skip(n) == acts && b.pending() == m.pending(),
+                }
             },
             // The running process ends, by the signal.
             Some(s) => {
@@ -2334,7 +2357,8 @@ pub open spec fn typed_spec(
             &&& b.tty().typing() == typed && b.tty().taken() == t.taken() + gone
         },
         Pending::Suspended { .. } => {
-            // The wait goes on: no typed byte signals yet.
+            // The wait goes on, unless a typed signal interrupts it, as
+            // [`raised_spec`] says.
             &&& actions == seq![actions[0], Action::Block]
             &&& b.pending() == a.pending()
             &&& b.tty().typing() == typed && b.tty().taken() == t.taken() + gone
@@ -9127,6 +9151,15 @@ pub open spec fn sends_ok(p: Pending) -> bool {
         || p is PollOut || p is Suspended
 }
 
+/// Whether the running process, in pending state `p`, waits on what a
+/// caught signal interrupts: the console, a sleep, `ppoll`, or
+/// `rt_sigsuspend`.
+/// shortcut: an interrupted sleep does not write the time left, as Linux
+/// does to `nanosleep`'s `rem`.
+pub open spec fn interruptible(p: Pending) -> bool {
+    p is ConsoleRead || p is Sleeping || p is Polling || p is Suspended
+}
+
 /// Whether `b` is `a` once process `k`, which is not running, ends with
 /// `status`: it becomes a zombie, its children go to init, the running
 /// process among them, its memory and descriptors go, and the console no
@@ -12051,6 +12084,33 @@ fn input(state: &mut KernelState, bytes: &[u8]) -> (actions: Vec<Action>)
         );
     }
     let ghost n = reaps@.len();
+    if let Some(s) = next_caught_of(rest, state.blocked, &state.sigactions) {
+        let r = match state.pending {
+            Pending::ConsoleRead { .. } => if state.sigactions[(s - 1) as usize].flags & SA_RESTART
+                != 0 {
+                Some(Action::Restart)
+            } else {
+                Some(Action::Return(-EINTR))
+            },
+            Pending::Sleeping { .. } | Pending::Polling { .. } => Some(Action::Return(-EINTR)),
+            Pending::Suspended { saved } => {
+                state.saved = Some(saved);
+                Some(Action::Return(-EINTR))
+            },
+            _ => None,
+        };
+        if let Some(r) = r {
+            state.pending = Pending::Nothing;
+            let echo = actions.remove(0);
+            reaps.push(echo);
+            reaps.push(r);
+            proof {
+                assert(reaps@.take(n as int) =~= ended@.map_values(|pid: u32| Action::Reap(pid)));
+                assert(reaps@.skip(n as int) =~= seq![acts[0], r]);
+            }
+            return reaps;
+        }
+    }
     reaps.append(&mut actions);
     proof {
         assert(reaps@.take(n as int) =~= ended@.map_values(|pid: u32| Action::Reap(pid)));
@@ -16808,6 +16868,80 @@ mod tests {
                 }
             ]
         ));
+    }
+
+    #[test]
+    fn a_typed_interrupt_interrupts_a_wait_its_handler_catches() {
+        // Init, alone, in the foreground group, catches SIGINT with `flags`.
+        let fresh = |flags| {
+            let mut state = state();
+            state.ctty = Some(Ctty {
+                sid: 1,
+                pgrp: state.job.pgid,
+            });
+            set_action(&mut state, SIGINT, 0x40_1000, flags, 0);
+            state
+        };
+        let deliver = |mask| Action::Deliver {
+            sig: SIGINT,
+            handler: 0x40_1000,
+            restorer: 0x40_5678,
+            mask,
+            info: false,
+        };
+        let read = [0, 0x2000, 16, 0, 0, 0];
+        // A read of the console waiting for a line returns EINTR, then the
+        // handler runs; with SA_RESTART, the read runs again after it.
+        let mut state = fresh(0);
+        assert_eq!(syscall(&mut state, SYS_READ, read), [Action::Block]);
+        assert_eq!(
+            type_in(&mut state, b"ab\x03"),
+            [
+                Action::Console(b"ab^C".to_vec()),
+                Action::Return(-EINTR),
+                deliver(0)
+            ]
+        );
+        let mut state = fresh(SA_RESTART);
+        assert_eq!(syscall(&mut state, SYS_READ, read), [Action::Block]);
+        assert_eq!(
+            type_in(&mut state, &[3]),
+            [intr_echo(), Action::Restart, deliver(0)]
+        );
+        // A sleep returns EINTR, even with SA_RESTART.
+        let mut state = fresh(SA_RESTART);
+        syscall(&mut state, SYS_NANOSLEEP, [0x9000, 0, 0, 0, 0, 0]);
+        step(
+            &mut state,
+            Event::CopiedIn {
+                bytes: timespec(1, 0),
+            },
+        );
+        let now = Event::Time {
+            monotonic: 0,
+            realtime: 0,
+        };
+        assert_eq!(step(&mut state, now), [Action::SleepUntil(NSEC_PER_SEC)]);
+        assert_eq!(
+            type_in(&mut state, &[3]),
+            [intr_echo(), Action::Return(-EINTR), deliver(0)]
+        );
+        // rt_sigsuspend returns EINTR; the handler restores the mask it
+        // replaced.
+        let mut state = fresh(SA_RESTART);
+        let usr1 = 1u64 << (SIGUSR1 - 1);
+        state.blocked = usr1;
+        assert_eq!(sigsuspend(&mut state, 0), [Action::Block]);
+        assert_eq!(
+            type_in(&mut state, &[3]),
+            [intr_echo(), Action::Return(-EINTR), deliver(usr1)]
+        );
+        // A blocked SIGINT stays pending, and the read goes on.
+        let mut state = fresh(0);
+        state.blocked = 1 << (SIGINT - 1);
+        assert_eq!(syscall(&mut state, SYS_READ, read), [Action::Block]);
+        assert_eq!(type_in(&mut state, &[3]), [intr_echo(), Action::Block]);
+        assert_eq!(state.signals, 1 << (SIGINT - 1));
     }
 
     #[test]
