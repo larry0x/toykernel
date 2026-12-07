@@ -34,12 +34,14 @@ pub struct Fd {
 }
 
 /// An open file: its inode, its offset, and the flags it was opened with,
-/// as `F_GETFL` reports them.
+/// as `F_GETFL` reports them; or, if `pipe`, an end of that pipe, of the
+/// kernel's, which has no inode in the tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OpenFile {
     pub ino: usize,
     pub offset: u64,
     pub flags: u64,
+    pub pipe: Option<usize>,
 }
 
 /// The running process's descriptors, and the open files, shared by every
@@ -196,6 +198,62 @@ pub open spec fn duped_to(a: Files, b: Files, d: int, n: int, cloexec: bool) -> 
         } else {
             a.file(i)
         }
+}
+
+/// Whether two open-file slots of `a` are free.
+pub open spec fn two_free(a: Files) -> bool {
+    exists|i: int, j: int|
+        #![trigger a.file(i), a.file(j)]
+        0 <= i < MAX_FDS && 0 <= j < MAX_FDS && i != j && a.file(i) is None && a.file(j) is None
+}
+
+/// Whether two descriptors of `a` are closed.
+pub open spec fn two_closed(a: Files) -> bool {
+    exists|d: int, e: int|
+        #![trigger a.is_open(d), a.is_open(e)]
+        0 <= d < e < MAX_FDS && !a.is_open(d) && !a.is_open(e)
+}
+
+/// Whether `b` is `a` with `f0` opened on descriptor `d0`, the lowest
+/// closed one, and `f1` on `d1`, the next, each in a slot no open file
+/// used, and closed by `execve` if `cloexec`; with no other descriptor or
+/// open file changed.
+pub open spec fn opened_pair(
+    a: Files,
+    b: Files,
+    d0: int,
+    d1: int,
+    f0: OpenFile,
+    f1: OpenFile,
+    cloexec: bool,
+) -> bool {
+    &&& a.lowest_closed(0, d0) && a.lowest_closed(d0 + 1, d1)
+    &&& b.fd(d0) matches Some(x) && x.cloexec == cloexec && a.file(x.file as int) is None
+    &&& b.fd(d1) matches Some(y) && y.cloexec == cloexec && a.file(y.file as int) is None
+    &&& b.fd(d0).unwrap().file != b.fd(d1).unwrap().file
+    &&& b.open(d0) == Some(f0) && b.open(d1) == Some(f1)
+    &&& forall|e: int| 0 <= e < MAX_FDS && e != d0 && e != d1 ==> #[trigger] b.fd(e) == a.fd(e)
+    &&& forall|i: int|
+        0 <= i < MAX_FDS && i != b.fd(d0).unwrap().file && i != b.fd(d1).unwrap().file
+            ==> #[trigger] b.file(i) == a.file(i)
+}
+
+/// Whether descriptors `d0` and `d1` of `a` are open, on two open files no
+/// other descriptor refers to, as [`opened_pair`] leaves them.
+pub open spec fn fresh_pair(a: Files, d0: int, d1: int) -> bool {
+    &&& a.is_open(d0) && a.is_open(d1) && d0 != d1
+    &&& a.fd(d0).unwrap().file != a.fd(d1).unwrap().file
+    &&& a.only(d0, a.fd(d0).unwrap().file as int) && a.only(d1, a.fd(d1).unwrap().file as int)
+}
+
+/// Whether `b` is `a` with descriptors `d0` and `d1`, a [`fresh_pair`],
+/// closed, and their open files freed.
+pub open spec fn unopened_pair(a: Files, b: Files, d0: int, d1: int) -> bool {
+    let (i0, i1) = (a.fd(d0).unwrap().file as int, a.fd(d1).unwrap().file as int);
+    &&& !b.is_open(d0) && !b.is_open(d1)
+    &&& forall|e: int| 0 <= e < MAX_FDS && e != d0 && e != d1 ==> #[trigger] b.fd(e) == a.fd(e)
+    &&& b.file(i0) is None && b.file(i1) is None
+    &&& forall|i: int| 0 <= i < MAX_FDS && i != i0 && i != i1 ==> #[trigger] b.file(i) == a.file(i)
 }
 
 /// Whether `b` is `a` with open descriptor `d` closed by `execve` if
@@ -543,6 +601,208 @@ impl Files {
             assert(refs(self.fds@, i as int) == 1);
         }
         Ok(d)
+    }
+
+    /// Open file `i`.
+    pub(in crate::core) fn slot(&self, i: usize) -> (r: Option<OpenFile>)
+        requires
+            self.wf(),
+            i < MAX_FDS,
+        ensures
+            r == self.file(i as int),
+    {
+        self.files[i]
+    }
+
+    /// Two free slots for open files, if there are.
+    fn two_slots(&self) -> (r: Option<(usize, usize)>)
+        requires
+            self.wf(),
+        ensures
+            match r {
+                Some((i, j)) => i < MAX_FDS && j < MAX_FDS && i != j && self.file(i as int) is None
+                    && self.file(j as int) is None,
+                None => !two_free(*self),
+            },
+    {
+        let mut first: Option<usize> = None;
+        let mut k = 0;
+        while k < MAX_FDS
+            invariant
+                self.wf(),
+                k <= MAX_FDS,
+                match first {
+                    Some(f) => f < k && self.file(f as int) is None && forall|i: int|
+                        0 <= i < k && i != f ==> #[trigger] self.file(i) is Some,
+                    None => forall|i: int| 0 <= i < k ==> #[trigger] self.file(i) is Some,
+                },
+            decreases MAX_FDS - k,
+        {
+            if self.files[k].is_none() {
+                match first {
+                    Some(f) => return Some((f, k)),
+                    None => first = Some(k),
+                }
+            }
+            k += 1;
+        }
+        proof {
+            assert forall|i: int, j: int|
+                #![trigger self.file(i), self.file(j)]
+                0 <= i < MAX_FDS && 0 <= j < MAX_FDS && i != j && self.file(
+                    i,
+                ) is None implies self.file(j) is Some by {
+                if let Some(f) = first {
+                    if i != f {
+                        assert(self.file(i) is Some);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Opens `f0` on the lowest closed descriptor and `f1` on the next,
+    /// which `execve` closes if `cloexec`, as `pipe2` does. With fewer than
+    /// two slots free for open files, `ENFILE`; otherwise, with fewer than
+    /// two descriptors closed, `EMFILE`; both change nothing.
+    pub(in crate::core) fn open_pair(&mut self, f0: OpenFile, f1: OpenFile, cloexec: bool) -> (r:
+        Result<(usize, usize), i64>)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            same_others(*old(self), *final(self)),
+            match r {
+                Ok((d0, d1)) => opened_pair(
+                    *old(self),
+                    *final(self),
+                    d0 as int,
+                    d1 as int,
+                    f0,
+                    f1,
+                    cloexec,
+                ),
+                Err(e) => {
+                    &&& e == ENFILE && !two_free(*old(self)) || e == EMFILE && two_free(*old(self))
+                        && !two_closed(*old(self))
+                    &&& *final(self) == *old(self)
+                },
+            },
+    {
+        let (i0, i1) = match self.two_slots() {
+            Some(p) => p,
+            None => return Err(ENFILE),
+        };
+        let d0 = match self.lowest(0) {
+            Some(d) => d,
+            None => {
+                proof {
+                    assert forall|d: int, e: int|
+                        #![trigger self.is_open(d), self.is_open(e)]
+                        0 <= d < e < MAX_FDS && !self.is_open(d) implies self.is_open(e) by {}
+                }
+                return Err(EMFILE);
+            },
+        };
+        let d1 = match self.lowest(d0 + 1) {
+            Some(d) => d,
+            None => {
+                proof {
+                    assert forall|d: int, e: int|
+                        #![trigger self.is_open(d), self.is_open(e)]
+                        0 <= d < e < MAX_FDS && !self.is_open(d) implies self.is_open(e) by {
+                        if d != d0 {
+                            assert(self.is_open(d));
+                        }
+                    }
+                }
+                return Err(EMFILE);
+            },
+        };
+        let ghost before = *self;
+        let x = Fd { file: i0, cloexec };
+        let y = Fd { file: i1, cloexec };
+        self.files.set(i0, Some(f0));
+        self.counts.set(i0, 1);
+        self.fds.set(d0, Some(x));
+        let ghost mid = self.fds@;
+        self.files.set(i1, Some(f1));
+        self.counts.set(i1, 1);
+        self.fds.set(d1, Some(y));
+        proof {
+            assert forall|j: int| 0 <= j < MAX_FDS implies #[trigger] refs(self.fds@, j) == refs(
+                before.fds@,
+                j,
+            ) + one(Some(x), j) + one(Some(y), j) by {
+                lemma_refs_update(before.fds@, d0 as int, Some(x), j);
+                lemma_refs_update(mid, d1 as int, Some(y), j);
+            }
+            assert(before.counts@[i0 as int] == 0 && before.counts@[i1 as int] == 0);
+            assert forall|d: int|
+                0 <= d < MAX_FDS
+                    && #[trigger] self.fds@[d] is Some implies self.fds@[d].unwrap().file < MAX_FDS
+                && self.files@[self.fds@[d].unwrap().file as int] is Some by {
+                if d != d0 && d != d1 {
+                    assert(before.fds@[d] == self.fds@[d]);
+                }
+            }
+        }
+        Ok((d0, d1))
+    }
+
+    /// Closes descriptors `d0` and `d1` if they are a [`fresh_pair`],
+    /// freeing their open files, as a `pipe2` whose result could not be
+    /// written leaves nothing; returns whether they were. If they were not,
+    /// nothing changes.
+    pub(in crate::core) fn close_pair(&mut self, d0: usize, d1: usize) -> (r: bool)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            same_others(*old(self), *final(self)),
+            r == (d0 < MAX_FDS && d1 < MAX_FDS && fresh_pair(*old(self), d0 as int, d1 as int)),
+            r ==> unopened_pair(*old(self), *final(self), d0 as int, d1 as int),
+            !r ==> *final(self) == *old(self),
+    {
+        if d0 >= MAX_FDS || d1 >= MAX_FDS || d0 == d1 {
+            return false;
+        }
+        let (x, y) = match (self.fds[d0], self.fds[d1]) {
+            (Some(x), Some(y)) => (x, y),
+            _ => return false,
+        };
+        if x.file == y.file {
+            return false;
+        }
+        proof {
+            self.lemma_last(d0 as int, x.file as int);
+            self.lemma_last(d1 as int, y.file as int);
+        }
+        if self.counts[x.file] != 1 || self.counts[y.file] != 1 {
+            return false;
+        }
+        let ghost a = *self;
+        self.close(d0 as u64);
+        let ghost m = *self;
+        proof {
+            assert(a.only(d1 as int, y.file as int));
+            assert(!m.is_open(d0 as int));
+            assert(m.refers(d1 as int, y.file as int));
+            assert(m.only(d1 as int, y.file as int)) by {
+                assert forall|e: int| 0 <= e < MAX_FDS && e != d1 implies !#[trigger] m.refers(
+                    e,
+                    y.file as int,
+                ) by {
+                    if e != d0 {
+                        assert(a.fd(e) == m.fd(e));
+                        assert(!a.refers(e, y.file as int));
+                    }
+                }
+            }
+        }
+        self.close(d1 as u64);
+        true
     }
 
     /// Takes a reference away from open file `i`, freeing it if that was
@@ -984,6 +1244,7 @@ mod tests {
             ino,
             offset: 0,
             flags: 0,
+            pipe: None,
         }
     }
 

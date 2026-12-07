@@ -54,6 +54,7 @@ pub mod memory;
 pub mod meta;
 pub mod paging;
 pub mod perm;
+pub mod pipe;
 pub mod process;
 pub mod procs;
 pub mod sigframe;
