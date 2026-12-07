@@ -1622,14 +1622,15 @@ pub open spec fn resumed(
                 },
                 // A read of the console runs again, to take the line input
                 // brought, or to wait on, as Linux's `n_tty_read` loops; a
-                // caught signal without a line returns EINTR, as
+                // caught signal with no line, though input may have woken
+                // it, as another reader took the line, returns EINTR, as
                 // ERESTARTSYS, unless its action has SA_RESTART.
                 procs::On::Console { ready, .. } => {
                     &&& b.zombies() == zs && b.pending() == Pending::Nothing
                     &&& actions == seq![
                         match c {
-                            Some(s) if !ready && b.sigactions()[s - 1].flags & SA_RESTART
-                                == 0 => Action::Return((-EINTR) as i64),
+                            Some(s) if !(ready && b.tty().lines().len() > 0) && b.sigactions()[s
+                                - 1].flags & SA_RESTART == 0 => Action::Return((-EINTR) as i64),
                             _ => Action::Restart,
                         },
                     ]
@@ -3036,7 +3037,8 @@ pub open spec fn polled(
 
 /// What a `ppoll` of `entries` at `fds`, which waited while another process
 /// ran, does once it has them again: it is done if one returns events, or
-/// if `expired`; otherwise it waits on, keeping them, until `end`.
+/// if `expired`; otherwise a caught signal interrupts it; otherwise it waits
+/// on, keeping them, until `end`.
 pub open spec fn repolled(
     entries: Seq<u8>,
     b: KernelState,
@@ -3047,6 +3049,10 @@ pub open spec fn repolled(
 ) -> bool {
     if poll_ready(b, entries) > 0 || expired {
         poll_done(entries, b, fds, actions)
+    } else if next_caught(b.signals(), b.blocked(), b.sigactions(), 1) is Some {
+        // A caught signal, with no entry ready, interrupts it, as
+        // ERESTARTNOHAND.
+        actions == seq![Action::Return((-EINTR) as i64)] && b.pending() == Pending::Nothing
     } else {
         &&& b.pollfds() == entries
         &&& b.pending() == Pending::Polling { fds, end }
@@ -10354,7 +10360,8 @@ fn resume(state: &mut KernelState, wait: Option<WaitFor>) -> (actions: Vec<Actio
         procs::On::Console { ready, .. } => {
             let mut actions = Vec::new();
             let r = match c {
-                Some(s) => if !ready && state.sigactions[(s - 1) as usize].flags & SA_RESTART == 0 {
+                Some(s) => if !(ready && state.tty.has_line()) && state.sigactions[(s
+                    - 1) as usize].flags & SA_RESTART == 0 {
                     Action::Return(-EINTR)
                 } else {
                     Action::Restart
@@ -14186,6 +14193,11 @@ fn poll_again(state: &mut KernelState, fds: u64, end: Option<u64>, expired: bool
         return poll_finish(state, fds);
     }
     let mut actions = Vec::new();
+    if next_caught_of(state.signals, state.blocked, &state.sigactions).is_some() {
+        state.pending = Pending::Nothing;
+        actions.push(Action::Return(-EINTR));
+        return actions;
+    }
     state.pending = Pending::Polling { fds, end };
     actions.push(
         match end {
