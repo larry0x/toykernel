@@ -1574,7 +1574,7 @@ pub open spec fn exit_spec(
         let zs = procs::adopt_zombies(a.zombies(), a.pid()).push(
             Zombie { pid: a.pid(), ppid: a.ppid(), status, pgid: a.job().pgid },
         );
-        let rp = procs::adopt_procs(a.procs(), a.pid());
+        let rp = notify(procs::adopt_procs(a.procs(), a.pid()), a.ppid());
         if forall|k: int|
             0 <= k < a.procs().len() ==> !procs::runnable(#[trigger] a.procs()[k], zs) {
             actions == seq![Action::Halt] && b == a
@@ -3509,13 +3509,9 @@ pub open spec fn kill_spec(
     } else if target != -1 && !ok {
         refused(a, b, EPERM, actions)
     } else {
-        let signals = if me {
-            sent(a.signals(), discards(a.blocked(), a.sigactions(), a.pid() == INIT, sig), sig)
-        } else {
-            a.signals()
-        };
-        // The other processes it ends, end, each forgotten by the HAL.
-        let (procs3, zombies3, ppid3, ctty3, ended) = kill_from(
+        // The other processes it ends, end, each forgotten by the HAL; the
+        // caller gets SIGCHLD for each child among them.
+        let (procs3, zombies3, ppid3, ctty3, signals3, ended) = kill_from(
             a,
             target,
             sig,
@@ -3523,9 +3519,15 @@ pub open spec fn kill_spec(
             a.zombies(),
             a.ppid(),
             a.ctty(),
+            a.signals(),
             0,
             Seq::empty(),
         );
+        let signals = if me {
+            sent(signals3, discards(a.blocked(), a.sigactions(), a.pid() == INIT, sig), sig)
+        } else {
+            signals3
+        };
         let reaps = ended.map_values(|pid: u32| Action::Reap(pid));
         let (rest, fatal) = delivery(signals, a.blocked(), a.sigactions(), a.pid() == INIT, 1);
         &&& actions.len() >= reaps.len() && actions.take(reaps.len() as int) == reaps
@@ -3538,9 +3540,9 @@ pub open spec fn kill_spec(
             },
             // The caller ends, by the signal.
             Some(s) => exists|m: KernelState| #[trigger]
-                but_signals(a, m) && m.signals() == a.signals() && m.procs() == procs3
-                    && m.zombies() == zombies3 && m.ppid() == ppid3 && m.ctty() == ctty3
-                    && m.pending() == Pending::Nothing && exit_spec(
+                but_signals(a, m) && m.signals() == signals3 && m.procs() == procs3 && m.zombies()
+                    == zombies3 && m.ppid() == ppid3 && m.ctty() == ctty3 && m.pending()
+                    == Pending::Nothing && exit_spec(
                     m,
                     b,
                     s as u16,
@@ -5657,11 +5659,20 @@ fn kill(state: &mut KernelState, target: i32, sig: u64) -> (actions: Vec<Action>
             same_fs(a, *state),
             state.tty() == a.tty(),
             but_signals(a, *state),
-            state.signals() == a.signals(),
             sig <= NSIG,
             k <= state.procs@.len(),
-            kill_from(a, target, sig, a.procs(), a.zombies(), a.ppid(), a.ctty(), 0, Seq::empty())
-                == kill_from(
+            kill_from(
+                a,
+                target,
+                sig,
+                a.procs(),
+                a.zombies(),
+                a.ppid(),
+                a.ctty(),
+                a.signals(),
+                0,
+                Seq::empty(),
+            ) == kill_from(
                 a,
                 target,
                 sig,
@@ -5669,6 +5680,7 @@ fn kill(state: &mut KernelState, target: i32, sig: u64) -> (actions: Vec<Action>
                 state.zombies(),
                 state.ppid(),
                 state.ctty(),
+                state.signals(),
                 k as int,
                 ended@,
             ),
@@ -5745,9 +5757,10 @@ fn kill(state: &mut KernelState, target: i32, sig: u64) -> (actions: Vec<Action>
             state.zombies(),
             state.ppid(),
             state.ctty(),
+            state.signals(),
             k as int,
             ended@,
-        ) == (state.procs(), state.zombies(), state.ppid(), state.ctty(), ended@));
+        ) == (state.procs(), state.zombies(), state.ppid(), state.ctty(), state.signals(), ended@));
     }
     let mine = if me {
         let drop = sig != 0 && discards_of(
@@ -8493,11 +8506,210 @@ fn wait4(state: &mut KernelState, args: [u64; 6]) -> (actions: Vec<Action>)
     block(state, Some(WaitFor { want, status, rusage }))
 }
 
+/// The pending signals `signals` of a process that blocks `blocked`, with
+/// `actions`, init if `init`, once a child of it ends: `SIGCHLD` sent, as
+/// Linux's `do_notify_parent` sends it, and [`sent`] says.
+/// shortcut: a parent that ignores SIGCHLD, or asks SA_NOCLDWAIT, still
+/// gets zombies, which Linux would reap at once; reap them when a program
+/// relies on it.
+pub open spec fn chld(signals: u64, blocked: u64, actions: Seq<SigAction>, init: bool) -> u64 {
+    sent(signals, discards(blocked, actions, init, SIGCHLD), SIGCHLD)
+}
+
+/// Process `p`, once a child of it ends.
+pub open spec fn notified(p: Proc) -> Proc {
+    Proc { signals: chld(p.signals, p.blocked, p.sigactions@, p.pid == INIT), ..p }
+}
+
+/// `procs`, once a child of process `ppid` ends.
+pub open spec fn notify(procs: Seq<Proc>, ppid: u32) -> Seq<Proc> {
+    procs.map_values(
+        |p: Proc|
+            if p.pid == ppid {
+                notified(p)
+            } else {
+                p
+            },
+    )
+}
+
+/// Whether `b` is `a` once a child of process `ppid` ends: `ppid`, running
+/// or not, gets `SIGCHLD`.
+pub open spec fn told(a: KernelState, b: KernelState, ppid: u32) -> bool {
+    &&& b.procs() == notify(a.procs(), ppid)
+    &&& b.signals() == if a.pid() == ppid {
+        chld(a.signals(), a.blocked(), a.sigactions(), a.pid() == INIT)
+    } else {
+        a.signals()
+    }
+    &&& b.pid() == a.pid() && b.ppid() == a.ppid() && b.ids() == a.ids()
+    &&& b.blocked() == a.blocked() && b.memory() == a.memory() && b.cwd() == a.cwd()
+    &&& b.sigactions() == a.sigactions() && b.job() == a.job() && b.next_pid() == a.next_pid()
+    &&& b.pending() == a.pending() && b.ticks() == a.ticks() && b.zombies() == a.zombies()
+    &&& b.ctty() == a.ctty()
+    &&& forall|d: int| 0 <= d < MAX_FDS ==> #[trigger] b.files().fd(d) == a.files().fd(d)
+}
+
+/// Whether `b` is `a` once its running process, which is not init, ends
+/// with `status`, and process `k` runs in its place, as [`torn_down`] says,
+/// and its parent gets `SIGCHLD`.
+pub open spec fn retired(a: KernelState, b: KernelState, k: int, status: u16) -> bool {
+    let zs = procs::adopt_zombies(a.zombies(), a.pid()).push(
+        Zombie { pid: a.pid(), ppid: a.ppid(), status, pgid: a.job().pgid },
+    );
+    let rp = notify(procs::adopt_procs(a.procs(), a.pid()), a.ppid());
+    &&& runs(b, rp[k]) && b.procs() == rp.remove(k) && b.zombies() == zs
+    &&& b.next_pid() == a.next_pid() && b.ctty() == released(a)
+    &&& b.pending() == Pending::Nothing && b.ticks() == 0
+}
+
+/// Sending SIGCHLD, which is ignored by default, keeps the signals settled.
+proof fn lemma_settled_chld(signals: u64, blocked: u64, actions: Seq<SigAction>, init: bool)
+    requires
+        settled(signals, blocked, actions, init),
+    ensures
+        settled(chld(signals, blocked, actions, init), blocked, actions, init),
+{
+    let s2 = chld(signals, blocked, actions, init);
+    if !discards(blocked, actions, init, SIGCHLD) {
+        assert forall|g: u64|
+            1 <= g <= NSIG && #[trigger] (s2 & !blocked & sig_bit(g)) != 0 implies catches(
+            actions[g - 1].handler,
+        ) || (actions[g - 1].handler == SIG_DFL.handler && stops(g) && !init) by {
+            let (x, y) = ((SIGCHLD - 1) as u64, (g - 1) as u64);
+            assert(s2 & !blocked & sig_bit(g) == (signals | (1u64 << x)) & !blocked & (1u64 << y));
+            assert(((signals | (1u64 << x)) & !blocked & (1u64 << y)) != 0 ==> (x == y && blocked
+                & (1u64 << x) == 0) || (signals & !blocked & (1u64 << y)) != 0) by (bit_vector)
+                requires
+                    x < 64,
+                    y < 64,
+            ;
+            if g != SIGCHLD {
+                assert(signals & !blocked & sig_bit(g) != 0);
+            }
+        }
+    }
+}
+
+/// Sends `SIGCHLD` to process `ppid`, running or not, as [`told`] says.
+fn notify_parent(state: &mut KernelState, ppid: u32)
+    requires
+        old(state).wf(),
+    ensures
+        final(state).wf(),
+        same_fs(*old(state), *final(state)),
+        final(state).tty() == old(state).tty(),
+        told(*old(state), *final(state), ppid),
+{
+    let ghost a = *state;
+    proof {
+        reveal(ids_ok);
+    }
+    if state.pid == ppid {
+        let drop = discards_of(state.blocked, &state.sigactions, state.pid == INIT, SIGCHLD);
+        state.signals = sent_of(state.signals, drop, SIGCHLD);
+        proof {
+            reveal(signals_ok);
+            lemma_settled_chld(a.signals, a.blocked, a.sigactions@, a.pid == INIT);
+            assert forall|j: int| 0 <= j < a.procs@.len() implies #[trigger] a.procs@[j].pid
+                != ppid by {}
+            assert(notify(a.procs(), ppid) =~= a.procs());
+        }
+        return;
+    }
+    match procs::index_of(&state.procs, ppid) {
+        None => {
+            proof {
+                assert(notify(a.procs(), ppid) =~= a.procs());
+            }
+        },
+        Some(j) => {
+            let ghost before = state.procs@;
+            let mut q = state.procs.remove(j);
+            let drop = discards_of(q.blocked, &q.sigactions, q.pid == INIT, SIGCHLD);
+            q.signals = sent_of(q.signals, drop, SIGCHLD);
+            let ghost r = q;
+            state.procs.insert(j, q);
+            proof {
+                assert(state.procs@ =~= before.update(j as int, r));
+                assert(r == notified(before[j as int]));
+                assert forall|i: int|
+                    0 <= i < before.len() && i != j implies #[trigger] before[i].pid != ppid by {
+                    assert(before[i].pid != before[j as int].pid);
+                }
+                assert(state.procs@ =~= notify(before, ppid));
+                lemma_table_reshape(
+                    a.pid,
+                    a.ppid,
+                    before,
+                    a.zombies@,
+                    a.next_pid,
+                    a.frames,
+                    a.memory,
+                    a.files,
+                    a.fs,
+                    a.kernel@,
+                    state.procs@,
+                );
+                reveal(signals_ok);
+                lemma_settled_chld(
+                    before[j as int].signals,
+                    before[j as int].blocked,
+                    before[j as int].sigactions@,
+                    before[j as int].pid == INIT,
+                );
+                lemma_signals_update(
+                    a.signals,
+                    a.blocked,
+                    a.sigactions@,
+                    a.pid,
+                    before,
+                    j as int,
+                    r,
+                );
+            }
+        },
+    }
+}
+
+/// Ends the running process with `status`, and runs process `k` in its
+/// place, as [`retired`] says: its parent gets `SIGCHLD`; returns what
+/// process `k` waits on.
+fn retire(state: &mut KernelState, k: usize, status: u16) -> (w: Option<WaitFor>)
+    requires
+        old(state).wf(),
+        old(state).pid() != INIT,
+        k < old(state).procs().len(),
+    ensures
+        final(state).wf(),
+        same_fs(*old(state), *final(state)),
+        final(state).tty() == old(state).tty(),
+        retired(*old(state), *final(state), k as int, status),
+        w == old(state).procs()[k as int].wait,
+{
+    let ghost a = *state;
+    let ppid = state.ppid;
+    let w = teardown(state, k, status);
+    let ghost m = *state;
+    notify_parent(state, ppid);
+    proof {
+        let rp = procs::adopt_procs(a.procs(), a.pid());
+        let rp2 = notify(rp, a.ppid());
+        assert(rp2.remove(k as int) =~= notify(rp.remove(k as int), a.ppid()));
+        assert(rp2[k as int] == if rp[k as int].pid == a.ppid() {
+            notified(rp[k as int])
+        } else {
+            rp[k as int]
+        });
+    }
+    w
+}
+
 /// Whether `b` is `a` once its running process, which is not init, ends
 /// with `status`, and process `k` runs in its place: the running process
 /// becomes a zombie, its children go to init, its memory and descriptors
 /// go, and the console no longer controls its session if it led it.
-pub open spec fn retired(a: KernelState, b: KernelState, k: int, status: u16) -> bool {
+pub open spec fn torn_down(a: KernelState, b: KernelState, k: int, status: u16) -> bool {
     let zs = procs::adopt_zombies(a.zombies(), a.pid()).push(
         Zombie { pid: a.pid(), ppid: a.ppid(), status, pgid: a.job().pgid },
     );
@@ -8513,7 +8725,7 @@ pub open spec fn retired(a: KernelState, b: KernelState, k: int, status: u16) ->
 /// longer controls its session if it led it; the running process goes on.
 pub open spec fn reaped(a: KernelState, b: KernelState, k: int, status: u16) -> bool {
     let p = a.procs()[k];
-    &&& b.procs() == procs::adopt_procs(a.procs().remove(k), p.pid)
+    &&& b.procs() == notify(procs::adopt_procs(a.procs().remove(k), p.pid), p.ppid)
     &&& b.zombies() == procs::adopt_zombies(a.zombies(), p.pid).push(
         Zombie { pid: p.pid, ppid: p.ppid, status, pgid: p.job.pgid },
     )
@@ -8529,7 +8741,12 @@ pub open spec fn reaped(a: KernelState, b: KernelState, k: int, status: u16) -> 
     }
     &&& b.pid() == a.pid() && b.ids() == a.ids() && b.blocked() == a.blocked()
     &&& b.memory() == a.memory() && b.cwd() == a.cwd() && b.sigactions() == a.sigactions()
-    &&& b.job() == a.job() && b.signals() == a.signals() && b.next_pid() == a.next_pid()
+    &&& b.job() == a.job() && b.next_pid() == a.next_pid()
+    &&& b.signals() == if a.pid() == p.ppid {
+        chld(a.signals(), a.blocked(), a.sigactions(), a.pid() == INIT)
+    } else {
+        a.signals()
+    }
     &&& b.pending() == a.pending() && b.ticks() == a.ticks()
     &&& forall|d: int| 0 <= d < MAX_FDS ==> #[trigger] b.files().fd(d) == a.files().fd(d)
 }
@@ -8555,17 +8772,18 @@ pub open spec fn kill_from(
     zombies: Seq<Zombie>,
     ppid: u32,
     ctty: Option<Ctty>,
+    signals: u64,
     k: int,
     done: Seq<u32>,
-) -> (Seq<Proc>, Seq<Zombie>, u32, Option<Ctty>, Seq<u32>)
+) -> (Seq<Proc>, Seq<Zombie>, u32, Option<Ctty>, u64, Seq<u32>)
     decreases procs.len() - k,
 {
     if k < 0 || k >= procs.len() {
-        (procs, zombies, ppid, ctty, done)
+        (procs, zombies, ppid, ctty, signals, done)
     } else {
         let p = procs[k];
         if !(kill_selects(a, target, p.pid, p.job.pgid) && may_signal(a, p.uid, p.euid)) {
-            kill_from(a, target, sig, procs, zombies, ppid, ctty, k + 1, done)
+            kill_from(a, target, sig, procs, zombies, ppid, ctty, signals, k + 1, done)
         } else {
             let init = p.pid == INIT;
             let (rest, fatal) = delivery(
@@ -8584,6 +8802,7 @@ pub open spec fn kill_from(
                     zombies,
                     ppid,
                     ctty,
+                    signals,
                     k + 1,
                     done,
                 ),
@@ -8591,7 +8810,7 @@ pub open spec fn kill_from(
                     a,
                     target,
                     sig,
-                    procs::adopt_procs(procs.remove(k), p.pid),
+                    notify(procs::adopt_procs(procs.remove(k), p.pid), p.ppid),
                     procs::adopt_zombies(zombies, p.pid).push(
                         Zombie { pid: p.pid, ppid: p.ppid, status: s as u16, pgid: p.job.pgid },
                     ),
@@ -8604,6 +8823,12 @@ pub open spec fn kill_from(
                         None
                     } else {
                         ctty
+                    },
+                    // The caller gets SIGCHLD for a child it ends.
+                    if p.ppid == a.pid() {
+                        chld(signals, a.blocked(), a.sigactions(), a.pid() == INIT)
+                    } else {
+                        signals
                     },
                     k,
                     done.push(p.pid),
@@ -8661,14 +8886,23 @@ fn reap(state: &mut KernelState, k: usize, status: u16)
         assert(m.procs() =~= s1.push(o));
         let rp = procs::adopt_procs(m.procs(), p.pid);
         assert(rp =~= procs::adopt_procs(s1, p.pid).push(procs::adopted(o, p.pid)));
-        assert(rp.remove(j as int) =~= procs::adopt_procs(s1, p.pid));
+        let rp2 = notify(rp, p.ppid);
+        assert(rp2 =~= notify(procs::adopt_procs(s1, p.pid), p.ppid).push(rp2[j as int]));
+        assert(rp2.remove(j as int) =~= notify(procs::adopt_procs(s1, p.pid), p.ppid));
         assert(m.pid() == p.pid && m.ppid() == p.ppid && m.job() == p.job);
+        assert(o.pid == a.pid() && o.signals == a.signals() && o.blocked == a.blocked()
+            && o.sigactions@ == a.sigactions());
+        assert(rp2[j as int].signals == if a.pid() == p.ppid {
+            chld(a.signals(), a.blocked(), a.sigactions(), a.pid() == INIT)
+        } else {
+            a.signals()
+        });
     }
 }
 
 /// Ends the running process with `status`, and runs process `k` in its
-/// place, as [`retired`] says; returns what process `k` waits on.
-fn retire(state: &mut KernelState, k: usize, status: u16) -> (w: Option<WaitFor>)
+/// place, as [`torn_down`] says; returns what process `k` waits on.
+fn teardown(state: &mut KernelState, k: usize, status: u16) -> (w: Option<WaitFor>)
     requires
         old(state).wf(),
         old(state).pid() != INIT,
@@ -8677,7 +8911,7 @@ fn retire(state: &mut KernelState, k: usize, status: u16) -> (w: Option<WaitFor>
         final(state).wf(),
         same_fs(*old(state), *final(state)),
         final(state).tty() == old(state).tty(),
-        retired(*old(state), *final(state), k as int, status),
+        torn_down(*old(state), *final(state), k as int, status),
         w == old(state).procs()[k as int].wait,
 {
     let zs = {
@@ -8836,13 +9070,14 @@ fn exit_process(state: &mut KernelState, status: u16) -> (actions: Vec<Action>)
     let ghost r = rest@;
     actions.append(&mut rest);
     proof {
-        let rpa = procs::adopt_procs(a.procs(), a.pid());
+        let rpa = notify(procs::adopt_procs(a.procs(), a.pid()), a.ppid());
         let zsa = procs::adopt_zombies(a.zombies(), a.pid()).push(
             Zombie { pid: a.pid(), ppid: a.ppid(), status, pgid: a.job().pgid },
         );
         assert(zs@ == zsa);
         assert(actions@.drop_first() =~= r);
-        assert(rpa[k as int] == procs::adopted(a.procs()[k as int], a.pid()));
+        assert(rpa[k as int].pid == a.procs()[k as int].pid && rpa[k as int].wait
+            == a.procs()[k as int].wait);
         assert(procs::chosen(a.procs(), zsa, k as int));
         assert(!(forall|j: int|
             0 <= j < a.procs().len() ==> !procs::runnable(#[trigger] a.procs()[j], zsa)));
@@ -16126,5 +16361,64 @@ mod tests {
         // A frame the HAL cannot read back ends the process by SIGSEGV.
         syscall(&mut state, SYS_RT_SIGRETURN, [0; 6]);
         assert_eq!(copied_in(&mut state, &[]), collected(SIGSEGV as u16));
+    }
+
+    #[test]
+    fn a_parent_gets_sigchld_when_its_child_ends() {
+        let mut state = state();
+        let chld = 1u64 << (SIGCHLD - 1);
+        // With the default action, SIGCHLD is discarded.
+        run_child(&mut state);
+        syscall(&mut state, SYS_EXIT, [0; 6]);
+        step(&mut state, Event::Copied { len: 4 });
+        assert_eq!(state.signals, 0);
+        // Blocked, it stays pending.
+        state.blocked = chld;
+        run_child(&mut state);
+        syscall(&mut state, SYS_EXIT, [0; 6]);
+        step(&mut state, Event::Copied { len: 4 });
+        assert_eq!(state.signals, chld);
+        // Caught, its handler runs once the wait returns.
+        state.blocked = 0;
+        state.signals = 0;
+        set_action(&mut state, SIGCHLD, 0x40_1234, 0, 0);
+        let child = run_child(&mut state);
+        assert_eq!(syscall(&mut state, SYS_EXIT, [0; 6]), collected(0));
+        assert_eq!(
+            step(&mut state, Event::Copied { len: 4 }),
+            [
+                Action::Return(child as i64),
+                Action::Deliver {
+                    sig: SIGCHLD,
+                    handler: 0x40_1234,
+                    restorer: 0x40_5678,
+                    mask: 0,
+                    info: false
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn ending_a_child_by_a_signal_sends_its_parent_sigchld() {
+        let mut state = state();
+        set_action(&mut state, SIGCHLD, 0x40_1234, 0, 0);
+        let child = fork(&mut state);
+        // The caller ends its child: its kill returns, then its handler
+        // runs.
+        assert_eq!(
+            syscall(&mut state, SYS_KILL, [child as u64, SIGTERM, 0, 0, 0, 0]),
+            [
+                Action::Reap(child),
+                Action::Return(0),
+                Action::Deliver {
+                    sig: SIGCHLD,
+                    handler: 0x40_1234,
+                    restorer: 0x40_5678,
+                    mask: 0,
+                    info: false
+                }
+            ]
+        );
     }
 }
