@@ -111,8 +111,17 @@ pub struct Job {
     pub execed: bool,
 }
 
+/// How a process that is not running stopped: by signal `sig`; `waited`
+/// once a `wait4` with `WUNTRACED` reported it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stop {
+    pub sig: u64,
+    pub waited: bool,
+}
+
 /// A process that is not running: ready to run, or blocked in `wait4` if
-/// `wait` says so.
+/// `wait` says so, or stopped if `stopped` says so, which it never runs
+/// while.
 pub struct Proc {
     pub pid: u32,
     pub ppid: u32,
@@ -129,6 +138,7 @@ pub struct Proc {
     pub job: Job,
     /// The pending signals: bit `n - 1` for signal `n`.
     pub signals: u64,
+    pub stopped: Option<Stop>,
 }
 
 /// A process that exited with status `code`, which its parent has not
@@ -201,10 +211,11 @@ pub open spec fn proc_for(procs: Seq<Proc>, parent: u32, want: Want) -> bool {
         )
 }
 
-/// Whether process `p` may run: it is not blocked in `wait4`, or a child it
-/// waits for exited.
+/// Whether process `p` may run: it is not stopped, and not blocked in
+/// `wait4`, or a child it waits for exited, or a signal it catches
+/// interrupts the wait.
 pub open spec fn runnable(p: Proc, zombies: Seq<Zombie>) -> bool {
-    match p.wait {
+    p.stopped is None && match p.wait {
         None => true,
         Some(w) => zombie_for(zombies, p.pid, w.want) || caught(p),
     }
@@ -264,6 +275,7 @@ pub open spec fn adopted(p: Proc, pid: u32) -> Proc {
             sigactions: p.sigactions,
             job: p.job,
             signals: p.signals,
+            stopped: p.stopped,
         }
     } else {
         p
@@ -595,7 +607,7 @@ pub(in crate::core) fn first_runnable(procs: &[Proc], zombies: &[Zombie]) -> (r:
         proof {
             reveal(caught);
         }
-        let ready = match procs[k].wait {
+        let ready = procs[k].stopped.is_none() && match procs[k].wait {
             None => true,
             Some(w) => find_zombie(zombies, procs[k].pid, w.want).is_some()
                 || super::kernel::next_caught_of(
@@ -723,6 +735,7 @@ pub(in crate::core) fn adopt(procs: &mut Vec<Proc>, pid: u32)
                 sigactions: p.sigactions,
                 job: p.job,
                 signals: p.signals,
+                stopped: p.stopped,
             };
             procs.insert(k, q);
         }

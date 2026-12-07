@@ -8640,6 +8640,7 @@ fn fork(state: &mut KernelState, args: [u64; 6]) -> (actions: Vec<Action>)
                 job: Job { execed: false, ..state.job },
                 // As Linux's fork leaves the child none pending.
                 signals: 0,
+                stopped: None,
             };
             let ghost kid = child;
             state.procs.push(child);
@@ -8774,7 +8775,7 @@ pub open spec fn switched(a: KernelState, b: KernelState, k: int, w: Option<Wait
     &&& o.pid == a.pid() && o.ppid == a.ppid() && o.wait == w
     &&& (o.uid, o.euid, o.gid, o.egid) == a.ids() && o.blocked == a.blocked()
     &&& o.memory == a.memory() && o.cwd == a.cwd() && o.sigactions@ == a.sigactions()
-    &&& o.job == a.job() && o.signals == a.signals()
+    &&& o.job == a.job() && o.signals == a.signals() && o.stopped is None
     &&& forall|d: int| 0 <= d < MAX_FDS ==> #[trigger] o.fds.fd(d) == a.files().fd(d)
     &&& b.zombies() == a.zombies() && b.next_pid() == a.next_pid() && b.ctty() == a.ctty()
     &&& b.pending() == Pending::Nothing && b.ticks() == 0
@@ -8826,6 +8827,7 @@ fn switch_to(state: &mut KernelState, k: usize, w: Option<WaitFor>) -> (r: (u32,
         sigactions,
         job,
         signals,
+        stopped: _,
     } = state.procs.remove(k);
     let mut m = memory;
     core::mem::swap(&mut state.memory, &mut m);
@@ -8845,6 +8847,7 @@ fn switch_to(state: &mut KernelState, k: usize, w: Option<WaitFor>) -> (r: (u32,
         sigactions: state.sigactions,
         job: state.job,
         signals: state.signals,
+        stopped: None,
     };
     let ghost o = out;
     state.procs.push(out);
@@ -9421,6 +9424,7 @@ fn teardown(state: &mut KernelState, k: usize, status: u16) -> (w: Option<WaitFo
         sigactions,
         job,
         signals,
+        stopped: _,
     } = state.procs.remove(k);
     let mut m = memory;
     core::mem::swap(&mut state.memory, &mut m);
@@ -16751,6 +16755,21 @@ mod tests {
                 bytes: vec![(status & 0xff) as u8, (status >> 8) as u8, 0, 0],
             },
         ]
+    }
+
+    #[test]
+    fn a_stopped_process_never_runs() {
+        let mut state = state();
+        let child = fork(&mut state);
+        state.procs[0].stopped = Some(procs::Stop {
+            sig: SIGSTOP,
+            waited: false,
+        });
+        // Its parent waits for it: no process can run.
+        assert_eq!(
+            syscall(&mut state, SYS_WAIT4, [child as u64, 0, 0, 0, 0, 0]),
+            [Action::Halt]
+        );
     }
 
     #[test]
