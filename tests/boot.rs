@@ -336,7 +336,7 @@ fn differ_dialogue(cmdline: &str, steps: &[(&str, &[u8])]) -> String {
 /// checks that the programs print the same on each, as [`programs`] says.
 /// Returns what they print.
 fn differ(cmdline: &str, input: &[u8]) -> String {
-    let ours = programs(&boot_typing(cmdline, input));
+    let ours = programs(&boot_typed(cmdline, input));
     let theirs = programs(&run_typing(linux(cmdline), input));
     assert_eq!(ours, theirs, "the kernel's, then Linux's");
     ours
