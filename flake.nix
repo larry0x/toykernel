@@ -178,6 +178,11 @@
       # the kernel embeds. The binary cache serves it for every system, so no
       # aarch64 Linux builder is needed.
       busybox = nixpkgs.legacyPackages.aarch64-linux.pkgsStatic.busybox;
+
+      # nixpkgs' Linux for aarch64, which the differential tests boot with
+      # the same initramfs, to compare its output with the kernel's. The
+      # binary cache serves it too.
+      linux = nixpkgs.legacyPackages.aarch64-linux.linux;
     in
     {
       checks = forEachSystem (pkgs: {
@@ -197,9 +202,9 @@
 
       # Two dev shells. The shared CI jobs (format, lint, test) run in the
       # default one, which holds only what they need, verusfmt included. The kernel recipes and
-      # the kernel CI job run in `kernel`, which adds Verus, QEMU, and
-      # BusyBox's path; its TOYKERNEL_SHELL variable tells the recipes they
-      # already run in it.
+      # the kernel CI job run in `kernel`, which adds Verus, QEMU, BusyBox's
+      # path, and Linux's image; its TOYKERNEL_SHELL variable tells the
+      # recipes they already run in it.
       devShells = forEachSystem (
         pkgs:
         let
@@ -218,6 +223,7 @@
             env = {
               TOYKERNEL_SHELL = "kernel";
               TOYKERNEL_BUSYBOX = "${busybox}/bin/busybox";
+              TOYKERNEL_LINUX = "${linux}/Image";
             };
           };
         }
