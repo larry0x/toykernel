@@ -26,15 +26,229 @@ pub const PIPE_SIZE: u64 = 65536;
 /// `PIPE_BUF`, a page on Linux.
 pub const PIPE_BUF: u64 = 4096;
 
-/// The most pipes: as many as open files, as each in use has one.
-pub const MAX_PIPES: usize = MAX_FDS;
+/// The most pipes at once, which bounds the memory their bytes take to
+/// 1 MiB of the kernel's heap; `pipe2` gives `ENFILE` beyond, as Linux's
+/// does beyond its pipe limits.
+/// shortcut: at most 16 pipes, where Linux bounds pipes by each user's
+/// pages; raise it with the kernel's heap.
+pub const MAX_PIPES: usize = 16;
 
-/// A pipe: the bytes written to it and not yet read, oldest first, and the
-/// owner `fstat` reports, who made it.
+/// Where byte `i` of a ring buffer of [`PIPE_SIZE`] bytes starting at
+/// `start` is.
+pub open spec fn ring(start: int, i: int) -> int {
+    if start + i < PIPE_SIZE {
+        start + i
+    } else {
+        start + i - PIPE_SIZE
+    }
+}
+
+/// A pipe: the bytes written to it and not yet read, oldest first, in a
+/// ring buffer of [`PIPE_SIZE`] bytes, allocated once something is
+/// written, from `start`, `len` of them; and the owner `fstat` reports,
+/// who made it.
 pub struct Pipe {
-    pub buf: Vec<u8>,
+    pub data: Vec<u8>,
+    pub start: usize,
+    pub len: usize,
     pub uid: u32,
     pub gid: u32,
+}
+
+impl Pipe {
+    /// The bytes the pipe holds, oldest first.
+    pub closed spec fn bytes(&self) -> Seq<u8> {
+        Seq::new(self.len as nat, |i: int| self.data@[ring(self.start as int, i)])
+    }
+
+    /// The buffer holds what [`Pipe::bytes`] says: its start is in it, and
+    /// it holds at most [`PIPE_SIZE`] bytes, any of them in a buffer of as
+    /// many.
+    pub closed spec fn ok(&self) -> bool {
+        &&& self.start < PIPE_SIZE
+        &&& self.len <= PIPE_SIZE
+        &&& self.len > 0 ==> self.data@.len() == PIPE_SIZE
+    }
+
+    /// A pipe holds at most [`PIPE_SIZE`] bytes.
+    pub proof fn lemma_len(&self)
+        requires
+            self.ok(),
+        ensures
+            self.bytes().len() <= PIPE_SIZE,
+    {
+    }
+
+    /// An empty pipe, owned by `uid` and `gid`.
+    pub(in crate::core) fn new(uid: u32, gid: u32) -> (r: Pipe)
+        ensures
+            r.ok(),
+            r.bytes() == Seq::<u8>::empty(),
+            r.uid == uid && r.gid == gid,
+    {
+        let r = Pipe { data: Vec::new(), start: 0, len: 0, uid, gid };
+        assert(r.bytes() =~= Seq::<u8>::empty());
+        r
+    }
+
+    /// How many bytes the pipe holds.
+    pub(in crate::core) fn held(&self) -> (r: u64)
+        requires
+            self.ok(),
+        ensures
+            r == self.bytes().len(),
+            r <= PIPE_SIZE,
+    {
+        self.len as u64
+    }
+
+    /// The first `n` bytes the pipe holds.
+    pub(in crate::core) fn take(&self, n: usize) -> (r: Vec<u8>)
+        requires
+            self.ok(),
+            n <= self.bytes().len(),
+        ensures
+            r@ == self.bytes().take(n as int),
+    {
+        let mut r = Vec::new();
+        let mut i = 0;
+        while i < n
+            invariant
+                self.ok(),
+                i <= n <= self.len,
+                r@ == self.bytes().take(i as int),
+            decreases n - i,
+        {
+            let at = if self.start + i < PIPE_SIZE as usize {
+                self.start + i
+            } else {
+                self.start + i - PIPE_SIZE as usize
+            };
+            r.push(self.data[at]);
+            i += 1;
+            assert(r@ =~= self.bytes().take(i as int));
+        }
+        r
+    }
+
+    /// Takes away the first `n` bytes the pipe holds.
+    pub(in crate::core) fn consume(&mut self, n: usize)
+        requires
+            old(self).ok(),
+            n <= old(self).bytes().len(),
+        ensures
+            final(self).ok(),
+            final(self).bytes() == old(self).bytes().skip(n as int),
+            final(self).uid == old(self).uid && final(self).gid == old(self).gid,
+    {
+        let ghost before = self.bytes();
+        self.start = if self.start + n < PIPE_SIZE as usize {
+            self.start + n
+        } else {
+            self.start + n - PIPE_SIZE as usize
+        };
+        self.len -= n;
+        assert(self.bytes() =~= before.skip(n as int));
+    }
+
+    /// Puts the first `got` bytes of `bytes` after the pipe's.
+    pub(in crate::core) fn push(&mut self, bytes: &[u8], got: usize)
+        requires
+            old(self).ok(),
+            got <= bytes@.len(),
+            old(self).bytes().len() + got <= PIPE_SIZE,
+        ensures
+            final(self).ok(),
+            final(self).bytes() == old(self).bytes() + bytes@.take(got as int),
+            final(self).uid == old(self).uid && final(self).gid == old(self).gid,
+    {
+        if got == 0 {
+            assert(bytes@.take(0) =~= Seq::<u8>::empty());
+            assert(self.bytes() + bytes@.take(0) =~= self.bytes());
+            return;
+        }
+        if self.data.len() != PIPE_SIZE as usize {
+            // Nothing held: a buffer of its own, at last.
+            let mut data = Vec::new();
+            while data.len() < PIPE_SIZE as usize
+                invariant
+                    data@.len() <= PIPE_SIZE,
+                decreases PIPE_SIZE - data@.len(),
+            {
+                data.push(0);
+            }
+            assert(self.bytes() =~= Seq::<u8>::empty());
+            self.data = data;
+            assert(self.bytes() =~= Seq::<u8>::empty());
+        }
+        let ghost before = self.bytes();
+        let mut k = 0;
+        while k < got
+            invariant
+                self.ok(),
+                self.data@.len() == PIPE_SIZE,
+                k <= got <= bytes@.len(),
+                self.len + got <= PIPE_SIZE,
+                before.len() == self.len,
+                forall|i: int|
+                    0 <= i < self.len ==> #[trigger] self.data@[ring(self.start as int, i)]
+                        == before[i],
+                forall|j: int|
+                    0 <= j < k ==> #[trigger] self.data@[ring(self.start as int, self.len + j)]
+                        == bytes@[j],
+            decreases got - k,
+        {
+            let at = if self.start + self.len + k < PIPE_SIZE as usize {
+                self.start + self.len + k
+            } else {
+                self.start + self.len + k - PIPE_SIZE as usize
+            };
+            let ghost data = self.data@;
+            self.data.set(at, bytes[k]);
+            proof {
+                assert forall|i: int| 0 <= i < self.len implies #[trigger] self.data@[ring(
+                    self.start as int,
+                    i,
+                )] == before[i] by {
+                    assert(ring(self.start as int, i) != at);
+                    assert(data[ring(self.start as int, i)] == before[i]);
+                }
+                assert forall|j: int| 0 <= j < k + 1 implies #[trigger] self.data@[ring(
+                    self.start as int,
+                    self.len + j,
+                )] == bytes@[j] by {
+                    if j < k {
+                        assert(ring(self.start as int, self.len + j) != at);
+                        assert(data[ring(self.start as int, self.len + j)] == bytes@[j]);
+                    }
+                }
+            }
+            k += 1;
+        }
+        let ghost n0 = self.len as int;
+        let ghost data = self.data@;
+        let ghost s0 = self.start as int;
+        assert(forall|i: int| 0 <= i < n0 ==> #[trigger] data[ring(s0, i)] == before[i]);
+        assert(forall|j: int| 0 <= j < got ==> #[trigger] data[ring(s0, n0 + j)] == bytes@[j]);
+        self.len += got;
+        let ghost t = bytes@.take(got as int);
+        assert forall|i: int| 0 <= i < n0 + got implies #[trigger] self.bytes()[i] == (before
+            + t)[i] by {
+            assert(self.bytes()[i] == data[ring(s0, i)]);
+            if i < n0 {
+                assert((before + t)[i] == before[i]);
+                assert(data[ring(s0, i)] == before[i]);
+            } else {
+                let j = i - n0;
+                assert((before + t)[i] == t[j]);
+                assert(t[j] == bytes@[j]);
+                assert(data[ring(s0, n0 + j)] == bytes@[j]);
+                assert(n0 + j == i);
+            }
+        }
+        assert(self.bytes().len() == (before + t).len());
+        assert(self.bytes() =~= before + bytes@.take(got as int));
+    }
 }
 
 /// Whether open file `f` is the write end of pipe `p` if `write`, else its

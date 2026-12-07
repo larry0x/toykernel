@@ -962,7 +962,7 @@ pub open spec fn wrote_chunk(
 /// Whether `b` has `a`'s pipes but pipe `p`, with `bytes` after its own.
 pub open spec fn appended(a: KernelState, b: KernelState, p: int, bytes: Seq<u8>) -> bool {
     &&& b.pipes().len() == a.pipes().len()
-    &&& b.pipes()[p].buf@ == a.pipes()[p].buf@ + bytes
+    &&& b.pipes()[p].bytes() == a.pipes()[p].bytes() + bytes
     &&& b.pipes()[p].uid == a.pipes()[p].uid && b.pipes()[p].gid == a.pipes()[p].gid
     &&& forall|q: int|
         0 <= q < a.pipes().len() && q != p ==> #[trigger] b.pipes()[q] == a.pipes()[q]
@@ -1001,7 +1001,7 @@ pub open spec fn pipe_write_spec(
     } else {
         MAX_RW_COUNT
     };
-    let k = pipe::fits(a.pipes()[p].buf@.len() as u64, n);
+    let k = pipe::fits(a.pipes()[p].bytes().len() as u64, n);
     if !pipe::has_end(a.files(), p, false) {
         epipe_spec(a, b, actions)
     } else if k == 0 {
@@ -1137,7 +1137,7 @@ pub open spec fn writev_to(
         },
         Some(p) => {
             let k = pipe::fits(
-                a.pipes()[p as int].buf@.len() as u64,
+                a.pipes()[p as int].bytes().len() as u64,
                 total(segments, 0, segments.len() as int) as u64,
             );
             let s = cut(segments, k as int);
@@ -1398,9 +1398,9 @@ impl KernelState {
         &&& self.pending matches Pending::WritevSegments { count, .. } ==> 1 <= count <= UIO_MAXIOV
         &&& self.pending matches Pending::WritevSegments { pipe: Some(p), .. } ==> p < MAX_PIPES
         &&& self.pending matches Pending::Write { asked, done, pipe: Some(p), .. } ==> p < MAX_PIPES
-            && self.pipes@[p as int].buf@.len() + asked - done <= PIPE_SIZE
+            && self.pipes@[p as int].bytes().len() + asked - done <= PIPE_SIZE
         &&& self.pending matches Pending::WritevData { next, off, pipe: Some(p), .. } ==> p
-            < MAX_PIPES && self.pipes@[p as int].buf@.len() + total(
+            < MAX_PIPES && self.pipes@[p as int].bytes().len() + total(
             self.segments@,
             next as int,
             self.segments@.len() as int,
@@ -1412,7 +1412,7 @@ impl KernelState {
             && user_range(fds, (8 * nfds) as u64)
         &&& self.pending matches Pending::SendOffset { pipe: Some(p), .. } ==> p < MAX_PIPES
         &&& self.pending matches Pending::SendData { asked, done, pipe: Some(p), .. } ==> p
-            < MAX_PIPES && self.pipes@[p as int].buf@.len() + asked - done <= PIPE_SIZE
+            < MAX_PIPES && self.pipes@[p as int].bytes().len() + asked - done <= PIPE_SIZE
         &&& self.pending matches Pending::SendData { start, pos, asked, done, .. } ==> asked
             <= MAX_RW_COUNT && done < asked && start + pos + asked <= self.initramfs_len
         &&& self.pollfds@.len() <= 8 * MAX_FDS
@@ -1435,11 +1435,11 @@ impl KernelState {
         &&& self.files.wf()
         &&& file::files_ok(self.fs, self.files)
         &&& self.pipes@.len() == MAX_PIPES
-        &&& forall|p: int| 0 <= p < MAX_PIPES ==> #[trigger] self.pipes@[p].buf@.len() <= PIPE_SIZE
+        &&& forall|p: int| 0 <= p < MAX_PIPES ==> #[trigger] self.pipes@[p].ok()
         &&& self.pending matches Pending::OpenPath { asked, .. } ==> asked <= PATH_MAX
         &&& self.exec_ok()
         &&& self.pending matches Pending::PipeRead { slot: pipe, asked } ==> pipe < MAX_PIPES
-            && asked <= self.pipes@[pipe as int].buf@.len()
+            && asked <= self.pipes@[pipe as int].bytes().len()
         &&& self.pending matches Pending::Read { offset, asked, .. } ==> offset + asked <= u64::MAX
             && asked <= MAX_RW_COUNT
         &&& self.pending matches Pending::Out { len } ==> len <= 0x7fff_ffff
@@ -1690,10 +1690,10 @@ impl KernelState {
         while pipes.len() < MAX_PIPES
             invariant
                 pipes@.len() <= MAX_PIPES,
-                forall|p: int| 0 <= p < pipes@.len() ==> #[trigger] pipes@[p].buf@.len() == 0,
+                forall|p: int| 0 <= p < pipes@.len() ==> #[trigger] pipes@[p].ok(),
             decreases MAX_PIPES - pipes@.len(),
         {
-            pipes.push(Pipe { buf: Vec::new(), uid: 0, gid: 0 });
+            pipes.push(Pipe::new(0, 0));
         }
         let ghost others = memory.others(frames);
         let state = KernelState {
@@ -2538,7 +2538,7 @@ pub open spec fn pipe_read_spec(
     } else {
         MAX_RW_COUNT
     };
-    let held = a.pipes()[p].buf@;
+    let held = a.pipes()[p].bytes();
     if count == 0 {
         actions == seq![Action::Return(0)] && b == a
     } else if held.len() > 0 {
@@ -2562,7 +2562,7 @@ pub open spec fn pipe_read_spec(
 /// Whether `b` has `a`'s pipes but the first `n` bytes of pipe `p`.
 pub open spec fn consumed(a: KernelState, b: KernelState, p: int, n: int) -> bool {
     &&& b.pipes().len() == a.pipes().len()
-    &&& b.pipes()[p].buf@ == a.pipes()[p].buf@.skip(n)
+    &&& b.pipes()[p].bytes() == a.pipes()[p].bytes().skip(n)
     &&& b.pipes()[p].uid == a.pipes()[p].uid && b.pipes()[p].gid == a.pipes()[p].gid
     &&& forall|q: int|
         0 <= q < a.pipes().len() && q != p ==> #[trigger] b.pipes()[q] == a.pipes()[q]
@@ -2638,7 +2638,7 @@ pub open spec fn pipe2_spec(
 /// process's effective IDs.
 pub open spec fn piped(a: KernelState, b: KernelState, p: int) -> bool {
     &&& b.pipes().len() == a.pipes().len()
-    &&& b.pipes()[p].buf@ == Seq::<u8>::empty()
+    &&& b.pipes()[p].bytes() == Seq::<u8>::empty()
     &&& b.pipes()[p].uid == a.ids().1 && b.pipes()[p].gid == a.ids().3
     &&& forall|q: int|
         0 <= q < a.pipes().len() && q != p ==> #[trigger] b.pipes()[q] == a.pipes()[q]
@@ -2730,7 +2730,7 @@ pub open spec fn send_start(
     let asked = send_len(count, pos, n.data_len as u64);
     match pipe {
         Some(p) => {
-            let room = (PIPE_SIZE - a.pipes()[p as int].buf@.len()) as u64;
+            let room = (PIPE_SIZE - a.pipes()[p as int].bytes().len()) as u64;
             if !pipe::has_end(a.files(), p as int, false) {
                 epipe_spec(a, b, actions)
             } else if room == 0 {
@@ -9471,26 +9471,18 @@ fn append(state: &mut KernelState, p: usize, bytes: &[u8], got: usize)
         old(state).wf(),
         p < MAX_PIPES,
         got <= bytes@.len(),
-        old(state).pipes()[p as int].buf@.len() + got <= PIPE_SIZE,
+        old(state).pipes()[p as int].bytes().len() + got <= PIPE_SIZE,
     ensures
         appended(*old(state), *final(state), p as int, bytes@.take(got as int)),
         old(state).but_pipes(*final(state)),
         final(state).pending() == old(state).pending(),
+        final(state).pipes().len() == MAX_PIPES,
+        forall|q: int| 0 <= q < MAX_PIPES ==> #[trigger] final(state).pipes()[q].ok(),
 {
     let ghost before = state.pipes@;
+    assert(state.pipes@[p as int].ok());
     let mut q = state.pipes.remove(p);
-    let ghost start = q.buf@;
-    let mut i = 0;
-    while i < got
-        invariant
-            i <= got <= bytes@.len(),
-            q.buf@ == start + bytes@.take(i as int),
-        decreases got - i,
-    {
-        q.buf.push(bytes[i]);
-        i += 1;
-        assert(q.buf@ =~= start + bytes@.take(i as int));
-    }
+    q.push(bytes, got);
     state.pipes.insert(p, q);
     proof {
         assert(state.pipes@ =~= before.update(p as int, q));
@@ -9559,7 +9551,7 @@ fn pipe_write(state: &mut KernelState, p: usize, address: u64, len: u64) -> (act
     if !pipe::end_of(&state.files, p, false) {
         return epipe(state);
     }
-    let k = pipe::fits_of(state.pipes[p].buf.len() as u64, n);
+    let k = pipe::fits_of(state.pipes[p].held(), n);
     let mut actions = Vec::new();
     if k == 0 {
         actions.push(Action::Return(-EAGAIN));
@@ -9684,7 +9676,7 @@ fn writev_into(state: &mut KernelState, segments: Vec<(u64, u64)>, pipe: Option<
                 sum += segments[i].1;
                 i += 1;
             }
-            let k = pipe::fits_of(state.pipes[p].buf.len() as u64, sum);
+            let k = pipe::fits_of(state.pipes[p].held(), sum);
             if k == 0 {
                 actions.push(Action::Return(-EAGAIN));
                 return actions;
@@ -15769,6 +15761,7 @@ fn offer_line(state: &mut KernelState, buf: u64, count: u64) -> (actions: Vec<Ac
 }
 
 /// Takes typed `bytes`, as [`input_spec`] says.
+#[verifier::spinoff_prover]
 fn input(state: &mut KernelState, bytes: &[u8]) -> (actions: Vec<Action>)
     requires
         old(state).wf(),
@@ -16371,7 +16364,7 @@ fn pipe_read(state: &mut KernelState, p: usize, buf: u64, count: u64, nonblock: 
         MAX_RW_COUNT
     };
     let mut actions = Vec::new();
-    let held = state.pipes[p].buf.len() as u64;
+    let held = state.pipes[p].held();
     if count == 0 {
         actions.push(Action::Return(0));
     } else if held > 0 {
@@ -16380,7 +16373,7 @@ fn pipe_read(state: &mut KernelState, p: usize, buf: u64, count: u64, nonblock: 
         } else {
             held
         };
-        let bytes = slice_prefix(state.pipes[p].buf.as_slice(), n as usize);
+        let bytes = state.pipes[p].take(n as usize);
         state.pending = Pending::PipeRead { slot: p, asked: n };
         actions.push(Action::CopyToUser { address: buf, bytes });
     } else if pipe::end_of(&state.files, p, true) {
@@ -16416,25 +16409,24 @@ fn pipe_consumed(state: &mut KernelState, len: u64, p: usize, asked: u64) -> (ac
         return actions;
     }
     let ghost before = state.pipes@;
+    assert(state.pipes@[p as int].ok());
     let mut q = state.pipes.remove(p);
-    let mut rest = Vec::new();
-    let mut i = copied as usize;
-    while i < q.buf.len()
-        invariant
-            copied <= i <= q.buf@.len(),
-            rest@ == q.buf@.subrange(copied as int, i as int),
-        decreases q.buf@.len() - i,
-    {
-        rest.push(q.buf[i]);
-        i += 1;
-        assert(rest@ =~= q.buf@.subrange(copied as int, i as int));
+    let ghost q0 = q;
+    assert(q0 == before[p as int]);
+    proof {
+        q0.lemma_len();
     }
-    let ghost old_q = q.buf@;
-    q.buf = rest;
+    assert(copied <= q0.bytes().len() <= PIPE_SIZE);
+    q.consume(copied as usize);
     state.pipes.insert(p, q);
     proof {
+        let a = *old(state);
         assert(state.pipes@ =~= before.update(p as int, q));
-        assert(q.buf@ =~= old_q.skip(copied as int));
+        assert(state.pipes().len() == a.pipes().len());
+        assert(state.pipes()[p as int] == q);
+        assert(q.bytes() == q0.bytes().skip(copied as int));
+        assert(consumed(a, *state, p as int, copied as int));
+        assert(a.but_pipes(*state));
     }
     actions.push(Action::Return(copied as i64));
     actions
@@ -16519,7 +16511,7 @@ fn pipe2(state: &mut KernelState, args: [u64; 6]) -> (actions: Vec<Action>)
         );
     }
     let ghost before = state.pipes@;
-    state.pipes.set(p, Pipe { buf: Vec::new(), uid: state.euid, gid: state.egid });
+    state.pipes.set(p, Pipe::new(state.euid, state.egid));
     state.pending = Pending::PipeFds { rd: d0, wr: d1 };
     let mut bytes = Vec::new();
     meta::push_le(&mut bytes, d0 as u64, 4);
@@ -16719,7 +16711,7 @@ fn send_start_exec(
         if !pipe::end_of(&state.files, p, false) {
             return epipe(state);
         }
-        let room = PIPE_SIZE - state.pipes[p].buf.len() as u64;
+        let room = PIPE_SIZE - state.pipes[p].held();
         if room == 0 {
             let mut actions = Vec::new();
             actions.push(Action::Return(-EAGAIN));
@@ -19466,6 +19458,43 @@ mod tests {
             [Action::Return(-EAGAIN)]
         );
         assert_eq!(write_all(&mut state, wr, &[b'z'; 10]), [Action::Return(10)]);
+    }
+
+    #[test]
+    fn a_pipe_keeps_its_bytes_in_order_around_its_buffer() {
+        let mut state = state();
+        let (rd, wr) = pipe(&mut state, 0);
+        let first: Vec<u8> = (0..65536u32).map(|i| (i % 251) as u8).collect();
+        assert_eq!(write_all(&mut state, wr, &first), [Action::Return(65536)]);
+        assert_eq!(read_all(&mut state, rd, 65000), Ok(first[..65000].to_vec()));
+        // These wrap around the end of the buffer.
+        let second: Vec<u8> = (0..60000u32).map(|i| (i % 241) as u8).collect();
+        assert_eq!(write_all(&mut state, wr, &second), [Action::Return(60000)]);
+        let mut rest = first[65000..].to_vec();
+        rest.extend(&second);
+        let mut got = Vec::new();
+        while let Ok(bytes) = read_all(&mut state, rd, 4000) {
+            got.extend(bytes);
+        }
+        assert_eq!(got, rest);
+    }
+
+    #[test]
+    fn at_most_16_pipes_are_open_at_once() {
+        let mut state = state();
+        let ends: Vec<(u64, u64)> = (0..16).map(|_| pipe(&mut state, 0)).collect();
+        assert_eq!(
+            syscall(&mut state, SYS_PIPE2, [0x3000, 0, 0, 0, 0, 0]),
+            [Action::Return(-ENFILE)]
+        );
+        // A pipe whose ends are both closed is free again.
+        syscall(&mut state, SYS_CLOSE, [ends[3].0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            syscall(&mut state, SYS_PIPE2, [0x3000, 0, 0, 0, 0, 0]),
+            [Action::Return(-ENFILE)]
+        );
+        syscall(&mut state, SYS_CLOSE, [ends[3].1, 0, 0, 0, 0, 0]);
+        assert_eq!(pipe(&mut state, 0), ends[3]);
     }
 
     #[test]
