@@ -433,9 +433,10 @@ Prove that the MMU's four-level walk over the descriptors the HAL writes to the 
 
 ### Step 8b: `sendfile`
 
-- **Delivers:** `sendfile`, which BusyBox's `cat` tries first (syscall 71), and which the kernel answers today only by printing `unimplemented syscall 71`, `cat` then falling back to `read` and `write`; and whatever else a run under Linux's `strace -f` shows the target programs use.
-- **Proofs:** `sendfile` copies exactly the bytes of the input file from its offset, up to the count, to the output, and moves the offset by as many.
-- **Differential tests:** `cat /etc/passwd` and `cat /etc/group` print as on Linux, and the kernel prints no `unimplemented syscall` line.
+- **Delivers:** `sendfile` (syscall 71), which BusyBox's `cat` tries first, from a regular file to the console, as Linux's `do_sendfile` does (`sendfile_spec`): `EBADF` unless the input is open for reading and the output for writing, `EINVAL` unless the input is a regular file; with an offset pointer, it reads the offset there (`EFAULT` if it cannot, `EINVAL` if negative), sends from it, and writes back the offset past what it sent, leaving the descriptor's offset; with none, it sends from the descriptor's offset, and moves it. It sends no more than the count, `MAX_RW_COUNT`, and what the file holds (`send_len`), reading the file a `CHUNK` at a time (`Pending::SendOffset`, `SendData`, `SendDone`). With `sendfile`, the differential tests show no other syscall the target programs use, but the pipe's, which step 8c brings.
+- **Proofs:** `sendfile` sends exactly the bytes of the input file from its offset, up to the count, to the console, as a write does, and moves the descriptor's offset, or the one at the pointer, by as many (`send_start`, `send_chunk_spec`, `send_end`).
+- **Differential tests:** `cat /etc/passwd` and `cat /etc/group` print as on Linux, and the kernel prints no `unimplemented syscall` line; the typed-input tests of `cat` no longer set that line aside.
+- **Checks:** unit tests send a file, from the descriptor's offset and moving it, from an offset pointer and writing it back, short when the file's bytes come short, and in chunks for a 5000-byte file; and refuse a descriptor not open for writing or reading, an input that is the console or a directory, a negative offset, and a pointer outside user memory. As controls, the written-back offset not moving, the descriptor's offset not moving, or the next chunk read from the wrong place makes Verus reject the code, and the first two make a unit test fail. `send_to` gets a larger solver budget.
 - **Manual check:** run `just kernel-run`. Type `cat /etc/passwd`, press Enter, and check for its line, with no `unimplemented syscall` line.
 
 ### Step 8c: pipes
@@ -474,6 +475,7 @@ Where the kernel knowingly behaves otherwise than Linux, and no step above bring
   - The archive's `.` entry does not set the root's mode and owner; every file is on device 0.
   - No `SEEK_DATA` nor `SEEK_HOLE`; as many open files system-wide as one process's descriptors.
   - No `/dev/tty`: the shell finds the terminal on descriptor 2.
+  - `sendfile` reads regular files only, giving `EINVAL` for a device, where Linux reads any file that can be spliced; it checks the descriptors before it reads the offset, where Linux reads the offset first, then checks the input, the offset's sign, and the output.
 - **Terminal:** the console's typed input stays when its session leader exits, where Linux's hang-up discards it; a `VMIN` above 1 counts as 1, and `VTIME` is ignored; with `MAX_LINES` lines already, new settings leave the line being edited until a read makes room; no tab expansion (`XTABS`); a tab's backspaces are not capped at the output column, which agrees with Linux unless output interleaves with typing.
 - **Hardware:** the UART, the real-time clock, and the GIC are at the fixed addresses of QEMU's `virt` machine, not read from the device tree.
 
@@ -519,5 +521,5 @@ Where the kernel knowingly behaves otherwise than Linux, and no step above bring
 | 7f: hang-ups | done |
 | 7g: the rest of job control | done |
 | 8a: differential tests | done |
-| 8b: `sendfile` | not started |
+| 8b: `sendfile` | done |
 | 8c: pipes | not started |
