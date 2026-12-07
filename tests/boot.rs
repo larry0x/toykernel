@@ -95,6 +95,95 @@ fn boot_typing(cmdline: &str, input: &[u8]) -> String {
     output
 }
 
+/// How long [`boot_dialogue`] waits before it types, once the text it
+/// waits for arrives: long enough for a command the line before started to
+/// be running.
+const SETTLE: Duration = Duration::from_millis(300);
+
+/// Boots the kernel with `cmdline` as its command line, and holds a dialogue
+/// with it: for each `(expect, send)` of `steps`, waits until the kernel
+/// prints `expect`, each "\n" of it as "\r\n", after what it printed for
+/// the steps before; then, after [`SETTLE`], types `send`. Returns what it
+/// printed, with each "\r\n" turned into "\n", after checking it for
+/// [`FAILURES`], and when each `expect` arrived. Panics if an `expect` or
+/// QEMU's exit does not come within [`TIMEOUT`] of the boot, or QEMU exits
+/// with a failure status.
+fn boot_dialogue(cmdline: &str, steps: &[(&str, &[u8])]) -> (String, Vec<Instant>) {
+    let mut child = qemu(cmdline)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("QEMU starts");
+    let mut stdin = child.stdin.take().expect("QEMU's stdin is piped");
+    let mut stdout = child.stdout.take().expect("QEMU's stdout is piped");
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let mut chunk = [0u8; 4096];
+        while let Ok(n @ 1..) = stdout.read(&mut chunk) {
+            if sender.send(chunk[..n].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+    let deadline = Instant::now() + TIMEOUT;
+    // Takes the next bytes QEMU prints; false once it exits, or at the
+    // deadline.
+    let receive = |output: &mut Vec<u8>| match receiver
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+    {
+        Ok(chunk) => {
+            output.extend(chunk);
+            true
+        },
+        Err(_) => false,
+    };
+    let mut output = Vec::new();
+    let mut from = 0;
+    let mut times = Vec::new();
+    for (expect, send) in steps {
+        let expect = expect.replace('\n', "\r\n");
+        let expect = expect.as_bytes();
+        loop {
+            if let Some(at) = output[from..]
+                .windows(expect.len())
+                .position(|w| w == expect)
+            {
+                from += at + expect.len();
+                times.push(Instant::now());
+                break;
+            }
+            if !receive(&mut output) {
+                child.kill().ok();
+                panic!(
+                    "the kernel did not print {:?}; it printed:\n{}",
+                    String::from_utf8_lossy(expect),
+                    String::from_utf8_lossy(&output)
+                );
+            }
+        }
+        thread::sleep(SETTLE);
+        stdin.write_all(send).expect("QEMU takes the input");
+    }
+    while receive(&mut output) {}
+    if Instant::now() >= deadline {
+        child.kill().ok();
+        panic!("QEMU did not exit within {TIMEOUT:?}");
+    }
+    drop(stdin);
+    let output = String::from_utf8(output)
+        .expect("QEMU's output is UTF-8")
+        .replace("\r\n", "\n");
+    let status = child.wait().expect("QEMU exits");
+    assert!(
+        status.success(),
+        "QEMU exited with {status}; the kernel printed:\n{output}"
+    );
+    for failure in FAILURES {
+        assert!(!output.contains(failure), "the kernel failed:\n{output}");
+    }
+    (output, times)
+}
+
 /// Boots the kernel with `cmdline` as its command line, and returns each
 /// line it printed, without its line ending, with when it arrived. Panics
 /// if QEMU does not exit within [`TIMEOUT`].
@@ -168,14 +257,15 @@ fn runs_init_in_user_mode() {
     // parent's; it exits with status 0 only if every one was as expected.
     // Its output comes from its two writes that succeed, the second cut
     // short by a fault.
-    let output = boot("");
+    let output = boot("toykernel.selftest=builtin");
     assert_eq!(
         output,
         "toykernel: booted\n\
          toykernel: memory: 256 MiB\n\
+         toykernel: command line: toykernel.selftest=builtin\n\
          toykernel: heap ok\n\
          toykernel: kernel page tables on: 134 tables\n\
-         toykernel: initramfs: 18 inodes\n\
+         toykernel: initramfs: 19 inodes\n\
          hello from EL0\n\
          ok\n\
          toykernel: unimplemented syscall 999\n\
@@ -201,9 +291,11 @@ fn the_kernels_code_is_read_only() {
 #[test]
 #[ignore = "needs the kernel image; run `just kernel-boot-test`"]
 fn reads_the_command_line() {
-    let output = boot("toykernel.test=1 hello world");
+    let output = boot("toykernel.test=1 toykernel.selftest=builtin hello world");
     assert!(
-        output.contains("toykernel: command line: toykernel.test=1 hello world\n"),
+        output.contains(
+            "toykernel: command line: toykernel.test=1 toykernel.selftest=builtin hello world\n"
+        ),
         "the kernel printed:\n{output}"
     );
     assert!(
@@ -611,4 +703,49 @@ fn a_sigchld_trap_runs_when_a_child_ends() {
     let reaped = output.find("\nreaped\n").expect(&output);
     let done = output.find("\ndone\n").expect(&output);
     assert!(x < reaped && reaped < done, "{output}");
+}
+
+#[test]
+#[ignore = "needs the kernel image; run `just kernel-boot-test`"]
+fn ctrl_c_ends_the_foreground_job() {
+    // Without `init=`, the kernel runs a shell with job control. `sleep 100`
+    // runs as the foreground job; Ctrl-C ends it, and the prompt comes back
+    // at once. `exit` then ends the shell with the status of `echo`.
+    let (output, times) = boot_dialogue(
+        "",
+        &[
+            ("# ", b"sleep 100\r"),
+            ("sleep 100\n", b"\x03"),
+            ("# ", b"echo hi\r"),
+            ("\nhi\n", b"exit\r"),
+        ],
+    );
+    let back = times[2] - times[1];
+    assert!(back < Duration::from_secs(2), "{back:?}: {output:?}");
+    assert!(output.contains("sleep 100\n^C"), "{output:?}");
+    assert!(!output.contains("job control turned off"), "{output:?}");
+    assert!(
+        output.contains("toykernel: init exited with status 0"),
+        "{output:?}"
+    );
+    assert!(!output.contains("unimplemented syscall"), "{output:?}");
+}
+
+#[test]
+#[ignore = "needs the kernel image; run `just kernel-boot-test`"]
+fn ctrl_c_ends_a_busy_foreground_job() {
+    // Init, a shell without job control, waits in wait4 for a child that
+    // took the console for a session of its own, so only the child is in
+    // the foreground. Ctrl-C arrives while the child runs: its parent's
+    // wait4, which the child's end completes, returns it, and the shell
+    // reports 130, 128 and SIGINT.
+    let (output, _) = boot_dialogue(
+        "init=/bin/sh -c \"/bin/setsid -c /bin/sh -c 'while :; do :; done'; echo B$?\"",
+        &[("inodes\n", b"\x03")],
+    );
+    assert!(output.contains("^CB130\n"), "{output:?}");
+    assert!(
+        output.contains("toykernel: init exited with status 0"),
+        "{output:?}"
+    );
 }

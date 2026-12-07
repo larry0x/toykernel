@@ -70,6 +70,14 @@ unsafe fn kernel() -> &'static mut Kernel {
 /// check that the page tables forbid it.
 const SELFTEST_WRITE_TEXT: &str = "toykernel.selftest=write-text";
 
+/// The kernel parameter that makes the kernel run its built-in test program
+/// as init, without `init=`.
+const SELFTEST_BUILTIN: &str = "toykernel.selftest=builtin";
+
+/// The first process without `init=`: a shell leading a session of its own,
+/// with the console as its controlling terminal, which job control needs.
+const DEFAULT_INIT: [&[u8]; 3] = [b"/bin/setsid", b"-c", b"/bin/sh"];
+
 // The kernel image's bounds and sections, from kernel.ld; only their
 // addresses matter.
 unsafe extern "C" {
@@ -185,21 +193,29 @@ extern "C" fn kmain() -> ! {
 
     // The first process: the program `init=` names, looked up in the
     // initramfs as root and loaded as `execve` loads one, with its name as
-    // its first argument; or, without one, the built-in test program.
+    // its first argument; without one, the built-in test program if asked
+    // for, or else `DEFAULT_INIT`.
     let init = cmdline::parse(bootargs.as_bytes());
+    let builtin = init.path.is_none() && bootargs.split(' ').any(|arg| arg == SELFTEST_BUILTIN);
+    let (path, mut args) = match init.path.as_deref() {
+        Some(path) => (path, vec![path.to_vec()]),
+        None => (DEFAULT_INIT[0], DEFAULT_INIT.map(<[u8]>::to_vec).to_vec()),
+    };
+    args.extend(init.args.iter().cloned());
     // SAFETY: no other reference to the kernel's state is alive.
     let state = unsafe { &mut kernel().state };
-    let actions = match init.path.as_deref() {
-        Some(path) => {
-            let mut args = vec![path.to_vec()];
-            args.extend(init.args.iter().cloned());
-            state.start_init(path, &args, &init.env)
-        },
-        None => state.start_builtin(arch::init_program()),
+    let actions = if builtin {
+        state.start_builtin(arch::init_program())
+    } else {
+        state.start_init(path, &args, &init.env)
     };
     let mut frame = arch::fresh_context(0, 0).frame;
     if let Some(error) = carry_out(actions, Some(&mut frame)) {
-        let path = init.path.as_deref().unwrap_or(b"<built-in>");
+        let path: &[u8] = if builtin {
+            b"<built-in>"
+        } else {
+            path
+        };
         let path = str::from_utf8(path).unwrap_or("<not UTF-8>");
         panic!("cannot run init {path}: error {}", -(error as i64))
     }
@@ -250,8 +266,13 @@ pub fn interrupt(frame: &mut arch::TrapFrame) {
     if intid == uart::INTID {
         let bytes = uart::take_input();
         if !bytes.is_empty() {
-            // A handler may run on the way back to user code.
-            run(Event::Input { bytes }, Some(frame));
+            // A typed signal may end the running process and resume one
+            // whose wait4 completes as it does: its return value goes to
+            // x0, as after a tick. A handler may run on the way back to
+            // user code.
+            if let Some(value) = run(Event::Input { bytes }, Some(frame)) {
+                frame.x[0] = value;
+            }
         }
     }
     arch::gic::end(intid);
