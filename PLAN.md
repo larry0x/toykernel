@@ -439,10 +439,20 @@ Prove that the MMU's four-level walk over the descriptors the HAL writes to the 
 - **Checks:** unit tests send a file, from the descriptor's offset and moving it, from an offset pointer and writing it back, short when the file's bytes come short, and in chunks for a 5000-byte file; and refuse a descriptor not open for writing or reading, an input that is the console or a directory, a negative offset, and a pointer outside user memory; and raise `SIGTTOU` in the background with `TOSTOP`, or give `EIO` in an orphaned group, the offset left. As controls, the background check skipped, the written-back offset not moving, the descriptor's offset not moving, or the next chunk read from the wrong place makes Verus reject the code, and the first three make a unit test fail. `send_to` gets a larger solver budget.
 - **Manual check:** run `just kernel-run`. Type `cat /etc/passwd`, press Enter, and check for its line, with no `unimplemented syscall` line.
 
-### Step 8c: pipes
+### Step 8c: pipes that need no wait
 
-- **Delivers:** `pipe2`; a pipe's reader and writer, which wait for each other as stored waits, as step 7e's do.
-- **Proofs:** bytes read from a pipe are a prefix of the bytes written to it, with nothing lost or duplicated.
+- **Delivers:** `pipe2` (syscall 59), as Linux's `do_pipe2` (`pipe2_spec`): `EINVAL` for a flag but `O_CLOEXEC` and `O_NONBLOCK`; `ENFILE` with no pipe slot, or fewer than two open files, free; `EMFILE` with fewer than two descriptors closed; otherwise the first free pipe of the kernel's table (`KernelState.pipes`, `pipe::Pipe`), empty, owned by the caller's effective IDs, its read end on the lowest closed descriptor and its write end on the next, both open files (`OpenFile.pipe`, `Files::open_pair`), written to user memory as two `int`s, and installed only if they are written: a fault closes both (`Files::close_pair`). A pipe is in use while an open file is one of its ends (`pipe::in_use`); a read end or a write end is open while an open file is one (`pipe::has_end`), so closing, `dup3`, `execve`, and exit need no bookkeeping.
+  - `read` of a read end, as Linux's `pipe_read` (`pipe_read_spec`, `ReadStart::Pipe`): the first bytes the pipe holds, as many as asked for, which leave it once copied to user memory, as many as were (`consumed`); 0 at the end of the file, once no write end is open.
+  - `write`, `writev`, and `sendfile` to a write end, as Linux's `pipe_write` and `splice_file_to_pipe` (`pipe_write_spec`, `writev_to`, `send_start`): with no read end open, `SIGPIPE` to the caller, then `EPIPE` (`epipe_spec`); otherwise the bytes go after the pipe's (`appended`, in `wrote_chunk` and `send_chunk_spec`), all of them if they fit in its 65536 bytes, none if they do not and are at most `PIPE_BUF` bytes, otherwise as many as fit (`pipe::fits`, `cut` for `writev`'s segments).
+  - A read or a write that would wait, without `O_NONBLOCK` as with it, gives `EAGAIN` until step 8d.
+  - The other calls treat a pipe as Linux does: `lseek` gives `ESPIPE`, `getdents64` and a pipe as the directory of an `*at` call `ENOTDIR`, `ioctl` `ENOTTY`, `sendfile` from a pipe `EINVAL`, or `ESPIPE` with an offset; `fstat`, and `newfstatat` with `AT_EMPTY_PATH`, report a FIFO of mode `0600`, owned by who made it (`meta::pipe_stat_bytes`).
+- **Proofs:** a pipe's bytes are the bytes written to it, in order, but those read, each read taking the first, as many as it copied; a write puts in it no more than room is left for; a write with no read end open raises `SIGPIPE`; the descriptors `pipe2` opens are the two lowest closed, or none, if they could not be written.
+- **Checks:** unit tests make pipes, with and without `O_NONBLOCK` and `O_CLOEXEC`, refuse another flag, and leave none after a fault; write and read them in order, with short and faulting copies, end of file, and `EAGAIN`; `writev` to one; fill one to 65536 bytes, then write more than `PIPE_BUF` to the room left, and at most `PIPE_BUF` beyond it; raise `SIGPIPE`, which init's default ignores, a handler catches, and a child's default ends it by; `sendfile` to one and from one; and refuse a pipe to the other calls. As controls, a read leaving its bytes in the pipe, a write to a pipe going to the console, or a write with no read end open going on makes Verus reject the code and a unit test fail. `lemma_table_exit_parents`, unchanged, is proved in a separate solver instance, as the larger state put it past its budget.
+
+### Step 8d: pipes that wait
+
+- **Delivers:** a read of an empty pipe with a write end open, a write for which no room is left, and a `sendfile` to a full pipe wait, without `O_NONBLOCK`, as stored waits, as step 7e's do; a pipe's waits wake once bytes go in or out, or an end closes, by `close`, `dup3`, `execve`, or exit. `ppoll` reports a pipe's ends ready as Linux's `pipe_poll` does, and waits on them.
+- **Proofs:** a wait on a pipe ends once the pipe can give or take bytes, or the other end is gone.
 - **Differential tests:** `ls / | cat` prints as on Linux.
 - **Manual check:** run `just kernel-run`. Type `ls / | cat`, press Enter, and check for the five directories, one per line.
 
@@ -476,6 +486,7 @@ Where the kernel knowingly behaves otherwise than Linux, and no step above bring
   - No `SEEK_DATA` nor `SEEK_HOLE`; as many open files system-wide as one process's descriptors.
   - No `/dev/tty`: the shell finds the terminal on descriptor 2.
   - `sendfile` reads regular files only, giving `EINVAL` for a device, where Linux reads any file that can be spliced; it checks the descriptors before it reads the offset, where Linux reads the offset first, then checks the input, the offset's sign, and the output.
+  - A pipe holds 65536 bytes, where Linux's holds 16 pages, a page for each write it cannot add to the last; a write of more than `PIPE_BUF` bytes returns once as many as fit are in, where Linux's waits for room for the rest; `fstat` reports a pipe with times 0 and its slot's number as its inode's; `pipe2` has no `O_DIRECT` nor `O_NOTIFICATION_PIPE`, which give `EINVAL`; no `FIONREAD`, `F_GETPIPE_SZ`, nor `F_SETPIPE_SZ`.
 - **Terminal:** the console's typed input stays when its session leader exits, where Linux's hang-up discards it; a `VMIN` above 1 counts as 1, and `VTIME` is ignored; with `MAX_LINES` lines already, new settings leave the line being edited until a read makes room; no tab expansion (`XTABS`); a tab's backspaces are not capped at the output column, which agrees with Linux unless output interleaves with typing.
 - **Hardware:** the UART, the real-time clock, and the GIC are at the fixed addresses of QEMU's `virt` machine, not read from the device tree.
 
@@ -522,4 +533,5 @@ Where the kernel knowingly behaves otherwise than Linux, and no step above bring
 | 7g: the rest of job control | done |
 | 8a: differential tests | done |
 | 8b: `sendfile` | done |
-| 8c: pipes | not started |
+| 8c: pipes that need no wait | done |
+| 8d: pipes that wait | not started |
