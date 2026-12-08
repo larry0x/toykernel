@@ -363,7 +363,7 @@ fn runs_init_in_user_mode() {
          toykernel: command line: toykernel.selftest=builtin\n\
          toykernel: heap ok\n\
          toykernel: kernel page tables on: 134 tables\n\
-         toykernel: initramfs: 19 inodes\n\
+         toykernel: initramfs: 406 inodes\n\
          hello from EL0\n\
          ok\n\
          toykernel: unimplemented syscall 999\n\

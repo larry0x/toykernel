@@ -99,7 +99,7 @@ The device addresses above are fixed for QEMU `virt`. A comment marks them as a 
 | Credentials | Yes | uid, gid, permission bits; everything runs as root (uid 0) at first |
 | Block layer, networking, modules, SMP (symmetric multiprocessing), namespaces, cgroups, graphics, audio | No | |
 
-User space is BusyBox 1.37.0, statically linked against musl, from nixpkgs (`legacyPackages.aarch64-linux.pkgsStatic.busybox`, which the Nix binary cache serves). The initramfs holds `/bin/busybox`, symlinks for the applets in use, `/etc/passwd`, `/etc/group`, `/root`, `/tmp`, and `/dev`.
+User space is BusyBox 1.37.0, statically linked against musl, from nixpkgs (`legacyPackages.aarch64-linux.pkgsStatic.busybox`, which the Nix binary cache serves). The initramfs holds `/bin/busybox`, a symlink in `/bin` for each of its applets, `/etc/passwd`, `/etc/group`, `/root`, `/tmp`, and `/dev`.
 
 The syscalls to implement are the ones these programs make on Linux, found by running them under `strace -f`. The expected set is about 50 of Linux's roughly 450 on aarch64. Syscalls not implemented return `-ENOSYS`, and the kernel logs each one's number to the serial terminal.
 
