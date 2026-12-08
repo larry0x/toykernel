@@ -317,6 +317,135 @@ pub(in crate::core) fn end_of(files: &Files, p: usize, write: bool) -> (r: bool)
     false
 }
 
+/// For each pipe, whether a read end and a write end of it are open, as
+/// [`has_end`] says, in one look at the open files.
+pub(in crate::core) fn ends_of(files: &Files) -> (r: (Vec<bool>, Vec<bool>))
+    requires
+        files.wf(),
+    ensures
+        r.0@.len() == MAX_PIPES && r.1@.len() == MAX_PIPES,
+        forall|p: int| 0 <= p < MAX_PIPES ==> #[trigger] r.0@[p] == has_end(*files, p, false),
+        forall|p: int| 0 <= p < MAX_PIPES ==> #[trigger] r.1@[p] == has_end(*files, p, true),
+{
+    let mut readers: Vec<bool> = Vec::new();
+    let mut writers: Vec<bool> = Vec::new();
+    while readers.len() < MAX_PIPES
+        invariant
+            readers@.len() == writers@.len() <= MAX_PIPES,
+            forall|p: int| 0 <= p < readers@.len() ==> !#[trigger] readers@[p],
+            forall|p: int| 0 <= p < writers@.len() ==> !#[trigger] writers@[p],
+        decreases MAX_PIPES - readers@.len(),
+    {
+        readers.push(false);
+        writers.push(false);
+    }
+    let mut i = 0;
+    while i < MAX_FDS
+        invariant
+            files.wf(),
+            i <= MAX_FDS,
+            readers@.len() == MAX_PIPES && writers@.len() == MAX_PIPES,
+            forall|p: int|
+                0 <= p < MAX_PIPES ==> (#[trigger] readers@[p] <==> exists|j: int|
+                    0 <= j < i && #[trigger] files.file(j) is Some && is_end(
+                        files.file(j).unwrap(),
+                        p,
+                        false,
+                    )),
+            forall|p: int|
+                0 <= p < MAX_PIPES ==> (#[trigger] writers@[p] <==> exists|j: int|
+                    0 <= j < i && #[trigger] files.file(j) is Some && is_end(
+                        files.file(j).unwrap(),
+                        p,
+                        true,
+                    )),
+        decreases MAX_FDS - i,
+    {
+        let ghost (r0, w0) = (readers@, writers@);
+        if let Some(f) = files.slot(i) {
+            if let Some(p) = f.pipe {
+                if p < MAX_PIPES {
+                    let access = f.flags & 3;
+                    if access == 0 || access == 2 {
+                        readers.set(p, true);
+                    }
+                    if access == 1 || access == 2 {
+                        writers.set(p, true);
+                    }
+                }
+            }
+        }
+        proof {
+            assert forall|p: int| 0 <= p < MAX_PIPES implies (#[trigger] readers@[p] <==> exists|
+                j: int,
+            |
+                0 <= j < i + 1 && #[trigger] files.file(j) is Some && is_end(
+                    files.file(j).unwrap(),
+                    p,
+                    false,
+                )) by {
+                if exists|j: int|
+                    0 <= j < i + 1 && #[trigger] files.file(j) is Some && is_end(
+                        files.file(j).unwrap(),
+                        p,
+                        false,
+                    ) {
+                    let j = choose|j: int|
+                        0 <= j < i + 1 && #[trigger] files.file(j) is Some && is_end(
+                            files.file(j).unwrap(),
+                            p,
+                            false,
+                        );
+                    if j < i {
+                        assert(r0[p]);
+                    }
+                }
+                if readers@[p] && !r0[p] {
+                    assert(files.file(i as int) is Some && is_end(
+                        files.file(i as int).unwrap(),
+                        p,
+                        false,
+                    ));
+                }
+            }
+            assert forall|p: int| 0 <= p < MAX_PIPES implies (#[trigger] writers@[p] <==> exists|
+                j: int,
+            |
+                0 <= j < i + 1 && #[trigger] files.file(j) is Some && is_end(
+                    files.file(j).unwrap(),
+                    p,
+                    true,
+                )) by {
+                if exists|j: int|
+                    0 <= j < i + 1 && #[trigger] files.file(j) is Some && is_end(
+                        files.file(j).unwrap(),
+                        p,
+                        true,
+                    ) {
+                    let j = choose|j: int|
+                        0 <= j < i + 1 && #[trigger] files.file(j) is Some && is_end(
+                            files.file(j).unwrap(),
+                            p,
+                            true,
+                        );
+                    if j < i {
+                        assert(w0[p]);
+                    }
+                }
+                if writers@[p] && !w0[p] {
+                    assert(files.file(i as int) is Some && is_end(
+                        files.file(i as int).unwrap(),
+                        p,
+                        true,
+                    ));
+                }
+            }
+        }
+        i += 1;
+    }
+    (readers, writers)
+}
+
 /// The first of `count` pipe slots no open file of `files` uses, if one is
 /// free.
 pub(in crate::core) fn free_pipe(files: &Files, count: usize) -> (r: Option<usize>)

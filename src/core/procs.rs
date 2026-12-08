@@ -74,13 +74,16 @@ pub(in crate::core) fn want_of(target: i32, pgid: u32) -> (r: Want)
 /// makes `ready`; the time since boot to reach `deadline`, in a sleep,
 /// which the time makes `expired`; or one of the `nfds` entries at `fds` of
 /// a `ppoll` to return events, until `end`, which input may make `ready`
-/// and the time `expired`.
+/// and the time `expired`; or a pipe, to give bytes or take them, in a
+/// `read`, `write`, `writev`, or `sendfile`, which bytes moving through a
+/// pipe, or an end closing, makes `ready`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum On {
     Children,
     Console { buf: u64, count: u64, ready: bool },
     Sleep { deadline: u64, expired: bool },
     Poll { fds: u64, nfds: u64, end: Option<u64>, ready: bool, expired: bool },
+    Pipe { ready: bool },
 }
 
 /// Whether input or the time woke a wait on `on`, or, for children, `woke`.
@@ -90,6 +93,7 @@ pub open spec fn woken(on: On, woke: bool) -> bool {
         On::Console { ready, .. } => ready,
         On::Sleep { expired, .. } => expired,
         On::Poll { ready, expired, .. } => ready || expired,
+        On::Pipe { ready } => ready,
     }
 }
 
@@ -103,7 +107,63 @@ pub(in crate::core) fn woken_of(on: On, woke: bool) -> (r: bool)
         On::Console { ready, .. } => ready,
         On::Sleep { expired, .. } => expired,
         On::Poll { ready, expired, .. } => ready || expired,
+        On::Pipe { ready } => ready,
     }
+}
+
+/// Process `p`, once bytes moved through a pipe, or a pipe's end closed: a
+/// wait on a pipe, or on a `ppoll`'s entries, is ready, as Linux's
+/// `pipe_read`, `pipe_write`, and `pipe_release` wake a pipe's waiters,
+/// which look at it again.
+pub open spec fn stirred(p: Proc) -> Proc {
+    match p.wait {
+        Some(w) => match w.on {
+            On::Pipe { .. } => Proc {
+                wait: Some(WaitFor { on: On::Pipe { ready: true }, ..w }),
+                ..p
+            },
+            On::Poll { fds, nfds, end, expired, .. } => if nfds > 0 {
+                Proc {
+                    wait: Some(
+                        WaitFor { on: On::Poll { fds, nfds, end, ready: true, expired }, ..w },
+                    ),
+                    ..p
+                }
+            } else {
+                p
+            },
+            _ => p,
+        },
+        None => p,
+    }
+}
+
+/// `procs`, once bytes moved through a pipe, or a pipe's end closed, as
+/// [`stirred`] says.
+pub open spec fn stir(procs: Seq<Proc>) -> Seq<Proc> {
+    procs.map_values(|p: Proc| stirred(p))
+}
+
+/// [`stirred`], computed.
+pub(in crate::core) fn stirred_of(p: Proc) -> (r: Proc)
+    ensures
+        r == stirred(p),
+{
+    let mut q = p;
+    if let Some(w) = q.wait {
+        match w.on {
+            On::Pipe { .. } => {
+                q.wait = Some(WaitFor { on: On::Pipe { ready: true }, ..w });
+            },
+            On::Poll { fds, nfds, end, expired, .. } if nfds > 0 => {
+                q.wait = Some(
+                    WaitFor { on: On::Poll { fds, nfds, end, ready: true, expired }, ..w },
+                );
+            },
+            _ => {},
+        }
+    }
+    q
 }
 
 /// Process `p`, once input left the console with a line if `line`: a wait

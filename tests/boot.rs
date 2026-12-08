@@ -1038,6 +1038,24 @@ fn cat_sends_files_as_on_linux() {
 
 #[test]
 #[ignore = "needs the kernel image; run `just kernel-boot-test`"]
+fn pipelines_print_as_on_linux() {
+    // `ls / | cat`, step 8's last program; a builtin's output through a
+    // pipe; and `cat`'s sendfile into one.
+    let cmdline = "init=/bin/sh -c \"ls / | cat; echo hi | cat; cat /etc/passwd | cat\"";
+    let ours = boot_typed(cmdline, b"");
+    assert!(!ours.contains("unimplemented syscall"), "{ours}");
+    let output = programs(&ours);
+    assert_eq!(
+        output,
+        programs(&run_typing(linux(cmdline), b"")),
+        "the kernel's, then Linux's"
+    );
+    assert!(output.contains("bin\n"), "{output:?}");
+    assert!(output.contains("\nhi\nroot:x:0:0:"), "{output:?}");
+}
+
+#[test]
+#[ignore = "needs the kernel image; run `just kernel-boot-test`"]
 fn an_interactive_session_looks_as_on_linux() {
     // The default shell, at its prompt, as a person types each line.
     let output = differ_dialogue(
@@ -1047,6 +1065,7 @@ fn an_interactive_session_looks_as_on_linux() {
             ("# ", b"cd /etc\r"),
             ("# ", b"pwd\r"),
             ("# ", b"ls -l\r"),
+            ("# ", b"ls / | cat\r"),
             ("# ", b"exit\r"),
         ],
     );
